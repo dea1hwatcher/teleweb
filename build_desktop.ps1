@@ -1,4 +1,4 @@
-# TeleWEB Windows build script.
+﻿# TeleWEB Windows build script.
 # Windows: amd64/386/arm64 — standalone tgws.exe (WinUI 3 GUI + embedded WinDivert driver).
 # Produces packages under dist/.
 $ErrorActionPreference = "Stop"
@@ -71,22 +71,49 @@ foreach ($dir in Get-ChildItem $DistDir -Directory) {
     }
     $zip = "$($dir.FullName).zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
-    # Both Compress-Archive and ZipFile.CreateFromDirectory emit backslash
-    # separators on Windows, which breaks extraction on Linux/macOS. Write the
-    # entries explicitly with forward slashes.
-    $zipStream = [System.IO.File]::Create($zip)
-    $archive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create)
-    try {
-        foreach ($f in Get-ChildItem $dir.FullName -Recurse -File) {
-            $rel = $f.FullName.Substring($dir.FullName.Length + 1).Replace('\', '/')
-            $entry = $archive.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::Optimal)
-            $es = $entry.Open()
-            $fs = [System.IO.File]::OpenRead($f.FullName)
-            try { $fs.CopyTo($es) } finally { $fs.Dispose(); $es.Dispose() }
+    $packedWithPy = $false
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+    if ($pyCmd) {
+        $pyScript = @'
+import os, sys, zipfile
+src, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for root, _, files in os.walk(src):
+        for fname in sorted(files):
+            full = os.path.join(root, fname)
+            rel = os.path.relpath(full, src).replace("\\", "/")
+            zi = zipfile.ZipInfo(rel)
+            zi.create_system = 3
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            is_exec = rel.endswith(".sh") or fname in ("tgws",)
+            zi.external_attr = (0o100755 if is_exec else 0o100644) << 16
+            with open(full, "rb") as fp:
+                zf.writestr(zi, fp.read())
+'@
+        & $pyCmd.Source -c $pyScript $dir.FullName $zip
+        if ($LASTEXITCODE -eq 0) { $packedWithPy = $true }
+    }
+    if (-not $packedWithPy) {
+        # Both Compress-Archive and ZipFile.CreateFromDirectory emit backslash
+        # separators on Windows, which breaks extraction on Linux/macOS. Write the
+        # entries explicitly with forward slashes.
+        $zipStream = [System.IO.File]::Create($zip)
+        $archive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($f in Get-ChildItem $dir.FullName -Recurse -File) {
+                $rel = $f.FullName.Substring($dir.FullName.Length + 1).Replace('\', '/')
+                $entry = $archive.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::Optimal)
+                $isExec = $rel.EndsWith(".sh") -or ($f.Name -eq "tgws")
+                $entry.ExternalAttributes = $(if ($isExec) { 0x81ED -shl 16 } else { 0x81A4 -shl 16 })
+                $es = $entry.Open()
+                $fs = [System.IO.File]::OpenRead($f.FullName)
+                try { $fs.CopyTo($es) } finally { $fs.Dispose(); $es.Dispose() }
+            }
+        } finally {
+            $archive.Dispose()
+            $zipStream.Dispose()
         }
-    } finally {
-        $archive.Dispose()
-        $zipStream.Dispose()
     }
     $tgz = "$($dir.FullName).tar.gz"
     if (Test-Path $tgz) { Remove-Item $tgz -Force }

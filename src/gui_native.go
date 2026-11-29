@@ -117,6 +117,12 @@ type guiState struct {
 	poolBtn4 widget.Clickable
 	poolSize int
 
+	tlsEvasionBtnAuto  widget.Clickable
+	tlsEvasionBtnSplit widget.Clickable
+	tlsEvasionBtnAggr  widget.Clickable
+	tlsEvasionBtnOff   widget.Clickable
+	tlsEvasionMode     string
+
 	saveConfigBtn widget.Clickable
 	netResetBtn   widget.Clickable
 	saveMsg       string
@@ -154,6 +160,7 @@ func cmdGui(_ string) {
 	var teardownOnce sync.Once
 	teardown := func() {
 		teardownOnce.Do(func() {
+			stopWatchdog()
 			stopServer()
 			trayCleanup()
 			cleanup()
@@ -289,6 +296,11 @@ func (st *guiState) refresh() {
 		// thread.
 		st.pendingEdits = [3]string{s.CustomCFDomain, s.CustomCFWorker, s.DCOverrides}
 		st.poolSize = s.PoolSize
+		if s.TLSEvasion != "" {
+			st.tlsEvasionMode = s.TLSEvasion
+		} else {
+			st.tlsEvasionMode = tlsEvasionModeAuto
+		}
 	}
 }
 
@@ -342,13 +354,12 @@ func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
 		}()
 	}
 
-	// Hero Restart (Resume / Reapply WinDivert)
+	// Hero Restart (full runtime restart)
 	if st.heroRestartBtn.Clicked(gtx) && !st.busy {
 		st.busy = true
 		w.Invalidate()
 		go func() {
-			_, _ = apiDispatch(apiRequest{Cmd: "resume"})
-			time.Sleep(250 * time.Millisecond)
+			_, _ = apiDispatch(apiRequest{Cmd: "restart"})
 			st.refresh()
 			st.mu.Lock()
 			st.busy = false
@@ -382,6 +393,24 @@ func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
 		w.Invalidate()
 	}
 
+	// TLS ClientHello evasion selectors
+	if st.tlsEvasionBtnAuto.Clicked(gtx) {
+		st.tlsEvasionMode = tlsEvasionModeAuto
+		w.Invalidate()
+	}
+	if st.tlsEvasionBtnSplit.Clicked(gtx) {
+		st.tlsEvasionMode = tlsEvasionModeSplit
+		w.Invalidate()
+	}
+	if st.tlsEvasionBtnAggr.Clicked(gtx) {
+		st.tlsEvasionMode = tlsEvasionModeAggressive
+		w.Invalidate()
+	}
+	if st.tlsEvasionBtnOff.Clicked(gtx) {
+		st.tlsEvasionMode = tlsEvasionModeOff
+		w.Invalidate()
+	}
+
 	// Save Settings
 	if st.saveConfigBtn.Clicked(gtx) && !st.busy {
 		st.busy = true
@@ -396,6 +425,10 @@ func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
 		cWork := strings.TrimSpace(st.edCustomWorker.Text())
 		dcOvr := strings.TrimSpace(st.edDCOverrides.Text())
 		pSize := st.poolSize
+		tlsEv := st.tlsEvasionMode
+		if tlsEv == "" {
+			tlsEv = tlsEvasionModeAuto
+		}
 
 		go func() {
 			_, err := apiDispatch(apiRequest{
@@ -410,6 +443,7 @@ func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
 				CustomCFWorker: &cWork,
 				DCOverrides:    &dcOvr,
 				PoolSize:       &pSize,
+				TLSEvasion:     &tlsEv,
 			})
 			st.mu.Lock()
 			st.busy = false
@@ -993,6 +1027,8 @@ func renderHeroCard(st *guiState, gtx layout.Context, th *material.Theme, s Stat
 									sub := "DC1–DC5 через WebSocket · Прозрачный перехват (WinDivert)"
 									if !s.Running {
 										sub = "Нажмите «Запустить службу» для старта перехвата и туннелирования"
+									} else if !s.Redirector {
+										sub = "DC1–DC5 через WebSocket · Без WinDivert (ручной прокси)"
 									}
 									lbl := material.Body2(th, sub)
 									lbl.Color = colTextSecondary
@@ -1217,7 +1253,11 @@ func renderServiceInfoCard(st *guiState, gtx layout.Context, th *material.Theme,
 							if port == "0" {
 								port = "17841"
 							}
-							info := fmt.Sprintf("Локальный порт службы: %s (прозрачный перехват WinDivert)", port)
+							modeLabel := "прозрачный перехват WinDivert"
+							if !s.Redirector {
+								modeLabel = "WinDivert неактивен"
+							}
+							info := fmt.Sprintf("Локальный порт службы: %s (%s)", port, modeLabel)
 							lbl := material.Body2(th, info)
 							lbl.Color = colTextSecondary
 							lbl.Font.Typeface = fontSegoe
@@ -1240,6 +1280,10 @@ func renderRoutingPage(st *guiState, gtx layout.Context, th *material.Theme) lay
 	saveMsg := st.saveMsg
 	saveMsgTime := st.saveMsgTime
 	currentPool := st.poolSize
+	currentTLSEvasion := st.tlsEvasionMode
+	if currentTLSEvasion == "" {
+		currentTLSEvasion = tlsEvasionModeAuto
+	}
 	st.mu.Unlock()
 
 	return layout.Inset{Top: unit.Dp(20), Bottom: unit.Dp(20), Left: unit.Dp(24), Right: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1307,6 +1351,10 @@ func renderRoutingPage(st *guiState, gtx layout.Context, th *material.Theme) lay
 			func(gtx layout.Context) layout.Dimensions { return layout.Spacer{Height: unit.Dp(6)}.Layout(gtx) },
 			func(gtx layout.Context) layout.Dimensions {
 				return renderPoolSegmentedCard(st, gtx, th, currentPool)
+			},
+			func(gtx layout.Context) layout.Dimensions { return layout.Spacer{Height: unit.Dp(6)}.Layout(gtx) },
+			func(gtx layout.Context) layout.Dimensions {
+				return renderTLSEvasionSegmentedCard(st, gtx, th, currentTLSEvasion)
 			},
 			// Save Action Button
 			func(gtx layout.Context) layout.Dimensions {
@@ -1439,6 +1487,53 @@ func renderPoolSegmentedCard(st *guiState, gtx layout.Context, th *material.Them
 						layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return renderPoolOption(gtx, th, &st.poolBtn4, "4", currentPool == 4)
+						}),
+					)
+				}),
+			)
+		})
+	})
+}
+
+func renderTLSEvasionSegmentedCard(st *guiState, gtx layout.Context, th *material.Theme, mode string) layout.Dimensions {
+	return fluentCard(gtx, colCardBg, colCardStroke, 8, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Body2(th, "Обход DPI (TLS ClientHello)")
+							lbl.Color = colTextPrimary
+							lbl.Font.Weight = font.SemiBold
+							lbl.Font.Typeface = fontSegoe
+							return lbl.Layout(gtx)
+						}),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Caption(th, "Режим сегментации ClientHello и SNI (CircumVolve)")
+							lbl.Color = colTextSecondary
+							lbl.Font.Typeface = fontSegoe
+							return lbl.Layout(gtx)
+						}),
+					)
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return renderPoolOption(gtx, th, &st.tlsEvasionBtnAuto, "Авто", mode == tlsEvasionModeAuto)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return renderPoolOption(gtx, th, &st.tlsEvasionBtnSplit, "Split", mode == tlsEvasionModeSplit)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return renderPoolOption(gtx, th, &st.tlsEvasionBtnAggr, "Агресс.", mode == tlsEvasionModeAggressive)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return renderPoolOption(gtx, th, &st.tlsEvasionBtnOff, "Выкл", mode == tlsEvasionModeOff)
 						}),
 					)
 				}),

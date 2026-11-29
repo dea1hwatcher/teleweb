@@ -87,6 +87,8 @@ export default {
     const shutdown = (code = 1000, reason = "") => {
       if (closed) return;
       closed = true;
+      try { writer.close().catch(() => {}); } catch {}
+      try { writer.releaseLock(); } catch {}
       upstream.close().catch(() => {});
       try {
         server.close(code, reason);

@@ -7432,3 +7432,194 @@ func TestCFTestProbe_WorkerSubstringHostNotMisclassified(t *testing.T) {
 		t.Fatalf("expected fronting prefix kws2.worker-news.invalid, got %q (misclassified as worker?)", host)
 	}
 }
+
+func TestServeOnPort_OccupiedPreservesPIDAndStatus(t *testing.T) {
+	origDir := getBaseDir()
+	tmpDir := t.TempDir()
+	setBaseDir(tmpDir)
+	shutdownMu.Lock()
+	origHooksLen := len(shutdownHooks)
+	shutdownMu.Unlock()
+	t.Cleanup(func() {
+		logMu.Lock()
+		if logFile != nil {
+			_ = logFile.Close()
+			logFile = nil
+		}
+		logMu.Unlock()
+		setBaseDir(origDir)
+	})
+
+	pidPath := filepath.Join(tmpDir, "tgws.pid")
+	statusPath := filepath.Join(tmpDir, "status.json")
+	if err := os.WriteFile(pidPath, []byte("99999\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statusPath, []byte(`{"running":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port := 0
+	for _, c := range portStr {
+		port = port*10 + int(c-'0')
+	}
+
+	serveOnPort(port)
+
+	gotPID, err := os.ReadFile(pidPath)
+	if err != nil || string(gotPID) != "99999\n" {
+		t.Fatalf("tgws.pid modified on occupied port bind: %q err=%v", gotPID, err)
+	}
+	gotStatus, err := os.ReadFile(statusPath)
+	if err != nil || string(gotStatus) != `{"running":true}` {
+		t.Fatalf("status.json modified on occupied port bind: %q err=%v", gotStatus, err)
+	}
+	shutdownMu.Lock()
+	afterHooksLen := len(shutdownHooks)
+	shutdownMu.Unlock()
+	if afterHooksLen != origHooksLen {
+		t.Fatalf("shutdownHooks mutated (%d -> %d) when serveOnPort failed to bind", origHooksLen, afterHooksLen)
+	}
+}
+
+func TestCDN203MarkFail_ConcurrentRaceSafe(t *testing.T) {
+	cdn203Fails.clear()
+	defer cdn203Fails.clear()
+
+	cdn203LogMu.Lock()
+	origAt := cdn203FailLogAt
+	origLogged := cdn203FailLogged
+	cdn203FailLogAt = time.Time{}
+	cdn203FailLogged = 0
+	cdn203LogMu.Unlock()
+	defer func() {
+		cdn203LogMu.Lock()
+		cdn203FailLogAt = origAt
+		cdn203FailLogged = origLogged
+		cdn203LogMu.Unlock()
+	}()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				cdn203MarkFail(cdn203IP)
+				_ = cdn203BlockedRecently(cdn203IP)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestLearnDC_ConcurrentCapRaceSafe(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	oldEntries := map[string]learnedDCEntry{}
+	learnedDCs.Range(func(k, v any) bool {
+		oldEntries[k.(string)] = v.(learnedDCEntry)
+		learnedDCs.Delete(k)
+		return true
+	})
+	learnedDCMu.Lock()
+	oldDirty := learnedDCDirty
+	learnedDCDirty = false
+	learnedDCMu.Unlock()
+
+	defer func() {
+		persistLearnedDCWG.Wait()
+		learnedDCMu.Lock()
+		learnedDCs.Range(func(k, _ any) bool {
+			learnedDCs.Delete(k)
+			return true
+		})
+		for k, v := range oldEntries {
+			learnedDCs.Store(k, v)
+		}
+		learnedDCDirty = oldDirty
+		learnedDCMu.Unlock()
+		logMu.Lock()
+		if logFile != nil {
+			_ = logFile.Close()
+			logFile = nil
+		}
+		logMu.Unlock()
+		setBaseDir(origDir)
+	}()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		g := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 1; i <= 60; i++ {
+				ip := fmt.Sprintf("149.154.164.%d", (g*60+i)%250+1)
+				learnDC(ip, (i%5)+1, i%2 == 0)
+			}
+		}()
+	}
+	wg.Wait()
+	persistLearnedDCWG.Wait()
+
+	var count int
+	learnedDCs.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	if count > learnedDCCap {
+		t.Fatalf("learnedDCs grew beyond cap %d: got %d", learnedDCCap, count)
+	}
+}
+
+func TestWatchedClientConn_ReadAndCloseReturnsBufferToPool(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	_, w := watchClientDuringDial(context.Background(), c1)
+	go func() {
+		_, _ = c2.Write([]byte("HELLO"))
+	}()
+
+	buf := make([]byte, 2)
+	if n, err := io.ReadFull(w, buf); err != nil || n != 2 || string(buf) != "HE" {
+		t.Fatalf("first read = %d %q %v", n, buf, err)
+	}
+	rest := make([]byte, 3)
+	if n, err := io.ReadFull(w, rest); err != nil || n != 3 || string(rest) != "LLO" {
+		t.Fatalf("second read = %d %q %v", n, rest, err)
+	}
+	w.bufMu.Lock()
+	bufPtrAfterDrain := w.bufPtr
+	w.bufMu.Unlock()
+	if bufPtrAfterDrain != nil {
+		t.Fatal("expected pooled read-ahead buffer to be released after draining pending slice")
+	}
+	_ = w.Close()
+
+	// Closing before draining pending bytes must also release buffer to pool cleanly.
+	p1, p2 := net.Pipe()
+	defer p2.Close()
+	_, w2 := watchClientDuringDial(context.Background(), p1)
+	go func() {
+		_, _ = p2.Write([]byte("PARTIAL"))
+	}()
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(w2, one); err != nil || string(one) != "P" {
+		t.Fatalf("partial read = %q %v", one, err)
+	}
+	_ = w2.Close()
+	w2.bufMu.Lock()
+	bufPtrAfterClose := w2.bufPtr
+	w2.bufMu.Unlock()
+	if bufPtrAfterClose != nil {
+		t.Fatal("expected pooled buffer to be released on Close()")
+	}
+}

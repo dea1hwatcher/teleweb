@@ -207,9 +207,36 @@ func cmdRun() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	sig := <-ch
-	logf("run: signal %v received, stopping", sig)
-	stopWatchdog()
-	stopServer()
-	fmt.Println("TeleWEB stopped")
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	downTicks := 0
+	for {
+		select {
+		case sig := <-ch:
+			logf("run: signal %v received, stopping", sig)
+			stopWatchdog()
+			stopServer()
+			fmt.Println("TeleWEB stopped")
+			return
+		case <-tick.C:
+			if pidAlive() || serverListening() {
+				downTicks = 0
+				continue
+			}
+			if !readEnabled() {
+				logf("run: external stop detected (enabled=0), shutting down")
+				stopWatchdog()
+				stopServer()
+				fmt.Println("TeleWEB stopped")
+				return
+			}
+			downTicks++
+			if downTicks >= 3 {
+				logf("run: child server unreachable while enabled=1, exiting with error")
+				stopWatchdog()
+				stopServer()
+				os.Exit(1)
+			}
+		}
+	}
 }
