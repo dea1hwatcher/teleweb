@@ -41,6 +41,10 @@ func noteOutboundProxyConfig(proxyURL, noProxy string) {
 	if changed {
 		resetDoHIdleConnections()
 		resetH2IdleConnections()
+		if globalWsPool != nil {
+			globalWsPool.drainAll()
+			globalWsPool.ResetAllBackoffs()
+		}
 	}
 }
 
@@ -97,24 +101,42 @@ func readOutboundProxyConfig() (proxyURL string, noProxy string) {
 	defer func() {
 		noteOutboundProxyConfig(proxyURL, noProxy)
 	}()
-	if b, err := os.ReadFile(path("outbound_proxy")); err == nil {
-		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-		if len(lines) > 0 {
-			u := strings.TrimSpace(lines[0])
-			if u == "direct" || u == "none" || u == "off" || u == "" {
-				return "", ""
-			}
-			np := ""
-			if len(lines) > 1 {
-				np = strings.TrimSpace(lines[1])
-			} else {
-				np = os.Getenv("NO_PROXY")
-				if np == "" {
-					np = os.Getenv("no_proxy")
-				}
-			}
-			return u, np
+	type fileProxyCfg struct {
+		present bool
+		url     string
+		noProxy string
+	}
+	fileCfg := cachedFileRead("outbound_proxy", func() any {
+		b, err := os.ReadFile(path("outbound_proxy"))
+		if err != nil {
+			return fileProxyCfg{}
 		}
+		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+		if len(lines) == 0 {
+			return fileProxyCfg{}
+		}
+		u := strings.TrimSpace(lines[0])
+		if u == "direct" || u == "none" || u == "off" || u == "" {
+			return fileProxyCfg{present: true}
+		}
+		np := ""
+		if len(lines) > 1 {
+			np = strings.TrimSpace(lines[1])
+		}
+		return fileProxyCfg{present: true, url: u, noProxy: np}
+	}).(fileProxyCfg)
+	if fileCfg.present {
+		if fileCfg.url == "" {
+			return "", ""
+		}
+		np := fileCfg.noProxy
+		if np == "" {
+			np = os.Getenv("NO_PROXY")
+			if np == "" {
+				np = os.Getenv("no_proxy")
+			}
+		}
+		return fileCfg.url, np
 	}
 
 	for _, envKey := range []string{"ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
