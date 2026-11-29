@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -56,7 +57,7 @@ func shouldBypassOutboundProxy(target string, noProxy string) bool {
 		host = target
 	}
 	host = strings.Trim(strings.ToLower(host), "[]")
-	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+	if isLoopbackHost(host) {
 		return true
 	}
 	if noProxy == "" {
@@ -271,28 +272,7 @@ func dialViaOutboundProxy(ctx context.Context, network, addr string, timeout tim
 			conn, err := ctxDialer.DialContext(ctx, network, addr)
 			return conn, true, err
 		}
-		// Fallback for non-context dialer: ensure late connections on cancelled ctx are closed.
-		type dialResult struct {
-			c   net.Conn
-			err error
-		}
-		ch := make(chan dialResult)
-		go func() {
-			c, e := s5Dialer.Dial(network, addr)
-			select {
-			case ch <- dialResult{c: c, err: e}:
-			case <-ctx.Done():
-				if c != nil {
-					_ = c.Close()
-				}
-			}
-		}()
-		select {
-		case <-ctx.Done():
-			return nil, true, ctx.Err()
-		case res := <-ch:
-			return res.c, true, res.err
-		}
+		return nil, true, errors.New("socks5 dialer does not support context dialing")
 
 	case "http":
 		conn, err := dialHTTPConnect(ctx, proxyHostPort, addr, user, pass, forwardDialer)

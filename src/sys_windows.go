@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -199,15 +198,6 @@ func originalDestination(c net.Conn) (netip.AddrPort, error) {
 	return netip.AddrPort{}, errNoOriginalDst
 }
 
-func serverListening() bool {
-	c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", defaultPort), 300*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = c.Close()
-	return true
-}
-
 func setReuseAddr(raw syscall.RawConn) error {
 	var err error
 	controlErr := raw.Control(func(fd uintptr) {
@@ -251,7 +241,7 @@ func localProxyPointsAtOurPort(proxyServer string) bool {
 		if port != ourPort {
 			continue
 		}
-		if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+		if isLoopbackHost(host) {
 			return true
 		}
 	}

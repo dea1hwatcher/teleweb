@@ -4,7 +4,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -12,7 +11,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"time"
 )
 
 func defaultBaseDir() string {
@@ -26,17 +24,6 @@ func isAndroidRuntime() bool { return false }
 
 func setDaemonProcAttr(cmd *exec.Cmd) {
 	// setsid is not supported on non-linux OS
-}
-
-func isPidAlive(pid int) bool {
-	if pid <= 1 {
-		return false
-	}
-	// os.FindProcess succeeds for any positive PID on Unix, so it cannot
-	// tell a stale pid file from a live daemon. Signal 0 probes existence
-	// without delivering anything; EPERM still means the process exists.
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func killProcess(pid int) error {
@@ -62,15 +49,6 @@ func notifySignals(ch chan<- os.Signal) {
 
 func originalDestination(c net.Conn) (netip.AddrPort, error) {
 	return netip.AddrPort{}, errors.New("SO_ORIGINAL_DST is only supported on Linux")
-}
-
-func serverListening() bool {
-	c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", defaultPort), 300*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = c.Close()
-	return true
 }
 
 func setReuseAddr(raw syscall.RawConn) error  { return nil }

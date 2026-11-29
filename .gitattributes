@@ -1,0 +1,27 @@
+* text=auto eol=lf
+
+*.go text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+*.sh text eol=lf
+*.ps1 text eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.svg text eol=lf
+module.prop text eol=lf
+
+*.png binary
+*.ico binary
+*.sys binary
+*.dll binary
+*.exe binary
+*.zip binary
+*.gz binary
+bin/* binary
