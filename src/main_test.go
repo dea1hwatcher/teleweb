@@ -7646,3 +7646,76 @@ func TestPhase3Helpers_SocketResetLoopbackAndPayload(t *testing.T) {
 		t.Fatalf("empty payload got %q err=%v, want ok:false JSON", res, err)
 	}
 }
+
+func TestFilterIPv4Addrs_AndDial4In6(t *testing.T) {
+	v4In6, ok := netip.AddrFromSlice(net.ParseIP("127.0.0.1"))
+	if !ok || !v4In6.Is4In6() || v4In6.Is4() {
+		t.Fatalf("unexpected v4In6 fixture: %v (ok=%v)", v4In6, ok)
+	}
+	v6 := netip.MustParseAddr("2001:db8::1")
+	v4 := netip.MustParseAddr("10.0.0.2")
+
+	got := filterIPv4Addrs([]netip.Addr{v6, v4In6, v4})
+	want := []netip.Addr{netip.MustParseAddr("127.0.0.1"), v4}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("filterIPv4Addrs = %v, want %v", got, want)
+	}
+	if len(filterIPv4Addrs(nil)) != 0 {
+		t.Fatal("filterIPv4Addrs(nil) must return empty")
+	}
+
+	orderedSingle := orderCFEdgeIPs([]netip.Addr{v4In6})
+	if len(orderedSingle) != 1 || orderedSingle[0] != netip.MustParseAddr("127.0.0.1") || !orderedSingle[0].Is4() {
+		t.Fatalf("orderCFEdgeIPs(single 4-in-6) = %v, want [127.0.0.1]", orderedSingle)
+	}
+
+	isolateTLSEvasionEnv(t)
+	invalidateCfgFileCache("doh_enabled")
+	defer invalidateCfgFileCache("doh_enabled")
+	if err := writeFlag("doh_enabled", false); err != nil {
+		t.Fatal(err)
+	}
+	if ips, err := resolveHostIPv4(context.Background(), nil, "localhost", 500*time.Millisecond, 2*time.Second); err == nil && len(ips) > 0 {
+		for _, ip := range ips {
+			if !ip.Is4() {
+				t.Fatalf("resolveHostIPv4 returned non-IPv4 %v (4-in-6=%v)", ip, ip.Is4In6())
+			}
+		}
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, acceptErr := ln.Accept()
+		if acceptErr == nil && c != nil {
+			_ = c.Close()
+		}
+	}()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ws, usedIP, err := dialEdgeWSAttempts(ctx, edgeDialConfig{
+		ips:            []netip.Addr{v4In6},
+		port:           portStr,
+		orderIPs:       true,
+		hostKey:        "kws2.dpi-e2e.test",
+		attemptTimeout: time.Second,
+		dialTimeout:    time.Second,
+		connectWS: func(_ context.Context, raw net.Conn, _ utls.ClientHelloID) (*wsConn, error) {
+			return &wsConn{conn: raw}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("dialEdgeWSAttempts failed on 4-in-6 loopback: %v", err)
+	}
+	if ws != nil {
+		_ = ws.Close()
+	}
+	if usedIP != "127.0.0.1" {
+		t.Fatalf("usedIP = %q, want 127.0.0.1", usedIP)
+	}
+}
