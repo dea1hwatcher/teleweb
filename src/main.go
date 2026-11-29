@@ -1263,6 +1263,10 @@ func customCFDomainCached() string {
 	return cachedFileRead("custom-cf-domain", func() any { return readCustomCFDomain() }).(string)
 }
 
+func utlsFirefoxCached() bool {
+	return cachedFileRead("utls_firefox", func() any { return readFlag("utls_firefox", false) }).(bool)
+}
+
 func readFlag(name string, defaultValue bool) bool {
 	b, err := os.ReadFile(path(name))
 	if err != nil {
@@ -1276,13 +1280,23 @@ func readFlag(name string, defaultValue bool) bool {
 	return value == "1"
 }
 
+func invalidateCfgFileCache(name string) {
+	cfgFileCache.mu.Lock()
+	delete(cfgFileCache.entries, name)
+	cfgFileCache.mu.Unlock()
+}
+
 func writeFlag(name string, v bool) error {
 	ensureDir()
 	value := "0\n"
 	if v {
 		value = "1\n"
 	}
-	return os.WriteFile(path(name), []byte(value), 0600)
+	err := os.WriteFile(path(name), []byte(value), 0600)
+	if err == nil {
+		invalidateCfgFileCache(name)
+	}
+	return err
 }
 
 func readCFPriority() bool         { return readFlag("cf-priority", false) }
@@ -1307,12 +1321,17 @@ func writeCustomCFDomain(d string) error {
 	d = strings.ToLower(strings.TrimSpace(d))
 	if d == "" {
 		_ = os.Remove(path("custom-cf-domain"))
+		invalidateCfgFileCache("custom-cf-domain")
 		return nil
 	}
 	if !domainPattern.MatchString(d) || strings.HasSuffix(d, ".web.telegram.org") || d == "web.telegram.org" {
 		return fmt.Errorf("invalid domain: %s", d)
 	}
-	return os.WriteFile(path("custom-cf-domain"), []byte(d+"\n"), 0600)
+	err := os.WriteFile(path("custom-cf-domain"), []byte(d+"\n"), 0600)
+	if err == nil {
+		invalidateCfgFileCache("custom-cf-domain")
+	}
+	return err
 }
 
 func normalizeWorkerAddress(w string) string {
@@ -1359,9 +1378,14 @@ func writeCustomCFWorker(w string) error {
 	}
 	if w == "" {
 		_ = os.Remove(path("custom-cf-worker"))
+		invalidateCfgFileCache("custom-cf-worker")
 		return nil
 	}
-	return os.WriteFile(path("custom-cf-worker"), []byte(w+"\n"), 0600)
+	err := os.WriteFile(path("custom-cf-worker"), []byte(w+"\n"), 0600)
+	if err == nil {
+		invalidateCfgFileCache("custom-cf-worker")
+	}
+	return err
 }
 
 var (
@@ -6336,7 +6360,7 @@ func availablePublicWorkers(dc int) []string {
 	out := make([]string, 0, n)
 	for i := 0; i < n; i++ {
 		w := publicTunnelWorkers[(start+i)%n]
-		if w != "" && !isWorkerInCooldown(w, dc) {
+		if host := workerHostOnly(w); host != "" && !isWorkerInCooldown(host, dc) {
 			out = append(out, w)
 		}
 	}
@@ -7307,7 +7331,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 	var deferCandidates []dialCandidate
 
 	// 1. Cloudflare Worker candidate
-	if worker != "" {
+	if worker != "" && !isWorkerInCooldown(workerHostOnly(worker), dc) {
 		workerHost := worker
 		dst := workerDstForDC(dc)
 		if isTest {
@@ -7321,9 +7345,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 				return dialCFWorker(c, dc, dst, workerHost, isTest)
 			},
 		}
-		if isWorkerInCooldown(workerHost, dc) {
-			deferCandidates = append(deferCandidates, candWorker)
-		} else if cfPriority {
+		if cfPriority {
 			// When CF front domains are available, do not start Worker ahead of
 			// them at 0ms. Putting Worker ahead causes it to always win at ~190ms
 			// and cancel stable fronts, risking mid-session stalls. Place Worker
@@ -7442,7 +7464,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 		candDirect := dialCandidate{
 			name: fmt.Sprintf("direct (%s@%s)", targetHost, ipAddr),
 			dial: func(c context.Context) (*wsConn, error) {
-				for attempt := 0; attempt < 2; attempt++ {
+				for escalations := 0; ; escalations++ {
 					attemptCtx, cancel := context.WithTimeout(c, 2500*time.Millisecond)
 					raw, err := trackedDial(attemptCtx, "tcp4", net.JoinHostPort(ipStr, "443"), 1200*time.Millisecond)
 					if err != nil {
@@ -7457,12 +7479,11 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 					if err == nil {
 						return ws, nil
 					}
-					if attempt == 0 && handleTLSHandshakeFailure(c, targetHost, err) && remainingDialBudget(c) >= 800*time.Millisecond {
+					if escalations < maxTLSEvasionEscalations && handleTLSHandshakeFailure(c, targetHost, err) && remainingDialBudget(c) >= 800*time.Millisecond {
 						continue
 					}
 					return nil, err
 				}
-				return nil, errors.New("direct dial retries exhausted")
 			},
 		}
 		if !cfPriority && !(isMedia && globalMediaCircuitBreaker.IsBlocked(dc)) {
@@ -7707,6 +7728,102 @@ func resolveHostIPv4(ctx context.Context, resolver *net.Resolver, host string, d
 	return resolver.LookupNetIP(dnsCtx, "ip4", host)
 }
 
+const maxTLSEvasionEscalations = 3
+
+type edgeDialConfig struct {
+	ips            []netip.Addr
+	port           string
+	orderIPs       bool
+	hostKey        string
+	attemptTimeout time.Duration
+	dialTimeout    time.Duration
+	trackEdgeIP    bool
+	onAttemptDone  func(ipStr string, tcpPhase bool, err error)
+	onFailure      func(err error, escalated bool) (terminal bool)
+	connectWS      func(attemptCtx context.Context, raw net.Conn, helloID utls.ClientHelloID) (*wsConn, error)
+}
+
+func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, string, error) {
+	port := cfg.port
+	if port == "" {
+		port = "443"
+	}
+	ips := make([]netip.Addr, 0, len(cfg.ips))
+	for _, ip := range cfg.ips {
+		if ip.Is4() {
+			ips = append(ips, ip)
+		}
+	}
+	if len(ips) == 0 {
+		return nil, "", errors.New("DNS returned no IPv4 addresses")
+	}
+	if cfg.orderIPs {
+		ips = orderCFEdgeIPs(ips)
+	}
+
+	var lastErr error
+	var lastIP string
+	escalations := 0
+	for i := 0; i < len(ips); i++ {
+		if ctx.Err() != nil {
+			return nil, lastIP, ctx.Err()
+		}
+		ipStr := ips[i].String()
+		lastIP = ipStr
+		attemptCtx, cancel := context.WithTimeout(ctx, cfg.attemptTimeout)
+		raw, e := trackedDial(attemptCtx, "tcp4", net.JoinHostPort(ipStr, port), cfg.dialTimeout)
+		if e != nil {
+			cancel()
+			if cfg.onAttemptDone != nil {
+				cfg.onAttemptDone(ipStr, true, e)
+			}
+			if cfg.trackEdgeIP && (isTimeout(e) || isTimeoutText(e.Error())) {
+				cfEdgeIPMarkFail(ipStr)
+				if cfg.onFailure != nil && cfg.onFailure(e, false) {
+					return nil, ipStr, e
+				}
+			}
+			if ctx.Err() != nil {
+				return nil, ipStr, ctx.Err()
+			}
+			lastErr = e
+			continue
+		}
+		if cfg.trackEdgeIP {
+			cfEdgeIPMarkReachable(ipStr)
+		}
+		setConnSockOpts(raw)
+		helloID := utls.HelloChrome_Auto
+		if i%2 == 1 || utlsFirefoxCached() {
+			helloID = utls.HelloFirefox_Auto
+		}
+		ws, e := cfg.connectWS(attemptCtx, raw, helloID)
+		cancel()
+		if cfg.onAttemptDone != nil {
+			cfg.onAttemptDone(ipStr, false, e)
+		}
+		if e == nil {
+			return ws, ipStr, nil
+		}
+		_ = raw.Close()
+		if ctx.Err() != nil {
+			return nil, ipStr, ctx.Err()
+		}
+		escalated := handleTLSHandshakeFailure(ctx, cfg.hostKey, e)
+		if escalated && i == len(ips)-1 && escalations < maxTLSEvasionEscalations && remainingDialBudget(ctx) >= 700*time.Millisecond {
+			escalations++
+			lastErr = e
+			i--
+			continue
+		}
+		if cfg.onFailure != nil && cfg.onFailure(e, escalated) {
+			return nil, ipStr, e
+		}
+		lastErr = e
+	}
+	return nil, lastIP, lastErr
+}
+
 func dialCFHost(ctx context.Context, resolver *net.Resolver, host string) (*wsConn, error) {
 	release, err := acquireCFDialSlot(ctx)
 	if err != nil {
@@ -7718,68 +7835,34 @@ func dialCFHost(ctx context.Context, resolver *net.Resolver, host string) (*wsCo
 	if err != nil {
 		return nil, fmt.Errorf("DNS: %w", err)
 	}
-	ips = orderCFEdgeIPs(ips)
 	hostKey := tlsEvasionHostKey(host, true)
-	var last error
-	retriedLastIP := false
-	for i := 0; i < len(ips); i++ {
-		ip := ips[i]
-		if !ip.Is4() {
-			continue
-		}
-		ipStr := ip.String()
-		attemptCtx, cancel := context.WithTimeout(ctx, 2000*time.Millisecond)
-		raw, e := trackedDial(attemptCtx, "tcp4", net.JoinHostPort(ipStr, "443"), 1200*time.Millisecond)
-		if e == nil {
-			cfEdgeIPMarkReachable(ipStr)
-			setConnSockOpts(raw)
-			var ws *wsConn
-			helloID := utls.HelloChrome_Auto
-			if i%2 == 1 || readFlag("utls_firefox", false) {
-				helloID = utls.HelloFirefox_Auto
-			}
-			ws, e = finishTelegramWS(attemptCtx, raw, host, helloID)
-			if e == nil {
-				cancel()
-				clearRouteHealth(host)
-				if ws.cfPoP != "" {
-					noteDomainPoP(host, ws.cfPoP)
-				}
-				return ws, nil
-			}
-			_ = raw.Close()
-			escalated := handleTLSHandshakeFailure(ctx, hostKey, e)
-			if escalated && i == len(ips)-1 && !retriedLastIP && remainingDialBudget(ctx) >= 700*time.Millisecond {
-				retriedLastIP = true
-				cancel()
-				last = e
-				i--
-				continue
-			}
+	ws, _, err := dialEdgeWSAttempts(ctx, edgeDialConfig{
+		ips:            ips,
+		orderIPs:       true,
+		hostKey:        hostKey,
+		attemptTimeout: 2000 * time.Millisecond,
+		dialTimeout:    1200 * time.Millisecond,
+		trackEdgeIP:    true,
+		onFailure: func(e error, escalated bool) bool {
 			if !escalated && shouldPenalizeRoute(ctx, e) {
 				noteRouteHTTPFailure(host, e)
 			}
 			// A rejected route will reject the next IP the same way: stop
 			// trying this host instead of burning the dial budget on it.
-			if routeHTTPRejection(strings.ToLower(e.Error())) != routeRejectNone {
-				cancel()
-				return nil, e
-			}
-		} else {
-			if isTimeout(e) || isTimeoutText(e.Error()) {
-				cfEdgeIPMarkFail(ipStr)
-				if shouldPenalizeRoute(ctx, e) {
-					noteRouteHTTPFailure(host, e)
-				}
-			}
-		}
-		cancel()
-		last = e
+			return routeHTTPRejection(strings.ToLower(e.Error())) != routeRejectNone
+		},
+		connectWS: func(attemptCtx context.Context, raw net.Conn, helloID utls.ClientHelloID) (*wsConn, error) {
+			return finishTelegramWS(attemptCtx, raw, host, helloID)
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
-	if last == nil {
-		last = errors.New("DNS returned no IPv4 addresses")
+	clearRouteHealth(host)
+	if ws.cfPoP != "" {
+		noteDomainPoP(host, ws.cfPoP)
 	}
-	return nil, last
+	return ws, nil
 }
 
 func configuredFrontingSNI() string {
@@ -7936,7 +8019,7 @@ func finishTLSAndUpgrade(ctx context.Context, raw net.Conn, host, path string, h
 	helloID := utls.HelloChrome_Auto
 	if len(helloIDs) > 0 {
 		helloID = helloIDs[0]
-	} else if readFlag("utls_firefox", false) {
+	} else if utlsFirefoxCached() {
 		helloID = utls.HelloFirefox_Auto
 	}
 	wrappedRaw := newTLSSplitConn(raw, profile)
@@ -7976,11 +8059,21 @@ func cleanHTTPErrorBody(body []byte) string {
 	}
 	lower := strings.ToLower(msg)
 	if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<div") {
-		var code string
-		if idx := strings.Index(lower, "error 1"); idx != -1 && idx+10 <= len(msg) {
-			code = sanitizeLogLine(msg[idx:idx+10], 60)
-		} else if idx := strings.Index(lower, "error code: 1"); idx != -1 && idx+15 <= len(msg) {
-			code = sanitizeLogLine(msg[idx:idx+15], 60)
+		extractCFErrorCode := func(marker string) string {
+			idx := strings.Index(lower, marker)
+			if idx == -1 {
+				return ""
+			}
+			// Include the leading '1' from marker plus up to 3 trailing digits (e.g. 1015, 1027, 1101).
+			end := idx + len(marker)
+			for i := 0; i < 3 && end < len(msg) && msg[end] >= '0' && msg[end] <= '9'; i++ {
+				end++
+			}
+			return sanitizeLogLine(msg[idx:end], 60)
+		}
+		code := extractCFErrorCode("error 1")
+		if code == "" {
+			code = extractCFErrorCode("error code: 1")
 		}
 		if start := strings.Index(lower, "<title>"); start != -1 {
 			start += len("<title>")
@@ -8141,60 +8234,39 @@ func dialCFWorker(ctx context.Context, dc int, dstIP, worker string, isTest bool
 		return nil, fmt.Errorf("worker DNS %s: %w", host, err)
 	}
 
-	var lastErr error
-	retriedLastIP := false
-	for i := 0; i < len(ips); i++ {
-		ip := ips[i]
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if !ip.Is4() {
-			continue
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, 3000*time.Millisecond)
-		raw, e := trackedDial(attemptCtx, "tcp4", net.JoinHostPort(ip.String(), "443"), 1500*time.Millisecond)
-		if e != nil {
-			cancel()
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+	ws, _, err := dialEdgeWSAttempts(ctx, edgeDialConfig{
+		ips:            ips,
+		orderIPs:       true,
+		hostKey:        host,
+		attemptTimeout: 3000 * time.Millisecond,
+		dialTimeout:    1500 * time.Millisecond,
+		trackEdgeIP:    false,
+		onFailure: func(e error, _ bool) bool {
+			var rle *RateLimitError
+			if errors.As(e, &rle) {
+				if shouldPenalizeRoute(ctx, e) {
+					markWorkerRateLimit(host, dc, rle)
+				}
+				return true
 			}
-			lastErr = e
-			continue
-		}
-		setConnSockOpts(raw)
-
-		helloID := utls.HelloChrome_Auto
-		if i%2 == 1 || readFlag("utls_firefox", false) {
-			helloID = utls.HelloFirefox_Auto
-		}
-		ws, e := finishWorkerWS(attemptCtx, raw, host, path, helloID)
-		cancel()
-		if e == nil {
-			clearWorkerCooldown(host, dc)
-			return ws, nil
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if handleTLSHandshakeFailure(ctx, host, e) && i == len(ips)-1 && !retriedLastIP && remainingDialBudget(ctx) >= 700*time.Millisecond {
-			retriedLastIP = true
-			lastErr = e
-			i--
-			continue
-		}
-		var rle *RateLimitError
-		if errors.As(e, &rle) {
-			if shouldPenalizeRoute(ctx, e) {
-				markWorkerRateLimit(host, dc, rle)
-			}
-			return nil, e
-		}
-		lastErr = e
+			return false
+		},
+		connectWS: func(attemptCtx context.Context, raw net.Conn, helloID utls.ClientHelloID) (*wsConn, error) {
+			return finishWorkerWS(attemptCtx, raw, host, path, helloID)
+		},
+	})
+	if err == nil {
+		clearWorkerCooldown(host, dc)
+		return ws, nil
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return nil, fmt.Errorf("worker %s: %v", host, lastErr)
+	var rle *RateLimitError
+	if errors.As(err, &rle) {
+		return nil, err
+	}
+	return nil, fmt.Errorf("worker %s: %v", host, err)
 }
 func headerToken(value, token string) bool {
 	for _, part := range strings.Split(value, ",") {
@@ -8208,11 +8280,14 @@ func headerToken(value, token string) bool {
 // runCFTestProbe tests TLS connectivity and WebSocket handshake to a Cloudflare front
 // or Cloudflare Worker endpoint, measuring latency and verifying PoP/CF-Ray.
 func runCFTestProbe(rawTarget string) (map[string]any, error) {
-	target := strings.TrimSpace(rawTarget)
-	target = strings.TrimPrefix(target, "https://")
-	target = strings.TrimPrefix(target, "http://")
-	target = strings.TrimRight(target, "/")
+	trimHTTPTarget := func(s string) string {
+		s = strings.TrimSpace(s)
+		s = strings.TrimPrefix(s, "https://")
+		s = strings.TrimPrefix(s, "http://")
+		return strings.TrimRight(s, "/")
+	}
 
+	target := trimHTTPTarget(rawTarget)
 	if target == "" {
 		if cw := readCustomCFWorker(); cw != "" {
 			target = cw
@@ -8226,13 +8301,23 @@ func runCFTestProbe(rawTarget string) (map[string]any, error) {
 				target = "web.telegram.org"
 			}
 		}
+		target = trimHTTPTarget(target)
 	}
 
-	target = strings.TrimPrefix(target, "https://")
-	target = strings.TrimPrefix(target, "http://")
-	target = strings.TrimRight(target, "/")
+	hostPart := target
+	if slash := strings.IndexByte(hostPart, '/'); slash != -1 {
+		hostPart = hostPart[:slash]
+	}
+	if idx := strings.IndexByte(hostPart, '?'); idx != -1 {
+		hostPart = hostPart[:idx]
+	}
+	customWorker := readCustomCFWorker()
+	isWorker := strings.Contains(hostPart, "workers.dev") ||
+		strings.HasPrefix(strings.ToLower(hostPart), "worker.") ||
+		strings.Contains(target, "/apiws") ||
+		strings.Contains(target, "?dst=") ||
+		(customWorker != "" && strings.EqualFold(workerHostOnly(target), workerHostOnly(customWorker)))
 
-	isWorker := strings.Contains(target, "workers.dev") || strings.Contains(target, "worker")
 	var host, path string
 	var honorFrontingSNI bool
 	var ips []netip.Addr
@@ -8242,13 +8327,7 @@ func runCFTestProbe(rawTarget string) (map[string]any, error) {
 		host, path = buildWorkerTarget(target, "/apiws", dcSpecs[2].workerDst, 2)
 		honorFrontingSNI = false
 	} else {
-		host = target
-		if slash := strings.IndexByte(host, '/'); slash != -1 {
-			host = host[:slash]
-		}
-		if idx := strings.IndexByte(host, '?'); idx != -1 {
-			host = host[:idx]
-		}
+		host = hostPart
 		if addr, err := netip.ParseAddr(host); err == nil {
 			honorFrontingSNI = true
 			ips = []netip.Addr{addr}
@@ -8280,55 +8359,57 @@ func runCFTestProbe(rawTarget string) (map[string]any, error) {
 		}, nil
 	}
 
-	ip := ips[0]
-	hostKey := tlsEvasionHostKey(host, honorFrontingSNI)
-	var start time.Time
-	var ws *wsConn
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		dialCtx, dialCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
-		start = time.Now()
-		var raw net.Conn
-		raw, err = trackedDial(dialCtx, "tcp4", net.JoinHostPort(ip.String(), "443"), 2*time.Second)
-		if err != nil {
-			dialCancel()
-			latencyMs := time.Since(start).Milliseconds()
-			return map[string]any{
-				"ok":         false,
-				"reachable":  false,
-				"target":     target,
-				"host":       host,
-				"ip":         ip.String(),
-				"latency_ms": latencyMs,
-				"pop":        "",
-				"cf_ray":     "",
-				"error":      fmt.Sprintf("TCP dial to %s:443 failed: %v", ip.String(), err),
-			}, nil
-		}
-		setConnSockOpts(raw)
-
-		ws, err = finishTLSAndUpgrade(dialCtx, raw, host, path, honorFrontingSNI, utls.HelloChrome_Auto)
-		dialCancel()
-		if err == nil {
-			break
-		}
-		if attempt == 0 && handleTLSHandshakeFailure(ctx, hostKey, err) && remainingDialBudget(ctx) >= 700*time.Millisecond {
-			continue
-		}
-		break
-	}
-	latencyMs := time.Since(start).Milliseconds()
+	release, err := acquireCFDialSlot(ctx)
 	if err != nil {
 		return map[string]any{
 			"ok":         false,
 			"reachable":  false,
 			"target":     target,
 			"host":       host,
-			"ip":         ip.String(),
+			"ip":         ips[0].String(),
+			"latency_ms": 0,
+			"pop":        "",
+			"cf_ray":     "",
+			"error":      fmt.Sprintf("CF dial slot busy: %v", err),
+		}, nil
+	}
+	defer release()
+
+	hostKey := tlsEvasionHostKey(host, honorFrontingSNI)
+	var lastAttemptTCP bool
+	start := time.Now()
+	ws, usedIP, err := dialEdgeWSAttempts(ctx, edgeDialConfig{
+		ips:            ips,
+		orderIPs:       true,
+		hostKey:        hostKey,
+		attemptTimeout: 3500 * time.Millisecond,
+		dialTimeout:    2 * time.Second,
+		trackEdgeIP:    false,
+		onAttemptDone: func(_ string, tcpPhase bool, e error) {
+			if e != nil {
+				lastAttemptTCP = tcpPhase
+			}
+		},
+		connectWS: func(dialCtx context.Context, raw net.Conn, helloID utls.ClientHelloID) (*wsConn, error) {
+			return finishTLSAndUpgrade(dialCtx, raw, host, path, honorFrontingSNI, helloID)
+		},
+	})
+	latencyMs := time.Since(start).Milliseconds()
+	if err != nil {
+		errMsg := fmt.Sprintf("TLS/WebSocket handshake failed: %v", err)
+		if lastAttemptTCP {
+			errMsg = fmt.Sprintf("TCP dial to %s:443 failed: %v", usedIP, err)
+		}
+		return map[string]any{
+			"ok":         false,
+			"reachable":  false,
+			"target":     target,
+			"host":       host,
+			"ip":         usedIP,
 			"latency_ms": latencyMs,
 			"pop":        "",
 			"cf_ray":     "",
-			"error":      fmt.Sprintf("TLS/WebSocket handshake failed: %v", err),
+			"error":      errMsg,
 		}, nil
 	}
 	cfPop := ws.cfPoP
@@ -8343,7 +8424,7 @@ func runCFTestProbe(rawTarget string) (map[string]any, error) {
 		"reachable":  true,
 		"target":     target,
 		"host":       host,
-		"ip":         ip.String(),
+		"ip":         usedIP,
 		"latency_ms": latencyMs,
 		"pop":        cfPop,
 		"cf_ray":     cfRay,

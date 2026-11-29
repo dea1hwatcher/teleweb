@@ -72,8 +72,14 @@ func newWsPool(parentCtx context.Context, size int) *WsPool {
 }
 
 func (p *WsPool) getQueue(slot poolSlot) (chan *poolEntry, *atomic.Int32) {
-	qVal, _ := p.queues.LoadOrStore(slot, make(chan *poolEntry, 8))
-	rfVal, _ := p.refilling.LoadOrStore(slot, &atomic.Int32{})
+	qVal, ok := p.queues.Load(slot)
+	if !ok {
+		qVal, _ = p.queues.LoadOrStore(slot, make(chan *poolEntry, 8))
+	}
+	rfVal, ok2 := p.refilling.Load(slot)
+	if !ok2 {
+		rfVal, _ = p.refilling.LoadOrStore(slot, &atomic.Int32{})
+	}
 	return qVal.(chan *poolEntry), rfVal.(*atomic.Int32)
 }
 
@@ -238,6 +244,10 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 			entry := &poolEntry{ws: ws, createdAt: time.Now()}
 			select {
 			case q <- entry:
+				if int(p.size.Load()) <= 0 || p.ctx.Err() != nil {
+					p.drainAll()
+					return
+				}
 			case <-p.ctx.Done():
 				_ = ws.Close()
 				return
@@ -286,6 +296,15 @@ func (p *WsPool) StartRotation() {
 }
 
 func (p *WsPool) rotate() {
+	if p == globalWsPool {
+		if cur := readPoolSize(); int32(cur) != p.size.Load() {
+			p.size.Store(int32(cur))
+			if cur <= 0 {
+				p.drainAll()
+				return
+			}
+		}
+	}
 	now := time.Now()
 
 	p.queues.Range(func(key, value any) bool {
