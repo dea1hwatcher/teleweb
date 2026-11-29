@@ -90,12 +90,36 @@ function Safe-Copy([string]$src, [string]$dst) {
 # Helper: zip directory with forward slashes
 function Pack-Zip([string]$sourceDir, [string]$zipFile) {
     if (Test-Path $zipFile) { Remove-Item $zipFile -Force }
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+    if ($pyCmd) {
+        $pyScript = @'
+import os, sys, zipfile
+src, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for root, _, files in os.walk(src):
+        for fname in sorted(files):
+            full = os.path.join(root, fname)
+            rel = os.path.relpath(full, src).replace("\\", "/")
+            zi = zipfile.ZipInfo(rel)
+            zi.create_system = 3
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            is_exec = rel.endswith(".sh") or fname in ("tgws",)
+            zi.external_attr = (0o100755 if is_exec else 0o100644) << 16
+            with open(full, "rb") as fp:
+                zf.writestr(zi, fp.read())
+'@
+        & $pyCmd.Source -c $pyScript $sourceDir $zipFile
+        if ($LASTEXITCODE -eq 0) { return }
+    }
     $zipStream = [System.IO.File]::Create($zipFile)
     $archive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($f in Get-ChildItem $sourceDir -Recurse -File) {
             $rel = $f.FullName.Substring($sourceDir.Length + 1).Replace('\', '/')
             $entry = $archive.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::Optimal)
+            $isExec = $rel.EndsWith(".sh") -or ($f.Name -eq "tgws")
+            $entry.ExternalAttributes = $(if ($isExec) { 0x81ED -shl 16 } else { 0x81A4 -shl 16 })
             $es = $entry.Open()
             $fs = [System.IO.File]::OpenRead($f.FullName)
             try { $fs.CopyTo($es) } finally { $fs.Dispose(); $es.Dispose() }
@@ -162,7 +186,7 @@ if (-not $SkipAndroid) {
         $expectedZipName = "teleweb-$Version-multiarch.zip"
         $rootZip = Join-Path $RootDir $expectedZipName
         if (Test-Path $rootZip) {
-            Safe-Copy $rootZip (Join-Path $DistDir $expectedZipName)
+            Move-Item $rootZip (Join-Path $DistDir $expectedZipName) -Force
             Write-Host "  [OK] Staged $expectedZipName to $DistDir" -ForegroundColor Green
         }
     }

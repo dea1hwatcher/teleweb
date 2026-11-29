@@ -4,7 +4,6 @@
 set -e
 
 PREFIX=/usr/local/bin
-SHARE=/usr/local/share/teleweb
 STATE=/var/lib/teleweb
 UNIT=/etc/systemd/system/teleweb.service
 SRC_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -14,7 +13,7 @@ SRC_DIR=$(cd "$(dirname "$0")" && pwd)
 command -v iptables >/dev/null 2>&1 || echo "warning: iptables not found; install iptables (or nftables with iptables-nft) first" >&2
 
 install -Dm755 "$SRC_DIR/tgws" "$PREFIX/tgws"
-mkdir -p "$SHARE" "$STATE"
+mkdir -p "$STATE"
 chmod 700 "$STATE"
 
 cat > "$UNIT" <<'EOF'

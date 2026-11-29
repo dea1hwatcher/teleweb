@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -109,9 +108,56 @@ func isPidAlive(pid int) bool {
 	return code == stillActive
 }
 
+func verifyTGWSProcessPID(pid int) error {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+
+	var buf [windows.MAX_PATH]uint16
+	sz := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &sz); err != nil {
+		return nil // image name unavailable; caller already verified PID exists
+	}
+	base := strings.ToLower(filepath.Base(windows.UTF16ToString(buf[:sz])))
+	selfBase := ""
+	if exe, err := os.Executable(); err == nil {
+		selfBase = strings.ToLower(filepath.Base(exe))
+	}
+	if strings.HasPrefix(base, "tgws") || strings.HasPrefix(base, "teleweb") || (selfBase != "" && base == selfBase) {
+		return nil
+	}
+	return fmt.Errorf("PID %d belongs to %q, refusing to terminate unrelated process", pid, base)
+}
+
+func stopEventNameForPID(pid int) string {
+	return fmt.Sprintf("Local\\TeleWEB_Stop_%d", pid)
+}
+
 func killProcess(pid int) error {
 	if pid <= 1 {
 		return nil
+	}
+	if err := verifyTGWSProcessPID(pid); err != nil {
+		return err
+	}
+	if evName, err := windows.UTF16PtrFromString(stopEventNameForPID(pid)); err == nil {
+		if ev, openErr := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, evName); openErr == nil {
+			_ = windows.SetEvent(ev)
+			_ = windows.CloseHandle(ev)
+			return nil
+		}
+	}
+	return killProcessForce(pid)
+}
+
+func killProcessForce(pid int) error {
+	if pid <= 1 {
+		return nil
+	}
+	if err := verifyTGWSProcessPID(pid); err != nil {
+		return err
 	}
 	p, err := os.FindProcess(pid)
 	if err != nil {
@@ -120,12 +166,24 @@ func killProcess(pid int) error {
 	return p.Kill()
 }
 
-func killProcessForce(pid int) error {
-	return killProcess(pid)
-}
-
 func notifySignals(ch chan<- os.Signal) {
-	signal.Notify(ch, os.Interrupt)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	evName, err := windows.UTF16PtrFromString(stopEventNameForPID(os.Getpid()))
+	if err != nil {
+		return
+	}
+	ev, err := windows.CreateEvent(nil, 1, 0, evName)
+	if err != nil || ev == 0 {
+		return
+	}
+	go func() {
+		defer windows.CloseHandle(ev)
+		_, _ = windows.WaitForSingleObject(ev, windows.INFINITE)
+		select {
+		case ch <- syscall.SIGTERM:
+		default:
+		}
+	}()
 }
 
 // originalDestination is resolved through the NAT table published by the
@@ -138,15 +196,6 @@ func originalDestination(c net.Conn) (netip.AddrPort, error) {
 		}
 	}
 	return netip.AddrPort{}, errNoOriginalDst
-}
-
-func serverListening() bool {
-	c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", defaultPort), 300*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = c.Close()
-	return true
 }
 
 func setReuseAddr(raw syscall.RawConn) error {
@@ -192,7 +241,7 @@ func localProxyPointsAtOurPort(proxyServer string) bool {
 		if port != ourPort {
 			continue
 		}
-		if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+		if isLoopbackHost(host) {
 			return true
 		}
 	}

@@ -82,7 +82,6 @@ fi
 
 chown -R 0:0 /data/adb/teleweb 2>/dev/null
 chmod 0700 /data/adb/teleweb 2>/dev/null
-[ -f /data/adb/teleweb/config.json ] && chmod 0600 /data/adb/teleweb/config.json 2>/dev/null
 
 # Apply SELinux context hardening and SuSFS path protection if supported
 chcon -R u:object_r:system_file:s0 /data/adb/teleweb 2>/dev/null || true
@@ -100,8 +99,17 @@ for susfs_bin in /data/adb/ksu/bin/ksu_susfs /data/adb/ap/bin/ksu_susfs /data/ad
   fi
 done
 
-# Stop previous daemon before upgrading
+# Stop previous supervisor and daemon before upgrading so ensure loop cannot respawn old binary
 export TELEWEB_DIR=/data/adb/teleweb
+if [ -f "$TELEWEB_DIR/supervisor.pid" ]; then
+  OLD_SPID=$(cat "$TELEWEB_DIR/supervisor.pid" 2>/dev/null | tr -d '\r\n ')
+  if [ -n "$OLD_SPID" ] && [ -d "/proc/$OLD_SPID" ]; then
+    kill "$OLD_SPID" >/dev/null 2>&1 || true
+    sleep 1
+    kill -9 "$OLD_SPID" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TELEWEB_DIR/supervisor.lock" "$TELEWEB_DIR/supervisor.pid" 2>/dev/null || true
+fi
 if [ -x "/data/adb/modules/teleweb/bin/tgws" ]; then
   /data/adb/modules/teleweb/bin/tgws stop >/dev/null 2>&1 || true
 fi

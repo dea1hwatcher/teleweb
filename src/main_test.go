@@ -36,6 +36,7 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestParseProcCgroups(t *testing.T) {
@@ -2064,8 +2065,17 @@ func TestWsPool_Lifecycle(t *testing.T) {
 }
 
 func TestDoH_ParsingAndCache(t *testing.T) {
+	oldBase := getBaseDir()
 	tmpDir := t.TempDir()
+	setBaseDir(tmpDir)
 	t.Setenv("TELEWEB_DIR", tmpDir)
+	invalidateCfgFileCache("doh_enabled")
+	dohCache.Delete("kws2.test.invalid")
+	t.Cleanup(func() {
+		dohCache.Delete("kws2.test.invalid")
+		invalidateCfgFileCache("doh_enabled")
+		setBaseDir(oldBase)
+	})
 
 	if err := writeDoHEnabled(true); err != nil {
 		t.Fatalf("failed to write doh enabled: %v", err)
@@ -2074,22 +2084,49 @@ func TestDoH_ParsingAndCache(t *testing.T) {
 		t.Fatalf("expected dohEnabled to be true")
 	}
 
-	// Mock DoH server returning DNS JSON
+	// Mock RFC 8484 DoH server decoding wire DNS POST and replying with A records.
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		name := r.URL.Query().Get("name")
-		if name != "kws2.test.invalid" {
+		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/dns-message" {
+			http.Error(w, "expected RFC 8484 POST application/dns-message", http.StatusBadRequest)
+			return
+		}
+		reqBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var p dnsmessage.Parser
+		hdr, err := p.Start(reqBytes)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		q, err := p.Question()
+		if err != nil || q.Name.String() != "kws2.test.invalid." {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
-		w.Header().Set("Content-Type", "application/dns-json")
-		resp := dohResponse{
-			Status: 0,
-			Answer: []dohAnswer{
-				{Name: "kws2.test.invalid", Type: 1, TTL: 120, Data: "104.21.12.34"},
-				{Name: "kws2.test.invalid", Type: 1, TTL: 120, Data: "172.67.56.78"},
-			},
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+			ID:                 hdr.ID,
+			Response:           true,
+			RecursionDesired:   true,
+			RecursionAvailable: true,
+			RCode:              dnsmessage.RCodeSuccess,
+		})
+		_ = b.StartQuestions()
+		_ = b.Question(q)
+		_ = b.StartAnswers()
+		for _, ip4 := range [][4]byte{{104, 21, 12, 34}, {172, 67, 56, 78}} {
+			_ = b.AResource(dnsmessage.ResourceHeader{
+				Name:  q.Name,
+				Type:  dnsmessage.TypeA,
+				Class: dnsmessage.ClassINET,
+				TTL:   120,
+			}, dnsmessage.AResource{A: ip4})
 		}
-		_ = json.NewEncoder(w).Encode(resp)
+		wireResp, _ := b.Finish()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(wireResp)
 	})
 
 	server := httptest.NewServer(handler)
@@ -2112,15 +2149,33 @@ func TestDoH_ParsingAndCache(t *testing.T) {
 	if ips[0].String() != "104.21.12.34" || ips[1].String() != "172.67.56.78" {
 		t.Fatalf("unexpected IPs returned: %v", ips)
 	}
+	// Caller slice mutations must not corrupt the cached entry.
+	ips[0] = netip.MustParseAddr("127.0.0.1")
 
-	// Verify cached
 	cachedVal, ok := dohCache.Load("kws2.test.invalid")
 	if !ok {
 		t.Fatalf("expected kws2.test.invalid in dohCache")
 	}
 	cachedEntry := cachedVal.(dohCacheEntry)
-	if len(cachedEntry.ips) != 2 {
-		t.Fatalf("expected 2 cached IPs, got %d", len(cachedEntry.ips))
+	if len(cachedEntry.ips) != 2 || cachedEntry.ips[0].String() != "104.21.12.34" {
+		t.Fatalf("expected immutable cached IPs, got %v", cachedEntry.ips)
+	}
+
+	// Verify JSON compatibility fallback on custom JSON-only endpoints.
+	jsonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/dns-json")
+		_ = json.NewEncoder(w).Encode(dohResponse{
+			Status: 0,
+			Answer: []dohAnswer{{Name: "json.test.invalid", Type: 1, TTL: 90, Data: "1.2.3.4"}},
+		})
+	}))
+	defer jsonSrv.Close()
+	dohCache.Delete("json.test.invalid")
+	defer dohCache.Delete("json.test.invalid")
+	setDoHEndpoints([]string{jsonSrv.URL})
+	jsonIPs, err := resolveDoHRace(ctx, "json.test.invalid")
+	if err != nil || len(jsonIPs) != 1 || jsonIPs[0].String() != "1.2.3.4" {
+		t.Fatalf("JSON DoH fallback failed: ips=%v err=%v", jsonIPs, err)
 	}
 
 	// Test DoH disabled
@@ -2132,8 +2187,15 @@ func TestDoH_ParsingAndCache(t *testing.T) {
 }
 
 func TestDoHOutageCooldown(t *testing.T) {
+	oldBase := getBaseDir()
 	tmpDir := t.TempDir()
+	setBaseDir(tmpDir)
 	t.Setenv("TELEWEB_DIR", tmpDir)
+	invalidateCfgFileCache("doh_enabled")
+	t.Cleanup(func() {
+		invalidateCfgFileCache("doh_enabled")
+		setBaseDir(oldBase)
+	})
 
 	resetDoHOutage()
 	defer resetDoHOutage()
@@ -5838,6 +5900,16 @@ func TestCleanHTTPErrorBody(t *testing.T) {
 			expected: "Attention Required! | Cloudflare (Error 1015)",
 		},
 		{
+			name:     "cloudflare html with Error code: 1015",
+			input:    `<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><p>Error code: 1015</p></body></html>`,
+			expected: "Attention Required! | Cloudflare (Error code: 1015)",
+		},
+		{
+			name:     "cloudflare html with Error code: 1027",
+			input:    `<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><p>Error code: 1027</p></body></html>`,
+			expected: "Attention Required! | Cloudflare (Error code: 1027)",
+		},
+		{
 			name: "cloudflare html with title already containing error code",
 			input: `<!DOCTYPE html><html><head><title>Error 1015: You are being rate limited | Cloudflare</title></head>
 			<body><div id="cf-error-details"><h1>Error 1015: You are being rate limited</h1></div></body></html>`,
@@ -5863,6 +5935,15 @@ func TestCleanHTTPErrorBody(t *testing.T) {
 				t.Errorf("cleanHTTPErrorBody(%q) = %q, want %q", tc.input, got, tc.expected)
 			}
 		})
+	}
+	for _, codeInput := range []string{
+		`<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><p>Error code: 1015</p></body></html>`,
+		`<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><p>Error code: 1027</p></body></html>`,
+	} {
+		cleaned := cleanHTTPErrorBody([]byte(codeInput))
+		if got := routeHTTPRejection(strings.ToLower(cleaned)); got != routeRejectRateLimit {
+			t.Errorf("routeHTTPRejection(%q) = %d, want routeRejectRateLimit (%d)", cleaned, got, routeRejectRateLimit)
+		}
 	}
 }
 
@@ -7126,5 +7207,442 @@ func TestBuildRootCertPool_AdditiveSystemAndCustomCerts(t *testing.T) {
 	}
 	if sysPool, sysErr := x509.SystemCertPool(); sysErr == nil && sysPool != nil && pool.Equal(x509.NewCertPool()) {
 		t.Fatal("expected buildRootCertPool to preserve system CAs when available")
+	}
+}
+
+func TestH2PostPacket_CanceledContextDoesNotBlacklistHost(t *testing.T) {
+	h2FailsMu.Lock()
+	origFails := h2Fails
+	h2Fails = make(map[string]time.Time)
+	h2FailsMu.Unlock()
+	defer func() {
+		h2FailsMu.Lock()
+		h2Fails = origFails
+		h2FailsMu.Unlock()
+	}()
+
+	h2SuccessMu.Lock()
+	origSuccess := h2Success
+	h2Success = make(map[string]time.Time)
+	h2Success["test-cancel-host"] = time.Now().Add(5 * time.Minute)
+	h2SuccessMu.Unlock()
+	defer func() {
+		h2SuccessMu.Lock()
+		h2Success = origSuccess
+		h2SuccessMu.Unlock()
+	}()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	<-canceledCtx.Done()
+
+	fakeClient := &http.Client{
+		Transport: fakeRoundTripper(func(req *http.Request) (*http.Response, error) {
+			return nil, context.Canceled
+		}),
+	}
+	if res := h2PostPacket(canceledCtx, fakeClient, "https://test-cancel-host/api", "test-cancel-host", []byte("data")); res != nil {
+		t.Fatalf("expected nil response on canceled context, got %v", res)
+	}
+	h2FailsMu.RLock()
+	_, penalized := h2Fails["test-cancel-host"]
+	h2FailsMu.RUnlock()
+	if penalized {
+		t.Fatal("canceled caller context must not blacklist healthy H2 host")
+	}
+	h2SuccessMu.RLock()
+	_, kept := h2Success["test-cancel-host"]
+	h2SuccessMu.RUnlock()
+	if !kept {
+		t.Fatal("canceled caller context must preserve h2Success entry")
+	}
+}
+
+func TestH2ReplySequencer_InOrderExceedsReorderCap(t *testing.T) {
+	var totalBytes int
+	seq := newH2ReplySequencer(func(body []byte) error {
+		totalBytes += len(body)
+		return nil
+	})
+	fiveMiB := make([]byte, 5*1024*1024)
+	if err := seq.push(0, fiveMiB); err != nil {
+		t.Fatalf("in-order 5 MiB reply rejected unexpectedly: %v", err)
+	}
+	if totalBytes != len(fiveMiB) {
+		t.Fatalf("wrote %d bytes, want %d", totalBytes, len(fiveMiB))
+	}
+	if err := seq.push(2, make([]byte, h2MaxBufferedBytes+1)); err == nil {
+		t.Fatal("out-of-order reply exceeding reorder byte cap must still be rejected")
+	}
+}
+
+func TestDoH_FastBootstrapAndOutageCooldown(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	t.Cleanup(func() {
+		logMu.Lock()
+		if logFile != nil {
+			_ = logFile.Close()
+			logFile = nil
+		}
+		logMu.Unlock()
+		setBaseDir(origDir)
+	})
+	if err := writeDoHEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan struct{}, 1)
+	go func() {
+		c, acceptErr := ln.Accept()
+		if acceptErr == nil {
+			_ = c.Close()
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+		}
+	}()
+
+	const bootstrapHost = "doh-bootstrap.test.invalid"
+	origBootstrap := dohBootstrapIPs[bootstrapHost]
+	dohBootstrapIPs[bootstrapHost] = []string{"127.0.0.1"}
+	defer func() {
+		if origBootstrap == nil {
+			delete(dohBootstrapIPs, bootstrapHost)
+		} else {
+			dohBootstrapIPs[bootstrapHost] = origBootstrap
+		}
+	}()
+
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := dialDoHConn(ctx, "tcp4", net.JoinHostPort(bootstrapHost, port))
+	if err != nil {
+		t.Fatalf("dialDoHConn bootstrap fallback failed: %v", err)
+	}
+	_ = conn.Close()
+	<-accepted
+
+	// Closed local endpoint under 1500ms race budget must trip markDoHOutage quickly.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	origEndpoints := append([]string(nil), dohEndpoints...)
+	setDoHEndpoints([]string{"https://" + deadAddr + "/dns-query"})
+	defer setDoHEndpoints(origEndpoints)
+	resetDoHOutage()
+	defer resetDoHOutage()
+
+	dohCache.Delete("fast-outage.invalid")
+	defer dohCache.Delete("fast-outage.invalid")
+
+	raceCtx, raceCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer raceCancel()
+	if _, err := resolveDoHRace(raceCtx, "fast-outage.invalid"); err == nil {
+		t.Fatal("expected error from closed DoH endpoint")
+	}
+	if !isDoHInCooldown() {
+		t.Fatal("expected resolveDoHRace failure within 1.5s budget to trigger markDoHOutage")
+	}
+}
+
+func TestDialCFWorker_CooldownKeyNormalizedWithPath(t *testing.T) {
+	const rawWorker = "https://wkr-norm-test.workers.dev/apiws?dst=149.154.167.220:443&dc=2"
+	host := workerHostOnly(rawWorker)
+	if host != "wkr-norm-test.workers.dev" {
+		t.Fatalf("workerHostOnly(%q) = %q", rawWorker, host)
+	}
+
+	clearWorkerCooldown(host, 2)
+	defer clearWorkerCooldown(host, 2)
+
+	origWorkers := append([]string(nil), publicTunnelWorkers...)
+	publicTunnelWorkers = []string{rawWorker}
+	defer func() { publicTunnelWorkers = origWorkers }()
+
+	markWorkerRateLimit(host, 2, &RateLimitError{StatusCode: 429})
+	if !isWorkerInCooldown(workerHostOnly(rawWorker), 2) {
+		t.Fatal("expected normalized host+path worker URL to match DC2 cooldown")
+	}
+	if avail := availablePublicWorkers(2); len(avail) != 0 {
+		t.Fatalf("availablePublicWorkers(2) returned cooled worker %v", avail)
+	}
+}
+
+func TestOutboundProxyChangeDrainsWsPool(t *testing.T) {
+	outboundSigMu.Lock()
+	origInit := outboundSigInit
+	origSig := lastOutboundSig
+	outboundSigInit = true
+	lastOutboundSig = "direct\x00"
+	outboundSigMu.Unlock()
+	defer func() {
+		outboundSigMu.Lock()
+		outboundSigInit = origInit
+		lastOutboundSig = origSig
+		outboundSigMu.Unlock()
+	}()
+
+	origPool := globalWsPool
+	p := newWsPool(context.Background(), 2)
+	globalWsPool = p
+	defer func() {
+		p.Close()
+		globalWsPool = origPool
+	}()
+
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	slot := poolSlot{dc: 2}
+	q, _ := p.getQueue(slot)
+	q <- &poolEntry{ws: &wsConn{conn: c1}, createdAt: time.Now()}
+	b := p.getSlotBackoff(slot)
+	b.consecutive.Store(3)
+	b.until.Store(time.Now().Add(time.Minute).UnixNano())
+
+	noteOutboundProxyConfig("socks5://127.0.0.1:1080", "")
+
+	if len(q) != 0 {
+		t.Fatalf("expected outbound proxy change to drain queued pool entries, got %d", len(q))
+	}
+	if b.consecutive.Load() != 0 || b.until.Load() != 0 {
+		t.Fatalf("expected outbound proxy change to reset slot backoff, got consecutive=%d until=%d", b.consecutive.Load(), b.until.Load())
+	}
+}
+
+func TestCFTestProbe_WorkerSubstringHostNotMisclassified(t *testing.T) {
+	res, err := runCFTestProbe("worker-news.invalid")
+	if err != nil {
+		t.Fatalf("runCFTestProbe returned error: %v", err)
+	}
+	host, _ := res["host"].(string)
+	if host != "kws2.worker-news.invalid" {
+		t.Fatalf("expected fronting prefix kws2.worker-news.invalid, got %q (misclassified as worker?)", host)
+	}
+}
+
+func TestServeOnPort_OccupiedPreservesPIDAndStatus(t *testing.T) {
+	origDir := getBaseDir()
+	tmpDir := t.TempDir()
+	setBaseDir(tmpDir)
+	shutdownMu.Lock()
+	origHooksLen := len(shutdownHooks)
+	shutdownMu.Unlock()
+	t.Cleanup(func() {
+		logMu.Lock()
+		if logFile != nil {
+			_ = logFile.Close()
+			logFile = nil
+		}
+		logMu.Unlock()
+		setBaseDir(origDir)
+	})
+
+	pidPath := filepath.Join(tmpDir, "tgws.pid")
+	statusPath := filepath.Join(tmpDir, "status.json")
+	if err := os.WriteFile(pidPath, []byte("99999\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statusPath, []byte(`{"running":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port := 0
+	for _, c := range portStr {
+		port = port*10 + int(c-'0')
+	}
+
+	serveOnPort(port)
+
+	gotPID, err := os.ReadFile(pidPath)
+	if err != nil || string(gotPID) != "99999\n" {
+		t.Fatalf("tgws.pid modified on occupied port bind: %q err=%v", gotPID, err)
+	}
+	gotStatus, err := os.ReadFile(statusPath)
+	if err != nil || string(gotStatus) != `{"running":true}` {
+		t.Fatalf("status.json modified on occupied port bind: %q err=%v", gotStatus, err)
+	}
+	shutdownMu.Lock()
+	afterHooksLen := len(shutdownHooks)
+	shutdownMu.Unlock()
+	if afterHooksLen != origHooksLen {
+		t.Fatalf("shutdownHooks mutated (%d -> %d) when serveOnPort failed to bind", origHooksLen, afterHooksLen)
+	}
+}
+
+func TestCDN203MarkFail_ConcurrentRaceSafe(t *testing.T) {
+	cdn203Fails.clear()
+	defer cdn203Fails.clear()
+
+	cdn203LogMu.Lock()
+	origAt := cdn203FailLogAt
+	origLogged := cdn203FailLogged
+	cdn203FailLogAt = time.Time{}
+	cdn203FailLogged = 0
+	cdn203LogMu.Unlock()
+	defer func() {
+		cdn203LogMu.Lock()
+		cdn203FailLogAt = origAt
+		cdn203FailLogged = origLogged
+		cdn203LogMu.Unlock()
+	}()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				cdn203MarkFail(cdn203IP)
+				_ = cdn203BlockedRecently(cdn203IP)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestLearnDC_ConcurrentCapRaceSafe(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	oldEntries := map[string]learnedDCEntry{}
+	learnedDCs.Range(func(k, v any) bool {
+		oldEntries[k.(string)] = v.(learnedDCEntry)
+		learnedDCs.Delete(k)
+		return true
+	})
+	learnedDCMu.Lock()
+	oldDirty := learnedDCDirty
+	learnedDCDirty = false
+	learnedDCMu.Unlock()
+
+	defer func() {
+		persistLearnedDCWG.Wait()
+		learnedDCMu.Lock()
+		learnedDCs.Range(func(k, _ any) bool {
+			learnedDCs.Delete(k)
+			return true
+		})
+		for k, v := range oldEntries {
+			learnedDCs.Store(k, v)
+		}
+		learnedDCDirty = oldDirty
+		learnedDCMu.Unlock()
+		logMu.Lock()
+		if logFile != nil {
+			_ = logFile.Close()
+			logFile = nil
+		}
+		logMu.Unlock()
+		setBaseDir(origDir)
+	}()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		g := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 1; i <= 60; i++ {
+				ip := fmt.Sprintf("149.154.164.%d", (g*60+i)%250+1)
+				learnDC(ip, (i%5)+1, i%2 == 0)
+			}
+		}()
+	}
+	wg.Wait()
+	persistLearnedDCWG.Wait()
+
+	var count int
+	learnedDCs.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	if count > learnedDCCap {
+		t.Fatalf("learnedDCs grew beyond cap %d: got %d", learnedDCCap, count)
+	}
+}
+
+func TestWatchedClientConn_ReadAndCloseReturnsBufferToPool(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	_, w := watchClientDuringDial(context.Background(), c1)
+	go func() {
+		_, _ = c2.Write([]byte("HELLO"))
+	}()
+
+	buf := make([]byte, 2)
+	if n, err := io.ReadFull(w, buf); err != nil || n != 2 || string(buf) != "HE" {
+		t.Fatalf("first read = %d %q %v", n, buf, err)
+	}
+	rest := make([]byte, 3)
+	if n, err := io.ReadFull(w, rest); err != nil || n != 3 || string(rest) != "LLO" {
+		t.Fatalf("second read = %d %q %v", n, rest, err)
+	}
+	w.bufMu.Lock()
+	bufPtrAfterDrain := w.bufPtr
+	w.bufMu.Unlock()
+	if bufPtrAfterDrain != nil {
+		t.Fatal("expected pooled read-ahead buffer to be released after draining pending slice")
+	}
+	_ = w.Close()
+
+	// Closing before draining pending bytes must also release buffer to pool cleanly.
+	p1, p2 := net.Pipe()
+	defer p2.Close()
+	_, w2 := watchClientDuringDial(context.Background(), p1)
+	go func() {
+		_, _ = p2.Write([]byte("PARTIAL"))
+	}()
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(w2, one); err != nil || string(one) != "P" {
+		t.Fatalf("partial read = %q %v", one, err)
+	}
+	_ = w2.Close()
+	w2.bufMu.Lock()
+	bufPtrAfterClose := w2.bufPtr
+	w2.bufMu.Unlock()
+	if bufPtrAfterClose != nil {
+		t.Fatal("expected pooled buffer to be released on Close()")
+	}
+}
+
+func TestPhase3Helpers_SocketResetLoopbackAndPayload(t *testing.T) {
+	if !isSocketResetOrAbortErr(syscall.Errno(10054)) {
+		t.Fatal("expected WSAECONNRESET(10054) to match isSocketResetOrAbortErr")
+	}
+	if !isNeutralError(syscall.Errno(10053)) {
+		t.Fatal("expected WSAECONNABORTED(10053) to match isNeutralError")
+	}
+	if isSocketResetOrAbortErr(errors.New("unrelated TLS error")) {
+		t.Fatal("unrelated error must not match socket reset")
+	}
+	for _, host := range []string{"localhost", "LOCALHOST", "127.0.0.1", "[::1]", "::1"} {
+		if !isLoopbackHost(host) {
+			t.Errorf("isLoopbackHost(%q) = false, want true", host)
+		}
+	}
+	if isLoopbackHost("10.0.0.1") {
+		t.Error("isLoopbackHost(10.0.0.1) = true, want false")
+	}
+	if res, err := executeAPIPayload(""); err != nil || !strings.Contains(string(res), `"ok":false`) {
+		t.Fatalf("empty payload got %q err=%v, want ok:false JSON", res, err)
 	}
 }

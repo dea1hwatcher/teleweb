@@ -16,25 +16,6 @@ DAEMON_LOG="$TELEWEB_DIR/daemon.log"
 TGWS_LOG="$TELEWEB_DIR/tgws.log"
 WATCHDOG_LOG="$TELEWEB_DIR/watchdog.log"
 
-# Resolve absolute path to module directory
-resolve_moddir() {
-  local src="$1"
-  local d="${src%/*}"
-  case "$d" in
-    ""|"$src"|".")
-      if [ -d "/data/adb/modules/teleweb" ]; then
-        echo "/data/adb/modules/teleweb"
-      elif [ -d "/data/adb/modules_update/teleweb" ]; then
-        echo "/data/adb/modules_update/teleweb"
-      else
-        echo "$(cd "$d" 2>/dev/null && pwd || echo "/data/adb/modules/teleweb")"
-      fi
-      ;;
-    /*) echo "$d" ;;
-    *)  echo "$(cd "$d" 2>/dev/null && pwd || echo "/data/adb/modules/teleweb")" ;;
-  esac
-}
-
 # Timestamped logging to supervisor log
 log_msg() {
   local lvl="$1"
@@ -172,6 +153,7 @@ reset_description_to_default() {
 
 # Apply SuSFS kernel-level hiding and SELinux context hardening
 apply_susfs_hiding() {
+  is_stealth_enabled || return 0
   local mod_path="${1:-$MODDIR}"
   [ -z "$mod_path" ] && mod_path="/data/adb/modules/teleweb"
   local susfs_bin
@@ -434,16 +416,18 @@ rotate_log_file() {
   # 512 KB = 524288 bytes
   if [ "$sz" -gt 524288 ]; then
     local tmp="$f.tmp.$$"
-    tail -n 1000 "$f" > "$tmp" 2>/dev/null && mv -f "$tmp" "$f" 2>/dev/null
+    if tail -n 1000 "$f" > "$tmp" 2>/dev/null; then
+      : > "$f" 2>/dev/null && cat "$tmp" >> "$f" 2>/dev/null || mv -f "$tmp" "$f" 2>/dev/null
+    fi
     rm -f "$tmp" 2>/dev/null
   fi
 }
 
 rotate_all_logs() {
+  # tgws.log is rotated atomically in-process by the Go daemon; only trim shell logs here.
   rotate_log_file "$SUPERVISOR_LOG"
   rotate_log_file "$DAEMON_LOG"
   rotate_log_file "$WATCHDOG_LOG"
-  rotate_log_file "$TGWS_LOG"
 }
 
 # Restore cellular network profile from $TELEWEB_DIR/rat_back if present

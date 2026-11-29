@@ -30,14 +30,12 @@ export TELEWEB_MOD="$MODDIR"
 # death spiral on media bursts (the ~220% CPU incident on Realme), and the Go
 # runtime honours this variable even though the code no longer sets it - so
 # exporting it here would silently re-enable the regression the code fix removed.
-export GOGC=50
 
 chmod 0755 "$MODDIR/bin/tgws" 2>/dev/null
 
 # 1. Reset stale boot state if kernel rebooted and restore any interrupted RAT profile
 reset_stale_boot_state
 restore_rat_from_backup >/dev/null 2>&1 || true
-reset_stale_boot_state
 
 # 2. Acquire atomic supervisor lock
 if ! acquire_supervisor_lock; then
@@ -88,10 +86,10 @@ while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
     if [ "$FAILS" -gt 0 ]; then
       log_msg "INFO" "Служба TeleWEB восстановилась после сбоев. Возврат к стандартному интервалу проверок (60c)."
       notify_user "TeleWEB" "Служба успешно восстановилась после сбоев"
+      update_description running
     fi
     FAILS=0
     INTERVAL=60
-    update_description running
   else
     FAILS=$((FAILS + 1))
     log_msg "WARN" "Ошибка runtime ensure (сбой #$FAILS)"

@@ -124,7 +124,7 @@ func TestWindowStartup(t *testing.T) {
 					}
 				case app.FrameEvent:
 					t.Logf("FrameEvent received! Calling applyWindowsDarkTheme...")
-					applyWindowsDarkTheme("TeleWEB_Test")
+					applyWindowsDarkTheme()
 					t.Logf("applyWindowsDarkTheme completed!")
 					var ops op.Ops
 					e.Frame(&ops)
@@ -163,7 +163,7 @@ func TestSetupSystemTray(t *testing.T) {
 
 func TestApplyWindowsDarkThemeNoHwnd(t *testing.T) {
 	// Should gracefully return without panic when no window is present
-	applyWindowsDarkTheme("NonExistentWindow")
+	applyWindowsDarkTheme()
 }
 
 func TestGuiStateRefreshConcurrentRace(t *testing.T) {

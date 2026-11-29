@@ -619,3 +619,40 @@ func TestParseTCPv4_RejectsNonZeroFragmentOffset(t *testing.T) {
 		t.Fatal("non-first IPv4 fragment must not be parsed as a TCP header")
 	}
 }
+
+func TestRedirectWindows_NonFirstFragmentsDroppedForTelegram(t *testing.T) {
+	// Non-first IPv6 fragment for Telegram destination must fail closed (v6Drop).
+	v6Frag := make([]byte, 40+8+20)
+	v6Frag[0] = 0x60
+	v6Frag[6] = 44 // Fragment Header
+	tgV6 := netip.MustParseAddr("2001:67c:4e8::1").As16()
+	copy(v6Frag[24:40], tgV6[:])
+	v6Frag[40] = 6                                    // Next header: TCP
+	binary.BigEndian.PutUint16(v6Frag[42:44], 0x0008) // fragment offset = 1 (8 bytes)
+	if got := processOut6(v6Frag); got != v6Drop {
+		t.Fatalf("non-first Telegram IPv6 fragment verdict = %v, want v6Drop", got)
+	}
+
+	// Non-first IPv6 fragment for unrelated public destination must pass through.
+	nonTGV6 := netip.MustParseAddr("2606:4700:4700::1111").As16()
+	copy(v6Frag[24:40], nonTGV6[:])
+	if got := processOut6(v6Frag); got != v6PassThrough {
+		t.Fatalf("non-Telegram IPv6 fragment verdict = %v, want v6PassThrough", got)
+	}
+
+	// Non-first IPv4 TCP fragment for Telegram must also be flagged to drop instead of leak.
+	v4Frag := make([]byte, 40)
+	v4Frag[0] = 0x45
+	v4Frag[7] = 0x08 // non-zero fragment offset
+	v4Frag[9] = 6    // TCP
+	tgV4 := netip.MustParseAddr("149.154.167.50").As4()
+	copy(v4Frag[16:20], tgV4[:])
+	if !isNonFirstIPv4FragmentForTelegram(v4Frag) {
+		t.Fatal("expected non-first Telegram IPv4 fragment to be dropped")
+	}
+	nonTGV4 := netip.MustParseAddr("1.1.1.1").As4()
+	copy(v4Frag[16:20], nonTGV4[:])
+	if isNonFirstIPv4FragmentForTelegram(v4Frag) {
+		t.Fatal("non-Telegram IPv4 fragment must not be dropped")
+	}
+}

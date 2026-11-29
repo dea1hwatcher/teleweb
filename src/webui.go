@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -100,8 +99,7 @@ func loopbackName(hostport string) bool {
 	if err != nil {
 		host = hostport
 	}
-	host = strings.Trim(host, "[]")
-	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+	return isLoopbackHost(host)
 }
 
 // apiPayload accepts both a raw JSON body (curl, scripts) and the base64 form

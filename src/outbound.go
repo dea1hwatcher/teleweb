@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -41,6 +42,10 @@ func noteOutboundProxyConfig(proxyURL, noProxy string) {
 	if changed {
 		resetDoHIdleConnections()
 		resetH2IdleConnections()
+		if globalWsPool != nil {
+			globalWsPool.drainAll()
+			globalWsPool.ResetAllBackoffs()
+		}
 	}
 }
 
@@ -52,7 +57,7 @@ func shouldBypassOutboundProxy(target string, noProxy string) bool {
 		host = target
 	}
 	host = strings.Trim(strings.ToLower(host), "[]")
-	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+	if isLoopbackHost(host) {
 		return true
 	}
 	if noProxy == "" {
@@ -97,24 +102,42 @@ func readOutboundProxyConfig() (proxyURL string, noProxy string) {
 	defer func() {
 		noteOutboundProxyConfig(proxyURL, noProxy)
 	}()
-	if b, err := os.ReadFile(path("outbound_proxy")); err == nil {
-		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-		if len(lines) > 0 {
-			u := strings.TrimSpace(lines[0])
-			if u == "direct" || u == "none" || u == "off" || u == "" {
-				return "", ""
-			}
-			np := ""
-			if len(lines) > 1 {
-				np = strings.TrimSpace(lines[1])
-			} else {
-				np = os.Getenv("NO_PROXY")
-				if np == "" {
-					np = os.Getenv("no_proxy")
-				}
-			}
-			return u, np
+	type fileProxyCfg struct {
+		present bool
+		url     string
+		noProxy string
+	}
+	fileCfg := cachedFileRead("outbound_proxy", func() any {
+		b, err := os.ReadFile(path("outbound_proxy"))
+		if err != nil {
+			return fileProxyCfg{}
 		}
+		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+		if len(lines) == 0 {
+			return fileProxyCfg{}
+		}
+		u := strings.TrimSpace(lines[0])
+		if u == "direct" || u == "none" || u == "off" || u == "" {
+			return fileProxyCfg{present: true}
+		}
+		np := ""
+		if len(lines) > 1 {
+			np = strings.TrimSpace(lines[1])
+		}
+		return fileProxyCfg{present: true, url: u, noProxy: np}
+	}).(fileProxyCfg)
+	if fileCfg.present {
+		if fileCfg.url == "" {
+			return "", ""
+		}
+		np := fileCfg.noProxy
+		if np == "" {
+			np = os.Getenv("NO_PROXY")
+			if np == "" {
+				np = os.Getenv("no_proxy")
+			}
+		}
+		return fileCfg.url, np
 	}
 
 	for _, envKey := range []string{"ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
@@ -249,28 +272,7 @@ func dialViaOutboundProxy(ctx context.Context, network, addr string, timeout tim
 			conn, err := ctxDialer.DialContext(ctx, network, addr)
 			return conn, true, err
 		}
-		// Fallback for non-context dialer: ensure late connections on cancelled ctx are closed.
-		type dialResult struct {
-			c   net.Conn
-			err error
-		}
-		ch := make(chan dialResult)
-		go func() {
-			c, e := s5Dialer.Dial(network, addr)
-			select {
-			case ch <- dialResult{c: c, err: e}:
-			case <-ctx.Done():
-				if c != nil {
-					_ = c.Close()
-				}
-			}
-		}()
-		select {
-		case <-ctx.Done():
-			return nil, true, ctx.Err()
-		case res := <-ch:
-			return res.c, true, res.err
-		}
+		return nil, true, errors.New("socks5 dialer does not support context dialing")
 
 	case "http":
 		conn, err := dialHTTPConnect(ctx, proxyHostPort, addr, user, pass, forwardDialer)

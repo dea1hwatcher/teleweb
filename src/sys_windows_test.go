@@ -2,7 +2,10 @@
 
 package main
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 func TestLocalProxyPointsAtOurPort(t *testing.T) {
 	tests := []struct {
@@ -21,5 +24,14 @@ func TestLocalProxyPointsAtOurPort(t *testing.T) {
 		if got := localProxyPointsAtOurPort(tc.value); got != tc.want {
 			t.Errorf("localProxyPointsAtOurPort(%q) = %t, want %t", tc.value, got, tc.want)
 		}
+	}
+}
+
+func TestVerifyTGWSProcessPID(t *testing.T) {
+	if err := verifyTGWSProcessPID(os.Getpid()); err != nil {
+		t.Fatalf("expected own test executable PID to pass verification: %v", err)
+	}
+	if err := verifyTGWSProcessPID(99999999); err == nil {
+		t.Fatal("expected invalid PID verification to fail cleanly")
 	}
 }

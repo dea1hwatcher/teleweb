@@ -203,6 +203,31 @@ func wrapStdTLSConn(conn net.Conn, host string) net.Conn {
 	return newTLSSplitConn(conn, prof)
 }
 
+// isSocketResetOrAbortErr reports whether err represents a peer TCP reset,
+// aborted socket, or broken pipe across POSIX and localized Windows Winsock errors.
+func isSocketResetOrAbortErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	// Winsock errors on non-English Windows localize err.Error(), so match
+	// WSAECONNRESET (10054), WSAECONNABORTED (10053), and WSAENOTCONN (10057) by errno too.
+	var errno syscall.Errno
+	if errors.As(err, &errno) && (errno == 10054 || errno == 10053 || errno == 10057) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "forcibly closed by the remote host") ||
+		strings.Contains(msg, "connection was aborted") ||
+		strings.Contains(msg, "aborted by the software") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "reset by peer") ||
+		strings.Contains(msg, "wsaeconnreset")
+}
+
 func classifyTLSHandshakeErr(err error) tlsFailureKind {
 	if err == nil {
 		return tlsFailNone
@@ -211,24 +236,7 @@ func classifyTLSHandshakeErr(err error) tlsFailureKind {
 		return tlsFailTimeout
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
-		return tlsFailReset
-	}
-	// Winsock errors on non-English Windows localize err.Error(), so match
-	// WSAECONNRESET (10054) and WSAECONNABORTED (10053) by numeric errno too.
-	var errno syscall.Errno
-	if errors.As(err, &errno) && (errno == 10054 || errno == 10053 || errno == 10057) {
-		return tlsFailReset
-	}
-	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "connection reset by peer") ||
-		strings.Contains(msg, "forcibly closed by the remote host") ||
-		strings.Contains(msg, "connection was aborted") ||
-		strings.Contains(msg, "aborted by the software") ||
-		strings.Contains(msg, "broken pipe") ||
-		strings.Contains(msg, "reset by peer") ||
-		strings.Contains(msg, "wsaeconnreset") ||
-		strings.Contains(msg, "unexpected eof") {
+		isSocketResetOrAbortErr(err) || strings.Contains(strings.ToLower(err.Error()), "unexpected eof") {
 		return tlsFailReset
 	}
 	return tlsFailOther
@@ -388,7 +396,7 @@ func parseClientHelloSNIOffsets(record []byte) (clientHelloSNIOffsets, bool) {
 	for off+4 <= extEnd {
 		extType := binary.BigEndian.Uint16(payload[off : off+2])
 		extLen := int(binary.BigEndian.Uint16(payload[off+2 : off+4]))
-		if extLen < 0 || off+4+extLen > extEnd {
+		if off+4+extLen > extEnd {
 			return out, false
 		}
 		if extType == 0x0000 {
@@ -435,20 +443,6 @@ func chooseTLSSplitOffset(record []byte, profile tlsEvasionProfile) int {
 		mid = 1
 	}
 	return mid
-}
-
-func writeAllBytes(w io.Writer, buf []byte) error {
-	for len(buf) > 0 {
-		n, err := w.Write(buf)
-		buf = buf[n:]
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
 }
 
 // tlsSplitConn fragments only the initial outgoing TLS ClientHello plaintext
@@ -520,10 +514,10 @@ func (c *tlsSplitConn) Write(b []byte) (int, error) {
 	copy(rec2[5:], part2)
 	copy(rec2[5+len(part2):], trailing)
 
-	if err := writeAllBytes(c.Conn, rec1); err != nil {
+	if err := writeFull(c.Conn, rec1); err != nil {
 		return 0, err
 	}
-	if err := writeAllBytes(c.Conn, rec2); err != nil {
+	if err := writeFull(c.Conn, rec2); err != nil {
 		return 0, err
 	}
 	return len(b), nil
