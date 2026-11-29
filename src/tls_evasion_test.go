@@ -15,6 +15,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"syscall"
@@ -614,5 +615,80 @@ func TestStdTLSWrapperAndCandidateRetention(t *testing.T) {
 	}
 	if !strings.HasPrefix(cands[0], "kws2.front-") {
 		t.Fatalf("unexpected candidate %q", cands[0])
+	}
+}
+
+func TestDialEdgeWSAttempts_MultiStepEscalationSingleIP(t *testing.T) {
+	isolateTLSEvasionEnv(t)
+	if err := writeTLSEvasionMode(tlsEvasionModeAuto); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var connsMu sync.Mutex
+	var accepted []net.Conn
+	defer func() {
+		connsMu.Lock()
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	}()
+	go func() {
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			connsMu.Lock()
+			accepted = append(accepted, c)
+			connsMu.Unlock()
+		}
+	}()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	const testHost = "escalate-single-ip.example.com"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var seenProfiles []tlsEvasionProfile
+	ws, usedIP, err := dialEdgeWSAttempts(ctx, edgeDialConfig{
+		ips:            []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		port:           portStr,
+		hostKey:        testHost,
+		attemptTimeout: 2 * time.Second,
+		dialTimeout:    time.Second,
+		connectWS: func(_ context.Context, raw net.Conn, _ utls.ClientHelloID) (*wsConn, error) {
+			prof := tlsProfileForHost(testHost)
+			seenProfiles = append(seenProfiles, prof)
+			if len(seenProfiles) < 4 {
+				return nil, &tlsHandshakeError{Kind: tlsFailReset, Err: syscall.ECONNRESET}
+			}
+			return &wsConn{conn: raw}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("dialEdgeWSAttempts failed after multi-step escalation: %v", err)
+	}
+	if usedIP != "127.0.0.1" {
+		t.Fatalf("usedIP = %q, want 127.0.0.1", usedIP)
+	}
+	if ws != nil {
+		_ = ws.Close()
+	}
+
+	want := []tlsEvasionProfile{tlsSplitNone, tlsSplitMidSNI, tlsSplitSubHeader, tlsSplitPreSNIPadding}
+	if len(seenProfiles) != len(want) {
+		t.Fatalf("seenProfiles = %v, want %v", seenProfiles, want)
+	}
+	for i := range want {
+		if seenProfiles[i] != want[i] {
+			t.Fatalf("step %d profile = %v, want %v (full=%v)", i, seenProfiles[i], want[i], seenProfiles)
+		}
 	}
 }

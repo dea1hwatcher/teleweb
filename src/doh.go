@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -10,11 +11,13 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 type dohAnswer struct {
@@ -77,14 +80,27 @@ var dohBootstrapIPs = map[string][]string{
 }
 
 func dialDoHConn(ctx context.Context, network, addr string) (net.Conn, error) {
-	if conn, used, err := dialViaOutboundProxy(ctx, network, addr, 3*time.Second); used {
-		return conn, err
-	}
 	host, port, splitErr := net.SplitHostPort(addr)
 	if splitErr != nil {
 		host = addr
 	}
-	d := net.Dialer{Resolver: systemDNSResolver(), Timeout: 3 * time.Second}
+	if conn, used, err := dialViaOutboundProxy(ctx, network, addr, 1500*time.Millisecond); used {
+		if err != nil {
+			return nil, err
+		}
+		setConnSockOpts(conn)
+		return wrapStdTLSConn(conn, host), nil
+	}
+	// Keep each TCP attempt shorter than the 1.5s resolveHostIPv4 budget so
+	// bootstrap Anycast IPs run before the outer DoH context expires and
+	// resolveDoHRace can still trigger markDoHOutage on real failures.
+	d := net.Dialer{
+		Resolver: systemDNSResolver(),
+		Timeout:  800 * time.Millisecond,
+		Control: func(network, address string, c syscall.RawConn) error {
+			return setDialSockOpts(c)
+		},
+	}
 	conn, err := d.DialContext(ctx, network, addr)
 	if err == nil {
 		setConnSockOpts(conn)
@@ -122,7 +138,7 @@ func getDoHClient() *http.Client {
 		dohTransport.Store(tr)
 		dohHTTPClient = &http.Client{
 			Transport: tr,
-			Timeout:   2 * time.Second,
+			Timeout:   2500 * time.Millisecond,
 		}
 	})
 	return dohHTTPClient
@@ -139,19 +155,34 @@ func writeDoHEnabled(v bool) error { return writeFlag("doh_enabled", v) }
 
 func storeDoHCache(host string, entry dohCacheEntry) {
 	dohCache.Store(host, entry)
-	var count int
 	now := time.Now()
+	type expItem struct {
+		key string
+		exp time.Time
+	}
+	var items []expItem
 	dohCache.Range(func(key, val any) bool {
-		count++
-		if e, ok := val.(dohCacheEntry); ok && now.After(e.expires) {
+		e, ok := val.(dohCacheEntry)
+		if !ok || now.After(e.expires) {
 			dohCache.Delete(key)
-			count--
-		} else if count > 256 {
-			dohCache.Delete(key)
-			count--
+			return true
+		}
+		if k, ok := key.(string); ok {
+			items = append(items, expItem{key: k, exp: e.expires})
 		}
 		return true
 	})
+	for len(items) > 256 {
+		oldestIdx := 0
+		for i := 1; i < len(items); i++ {
+			if items[i].exp.Before(items[oldestIdx].exp) {
+				oldestIdx = i
+			}
+		}
+		dohCache.Delete(items[oldestIdx].key)
+		items[oldestIdx] = items[len(items)-1]
+		items = items[:len(items)-1]
+	}
 }
 
 var (
@@ -197,8 +228,96 @@ func resetDoHOutage() {
 	dohLastProbe.Store(0)
 }
 
+func buildDoHWireQuery(host string) ([]byte, error) {
+	qName := strings.TrimSuffix(host, ".") + "."
+	name, err := dnsmessage.NewName(qName)
+	if err != nil {
+		return nil, err
+	}
+	b := dnsmessage.NewBuilder(make([]byte, 0, 64), dnsmessage.Header{
+		ID:               0, // RFC 8484 §4.1 recommends ID=0 for HTTP caching
+		RecursionDesired: true,
+	})
+	b.EnableCompression()
+	if err := b.StartQuestions(); err != nil {
+		return nil, err
+	}
+	if err := b.Question(dnsmessage.Question{
+		Name:  name,
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	}); err != nil {
+		return nil, err
+	}
+	return b.Finish()
+}
+
+func parseDoHWireResponse(body []byte) (ips []netip.Addr, minTTL int, err error) {
+	var p dnsmessage.Parser
+	hdr, err := p.Start(body)
+	if err != nil {
+		return nil, 0, err
+	}
+	if hdr.RCode != dnsmessage.RCodeSuccess {
+		return nil, 0, fmt.Errorf("dns rcode=%d", hdr.RCode)
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		return nil, 0, err
+	}
+	minTTL = 300
+	for {
+		ah, err := p.AnswerHeader()
+		if errors.Is(err, dnsmessage.ErrSectionDone) {
+			break
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if ah.Type == dnsmessage.TypeA {
+			res, err := p.AResource()
+			if err != nil {
+				return nil, 0, err
+			}
+			ips = append(ips, netip.AddrFrom4(res.A))
+			if ttl := int(ah.TTL); ttl > 0 && ttl < minTTL {
+				minTTL = ttl
+			}
+		} else {
+			if err := p.SkipAnswer(); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
+	if len(ips) == 0 {
+		return nil, 0, errors.New("no A records")
+	}
+	return ips, minTTL, nil
+}
+
+func parseDoHJSONResponse(body []byte) (ips []netip.Addr, minTTL int, err error) {
+	var dResp dohResponse
+	if err := json.Unmarshal(body, &dResp); err != nil || dResp.Status != 0 {
+		return nil, 0, errors.New("invalid DoH JSON response")
+	}
+	minTTL = 300
+	for _, ans := range dResp.Answer {
+		if ans.Type == 1 {
+			if addr, err := netip.ParseAddr(strings.TrimSpace(ans.Data)); err == nil && addr.Is4() {
+				ips = append(ips, addr)
+				if ans.TTL > 0 && ans.TTL < minTTL {
+					minTTL = ans.TTL
+				}
+			}
+		}
+	}
+	if len(ips) == 0 {
+		return nil, 0, errors.New("no A records")
+	}
+	return ips, minTTL, nil
+}
+
 func resolveDoHRace(ctx context.Context, host string) ([]netip.Addr, error) {
-	if !readDoHEnabled() {
+	if !doHEnabledCached() {
 		return nil, errors.New("DoH is disabled")
 	}
 
@@ -220,7 +339,12 @@ func resolveDoHRace(ctx context.Context, host string) ([]netip.Addr, error) {
 		dohCache.Delete(host)
 	}
 
-	// 2. Parallel race across endpoints
+	wireQuery, err := buildDoHWireQuery(host)
+	if err != nil {
+		return nil, err
+	}
+
+	// 2. Parallel race across RFC 8484 endpoints
 	client := getDoHClient()
 	type raceResult struct {
 		ips []netip.Addr
@@ -240,12 +364,12 @@ func resolveDoHRace(ctx context.Context, host string) ([]netip.Addr, error) {
 		go func() {
 			defer wg.Done()
 
-			reqURL := fmt.Sprintf("%s?name=%s&type=A", endpoint, url.QueryEscape(host))
-			req, err := http.NewRequestWithContext(raceCtx, http.MethodGet, reqURL, nil)
+			req, err := http.NewRequestWithContext(raceCtx, http.MethodPost, endpoint, bytes.NewReader(wireQuery))
 			if err != nil {
 				return
 			}
-			req.Header.Set("Accept", "application/dns-json")
+			req.Header.Set("Content-Type", "application/dns-message")
+			req.Header.Set("Accept", "application/dns-message")
 			req.Header.Set("User-Agent", "Mozilla/5.0")
 
 			resp, err := client.Do(req)
@@ -259,33 +383,25 @@ func resolveDoHRace(ctx context.Context, host string) ([]netip.Addr, error) {
 			}
 
 			body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
-			if err != nil {
-				return
-			}
-
-			var dResp dohResponse
-			if err := json.Unmarshal(body, &dResp); err != nil || dResp.Status != 0 {
+			if err != nil || len(body) == 0 {
 				return
 			}
 
 			var ips []netip.Addr
-			minTTL := 300
-			for _, ans := range dResp.Answer {
-				if ans.Type == 1 { // A record
-					if addr, err := netip.ParseAddr(strings.TrimSpace(ans.Data)); err == nil && addr.Is4() {
-						ips = append(ips, addr)
-						if ans.TTL > 0 && ans.TTL < minTTL {
-							minTTL = ans.TTL
-						}
-					}
-				}
+			var minTTL int
+			ct := strings.ToLower(resp.Header.Get("Content-Type"))
+			if strings.Contains(ct, "json") || body[0] == '{' {
+				ips, minTTL, err = parseDoHJSONResponse(body)
+			} else {
+				ips, minTTL, err = parseDoHWireResponse(body)
+			}
+			if err != nil || len(ips) == 0 {
+				return
 			}
 
-			if len(ips) > 0 {
-				select {
-				case results <- raceResult{ips: ips, ttl: minTTL}:
-				default:
-				}
+			select {
+			case results <- raceResult{ips: ips, ttl: minTTL}:
+			default:
 			}
 		}()
 	}
@@ -311,7 +427,7 @@ func resolveDoHRace(ctx context.Context, host string) ([]netip.Addr, error) {
 				ips:     res.ips,
 				expires: time.Now().Add(time.Duration(ttlSec) * time.Second),
 			})
-			return res.ips, nil
+			return append([]netip.Addr(nil), res.ips...), nil
 		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
