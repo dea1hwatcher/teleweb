@@ -207,15 +207,6 @@ func (m *mediaCircuitBreaker) RecordResponsive(dc int) {
 	}
 }
 
-func (m *mediaCircuitBreaker) Reset() {
-	if m == nil {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.states = make(map[int]mediaStallState)
-}
-
 type persistedRoute struct {
 	Host      string    `json:"host,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -803,10 +794,6 @@ func resolveStealthStatus(base string, snap stealthEnvSnapshot, statFn func(stri
 		st.ModeName = detName
 	}
 	return st
-}
-
-func detectStealthStatusWithDeps(base string, deps stealthProbeDeps) *StealthStatus {
-	return resolveStealthStatus(base, probeStealthEnv(deps), deps.stat)
 }
 
 func detectStealthStatus() *StealthStatus {
@@ -1581,10 +1568,8 @@ func telegramClientName(pkg, apkPath string) (string, bool) {
 }
 
 func humanizePackageName(pkg string) string {
-	for _, p := range packageNames {
-		if p.Pkg == pkg {
-			return p.Name
-		}
+	if name, ok := curatedClientNames[pkg]; ok {
+		return name
 	}
 	parts := strings.Split(pkg, ".")
 	last := parts[len(parts)-1]
@@ -4249,14 +4234,9 @@ func executeAPICommand(q apiRequest) (any, error) {
 var apiDispatch = executeAPICommand
 
 func executeAPIPayload(arg string) ([]byte, error) {
-	trimmed := strings.TrimSpace(arg)
-	var b []byte
-	if strings.HasPrefix(trimmed, "{") {
-		b = []byte(trimmed)
-	} else if decoded, err := base64.StdEncoding.DecodeString(trimmed); err == nil {
-		b = decoded
-	} else {
-		b = []byte(trimmed)
+	b, err := apiPayload([]byte(arg))
+	if err != nil {
+		return json.Marshal(map[string]any{"ok": false, "error": err.Error()})
 	}
 	var q apiRequest
 	if err := json.Unmarshal(b, &q); err != nil {
@@ -4900,20 +4880,20 @@ func setConnSockOpts(conn net.Conn) {
 
 var errNoOriginalDst = errors.New("no intercepted flow mapping for this socket")
 
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
 func isNeutralError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, errNoOriginalDst) {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, errNoOriginalDst) || isSocketResetOrAbortErr(err) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "connection reset by peer") ||
-		strings.Contains(msg, "forcibly closed by the remote host") ||
-		strings.Contains(msg, "aborted by the software") ||
-		strings.Contains(msg, "connection was aborted") ||
-		strings.Contains(msg, "use of closed network connection") ||
-		strings.Contains(msg, "broken pipe") ||
+	return strings.Contains(msg, "use of closed network connection") ||
 		strings.Contains(msg, "context canceled")
 }
 
@@ -5291,22 +5271,6 @@ func (fc *failCache) markReachable(key string) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	delete(fc.m, key)
-}
-
-// size reports the current entry count (diagnostics and tests).
-func (fc *failCache) size() int {
-	fc.mu.RLock()
-	defer fc.mu.RUnlock()
-	return len(fc.m)
-}
-
-// clear drops every entry (tests).
-func (fc *failCache) clear() {
-	fc.mu.Lock()
-	defer fc.mu.Unlock()
-	for k := range fc.m {
-		delete(fc.m, k)
-	}
 }
 
 // expireOlderThan drops entries whose negative-cache window has passed; the
@@ -5687,18 +5651,8 @@ func getMediaStallTimeout() time.Duration {
 	return time.Duration(mediaStallTimeoutNs.Load())
 }
 
-func setMediaStallTimeout(d time.Duration) {
-	mediaStallTimeoutNs.Store(int64(d))
-}
-
 func getRelayGaveUpWithin() time.Duration {
 	return time.Duration(relayGaveUpWithinNs.Load())
-}
-
-func setRelayStallTimeouts(close, due, gaveUp time.Duration) {
-	relayStallCloseNs.Store(int64(close))
-	relayAnswerDueNs.Store(int64(due))
-	relayGaveUpWithinNs.Store(int64(gaveUp))
 }
 
 func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia bool, targetIP string, guessedDC bool) {
@@ -8010,10 +7964,6 @@ func verifyFrontingPeerChain(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		return fmt.Errorf("TLS: peer certificate is not anchored in the system trust store: %w", err)
 	}
 	return nil
-}
-
-func prepareUTLSForHTTP1(conn *utls.UConn) error {
-	return prepareUTLSForHTTP1WithProfile(conn, tlsSplitNone)
 }
 
 func prepareUTLSForHTTP1WithProfile(conn *utls.UConn, profile tlsEvasionProfile) error {
