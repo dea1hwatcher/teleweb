@@ -1,3 +1,20 @@
+### Изменения в v0.2.8:
+
+- **Стабильность трафика, DoH RFC 8484, HTTP/2 Media и DPI-эскалация (`src/main.go`, `src/cf_h2.go`, `src/doh.go`, `src/outbound.go`, `src/ws_pool.go`)**:
+  - Устранено обрезание кодов Cloudflare (`Error code: 1015` / `1027`) в `cleanHTTPErrorBody` с сохранением корректной классификации rate-limit по инварианту `AGENTS.md` §5.8.
+  - В `cf_h2.go` отмены контекста со стороны клиента больше не отправляют здоровые фронты в бан `h2Fails`; упорядоченный приём в `h2ReplySequencer.push` пропускает крупные медиа-ответы (> 4 МиБ) напрямую; завершение горутин `tryBridgeH2Media` синхронизировано через `sync.WaitGroup`.
+  - Резолвер DoH (`src/doh.go`) переведён на бинарный стандарт **RFC 8484** (`application/dns-message`) с JSON fallback, таймаутом подключения `800 ms` для своевременного срабатывания `dohBootstrapIPs` и `markDoHOutage`, обёрткой `wrapStdTLSConn` и приоритетным вытеснением просроченных записей кэша.
+  - Ключ кулдауна Workers нормализован через `workerHostOnly`; в `dialEdgeWSAttempts` и `candDirect` реализована полная многоступенчатая DPI-эскалация `CircumVolve` (`none -> mid-sni -> sub-header -> pre-sni-pad`); смена `outbound_proxy` теперь сбрасывает и дренирует `globalWsPool`; исправлено определение worker-цели и расчёт задержки в `runCFTestProbe`.
+- **Надёжность жизненного цикла, WinDivert, IPv6 и платформ (`src/redirect_windows.go`, `src/sys_windows.go`, `src/gui_native.go`, `src/win32_gui_windows.go`, `src/desktop.go`)**:
+  - В `serveOnPort` открытие локального слушателя перенесено до удаления `status.json`, записи `tgws.pid` и запуска фоновых воркеров; устранены гонки `cdn203LogMu` и `learnedDCMu`, атомарна ротация `tgws.log`, пулирован буфер `watchedClientConn`, заменены `time.After` в циклах с отменой контекста.
+  - В WinDivert и Linux/Android расширена fail-closed защита IPv6 (`AGENTS.md` §5.6): не-первые фрагменты IPv4/IPv6 к подсетям Telegram отбрасываются (`v6Drop`), правила `ip6tables` добавлены в цепочку `FORWARD`, усилена защита `iptSetup` без `-m owner` и добавлен отсекающий возврат `cleanupRules()` на Windows ARM64.
+  - В `sys_windows.go` и Windows GUI добавлены `SIGTERM` / событие мягкого завершения `Local\TeleWEB_Stop_<pid>`, верификация PID образа через `QueryFullProcessImageNameW`, контроль дочернего процесса в `cmdRun()`, фильтрация `enumWindowsCallback` без кросс-процессного `HICON`, кнопка полного перезапуска, селектор `tlsEvasion` в нативном GUI и остановка `watchdog` при выходе из трея.
+- **Android-скрипты, упаковка релизов и WebUI (`action.sh`, `lib.sh`, `service.sh`, `customize.sh`, `build_*.ps1`, `webroot/index.html`, `src/webui.go`)**:
+  - Исправлены синхронизация `enabled` и статусов stealth в `action.sh`, проверка `is_stealth_enabled` в `apply_susfs_hiding`, copytruncate-ротация только shell-логов без отрыва `tgws.log`, остановка супервизора перед обновлением в `customize.sh`, остановка службы/процесса перед копированием файлов в `desktop/windows/install.ps1`, выставление UNIX `+x` прав в Linux ZIP и освобождение `writer` в `cloudflare-worker.js`.
+  - В WebUI и REST API исправлены обновление пустого `#logView` и `#appsList`, блокировка повторных нажатий `saveConfigBtn` / `applyStealthRulesNow`, статусы диагностики перехвата, поведение `#btnPresetTurbo` / `#btnNetRenew`, локальный RTT-замер на десктопе (`#btnTestLatency`) и регистронезависимый `loopbackName` (`LOCALHOST`).
+- **Рефакторинг и чистота кода (`AGENTS.md` / `.gitattributes`)**:
+  - Восстановлен `.gitattributes` со строгим `eol=lf`, дедуплицированы общие хелперы (`writeFull`, `isSocketResetOrAbortErr`, `isLoopbackHost`, `apiPayload`, `serverListening`, `isPidAlive`), тестовые мутаторы вынесены в `src/test_helpers_test.go`, удалён мёртвый код в Go, shell и `webroot/index.html`.
+
 ### Изменения в v0.2.7:
 
 - **L5 TLS-обход DPI и авто-эскалация по методологии CircumVolve (`src/tls_evasion.go`, `src/main.go`, `webroot/index.html`)**:
