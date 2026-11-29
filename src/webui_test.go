@@ -18,6 +18,7 @@ func TestAPIRequestAllowed(t *testing.T) {
 	}{
 		{"loopback", "127.0.0.1:17842", "", "", true},
 		{"localhost", "localhost:17842", "", "", true},
+		{"uppercase localhost", "LOCALHOST:17842", "http://LOCALHOST:17842", "", true},
 		{"ipv6 loopback", "[::1]:17842", "", "", true},
 		{"rebound host", "attacker.example:17842", "", "", false},
 		{"cross origin", "127.0.0.1:17842", "https://attacker.example", "", false},

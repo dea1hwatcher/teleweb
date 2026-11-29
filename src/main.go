@@ -1027,8 +1027,8 @@ func rotateLogFile() {
 	rotateMu.Lock()
 	defer rotateMu.Unlock()
 	logMu.Lock()
+	defer logMu.Unlock()
 	f := logFile
-	logMu.Unlock()
 	if f == nil {
 		return
 	}
@@ -1037,19 +1037,15 @@ func rotateLogFile() {
 	if err != nil || info.Size() <= 2*keepSize {
 		return
 	}
+	_ = f.Sync()
 	tail, ok := readLogTailBytes(path("tgws.log"), keepSize)
 	if !ok || len(tail) == 0 {
 		return
 	}
-	logMu.Lock()
-	if logFile == f {
-		_ = f.Sync()
-		_ = f.Truncate(0)
-		_, _ = f.Seek(0, io.SeekStart)
-		_, _ = f.Write(tail)
-		_ = f.Sync()
-	}
-	logMu.Unlock()
+	_ = f.Truncate(0)
+	_, _ = f.Seek(0, io.SeekStart)
+	_, _ = f.Write(tail)
+	_ = f.Sync()
 }
 
 // readLogTailBytes returns the last limit bytes of a file, aligned to the
@@ -2576,7 +2572,7 @@ func iptSetup(bin string, uids []int, cidrs []string, chain string, family strin
 	}
 	// 1. Root exclusion inside chain: the daemon's own WSS and direct dials to Telegram
 	// must never be looped back into its listener.
-	_ = runCmd(bin, "-t", "nat", "-A", chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN")
+	uid0SkipErr := runCmd(bin, "-t", "nat", "-A", chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN")
 
 	// 2. Telegram destination redirects
 	for _, cidr := range cidrs {
@@ -2589,7 +2585,11 @@ func iptSetup(bin string, uids []int, cidrs []string, chain string, family strin
 	// clients, mods, and clones regardless of package name.
 	var outputErr error
 	if err := runCmd(bin, "-t", "nat", "-I", "OUTPUT", "1", "-m", "owner", "!", "--uid-owner", "0", "-j", chain); err != nil {
-		outputErr = runCmd(bin, "-t", "nat", "-I", "OUTPUT", "1", "-j", chain)
+		if uid0SkipErr != nil {
+			outputErr = fmt.Errorf("%s owner module unavailable (%w); refusing root-looping OUTPUT jump", family, err)
+		} else {
+			outputErr = runCmd(bin, "-t", "nat", "-I", "OUTPUT", "1", "-j", chain)
+		}
 	}
 
 	// 4. Hotspot / Tethering redirection: forwarded inbound TCP flows from
@@ -2677,11 +2677,13 @@ func setupIPv6FilterBlock(bin string, cidrs []string) {
 	if bin == "" {
 		return
 	}
-	for _, cidr := range cidrs {
-		if runCmd(bin, "-t", "filter", "-C", "OUTPUT", "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
-			if runCmd(bin, "-t", "filter", "-I", "OUTPUT", "1", "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
-				if runCmd(bin, "-t", "filter", "-C", "OUTPUT", "-p", "tcp", "-d", cidr, "-j", "DROP") != nil {
-					_ = runCmd(bin, "-t", "filter", "-I", "OUTPUT", "1", "-p", "tcp", "-d", cidr, "-j", "DROP")
+	for _, ch := range []string{"OUTPUT", "FORWARD"} {
+		for _, cidr := range cidrs {
+			if runCmd(bin, "-t", "filter", "-C", ch, "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
+				if runCmd(bin, "-t", "filter", "-I", ch, "1", "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
+					if runCmd(bin, "-t", "filter", "-C", ch, "-p", "tcp", "-d", cidr, "-j", "DROP") != nil {
+						_ = runCmd(bin, "-t", "filter", "-I", ch, "1", "-p", "tcp", "-d", cidr, "-j", "DROP")
+					}
 				}
 			}
 		}
@@ -2692,15 +2694,17 @@ func cleanupIPv6FilterBlock(bin string, cidrs []string) {
 	if bin == "" {
 		return
 	}
-	for _, cidr := range cidrs {
-		for i := 0; i < 4; i++ {
-			if runCmd(bin, "-t", "filter", "-D", "OUTPUT", "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
-				break
+	for _, ch := range []string{"OUTPUT", "FORWARD"} {
+		for _, cidr := range cidrs {
+			for i := 0; i < 4; i++ {
+				if runCmd(bin, "-t", "filter", "-D", ch, "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
+					break
+				}
 			}
-		}
-		for i := 0; i < 4; i++ {
-			if runCmd(bin, "-t", "filter", "-D", "OUTPUT", "-p", "tcp", "-d", cidr, "-j", "DROP") != nil {
-				break
+			for i := 0; i < 4; i++ {
+				if runCmd(bin, "-t", "filter", "-D", ch, "-p", "tcp", "-d", cidr, "-j", "DROP") != nil {
+					break
+				}
 			}
 		}
 	}
@@ -3037,6 +3041,7 @@ func queuePersistLearnedDCs() {
 }
 
 func persistLearnedDCs() {
+	ensureDir()
 	learnedDCMu.Lock()
 	defer learnedDCMu.Unlock()
 	if !learnedDCDirty {
@@ -3086,9 +3091,11 @@ func learnDC(ip string, dc int, isMedia bool) {
 	if dcInitContradictsKnownIP(ip, dc) {
 		return
 	}
+	learnedDCMu.Lock()
 	if val, ok := learnedDCs.Load(ip); ok {
 		entry := val.(learnedDCEntry)
 		if entry.DC == dc && entry.IsMedia == isMedia {
+			learnedDCMu.Unlock()
 			return
 		}
 	}
@@ -3118,7 +3125,6 @@ func learnDC(ip string, dc int, isMedia bool) {
 		}
 	}
 	learnedDCs.Store(ip, learnedDCEntry{DC: dc, IsMedia: isMedia, UpdatedAt: time.Now().Unix()})
-	learnedDCMu.Lock()
 	learnedDCDirty = true
 	learnedDCMu.Unlock()
 	queuePersistLearnedDCs()
@@ -3189,7 +3195,7 @@ func appNames(a []App) string {
 	return strings.Join(x, ", ")
 }
 func cleanupRules() {
-	if redirectorSupported() {
+	if redirectorSupported() || runtime.GOOS == "windows" {
 		return
 	}
 	ip6RulesInstalled.Store(false)
@@ -4079,6 +4085,17 @@ func executeAPICommand(q apiRequest) (any, error) {
 		}
 		logf("WebUI resume: redirection rules reapplied without restarting live daemon")
 		return status(), nil
+	case "restart":
+		stopWatchdog()
+		stopServer()
+		if err := writeEnabled(true); err != nil {
+			return nil, err
+		}
+		if err := startRuntime(6*time.Second, 1); err != nil {
+			return nil, err
+		}
+		logf("API restart: daemon restarted and redirection rules reapplied")
+		return status(), nil
 	case "set", "setConfig":
 		if q.Enabled != nil {
 			if err := writeEnabled(*q.Enabled); err != nil {
@@ -4469,23 +4486,46 @@ func main() {
 }
 
 func serve() {
+	serveOnPort(defaultPort)
+}
+
+func serveOnPort(port int) {
 	ensureDir()
-	startSignalLogger()
-	registerShutdownHook(func() {
-		if redirectorSupported() {
-			stopRedirector()
-		}
-		cleanupRules()
-		_ = os.Remove(path("tgws.pid"))
-	})
-	_ = os.Remove(path("status.json"))
 	lf, e := os.OpenFile(path("tgws.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if e == nil {
 		logMu.Lock()
 		logFile = lf
 		logMu.Unlock()
-		defer lf.Close()
+		defer func() {
+			logMu.Lock()
+			if logFile == lf {
+				logFile = nil
+			}
+			logMu.Unlock()
+			_ = lf.Close()
+		}()
 	}
+	listenHost4, listenHost6 := "127.0.0.1", "[::1]"
+	if runtime.GOOS != "windows" {
+		// On Linux/Android, iptables PREROUTING redirects tethered flows to the primary
+		// address of the incoming interface (e.g. 192.168.43.1:1080), so the listener
+		// must accept non-loopback packets. Security is guaranteed by SO_ORIGINAL_DST
+		// verification in handleClient.
+		listenHost4, listenHost6 = "0.0.0.0", "[::]"
+	}
+	ln, e := net.Listen("tcp4", fmt.Sprintf("%s:%d", listenHost4, port))
+	if e != nil {
+		logf("failed to open local port %d: %v", port, e)
+		if pidBytes, err := os.ReadFile(path("tgws.pid")); err == nil {
+			pidStr := strings.TrimSpace(string(pidBytes))
+			logf("port %d occupied: existing tgws.pid=%s, my pid=%d", port, pidStr, os.Getpid())
+		}
+		return
+	}
+	defer ln.Close()
+
+	startSignalLogger()
+	_ = os.Remove(path("status.json"))
 	_ = os.WriteFile(path("tgws.pid"), []byte(strconv.Itoa(os.Getpid())+"\n"), 0600)
 	protectProcess(os.Getpid())
 	maybeStartPprof()
@@ -4494,21 +4534,27 @@ func serve() {
 	loadRouteCache()
 	loadLearnedDCs()
 	// Both background workers get a cancellable context so a graceful stop
-	// can reach them; the pool additionally gets drained, otherwise up to
-	// poolSize pre-warmed sockets and the rotation goroutine survive until
-	// process death.
+	// can reach them; closing globalWsPool drains idle sockets and joins any
+	// in-flight refill goroutines cleanly.
 	checkFDLimit()
 	workerCtx, workerStop := context.WithCancel(context.Background())
+	defer workerStop()
 	startCFDomainsUpdater(workerCtx)
 	initGlobalWsPool(workerCtx)
 	if globalWsPool != nil {
 		globalWsPool.Warmup([]int{1, 2, 4})
 	}
 	registerShutdownHook(func() {
+		_ = ln.Close()
 		if globalWsPool != nil {
-			globalWsPool.drainAll()
+			globalWsPool.Close()
 		}
 		workerStop()
+		if redirectorSupported() {
+			stopRedirector()
+		}
+		cleanupRules()
+		_ = os.Remove(path("tgws.pid"))
 	})
 	go func() {
 		t := time.NewTicker(time.Hour)
@@ -4522,27 +4568,8 @@ func serve() {
 			}
 		}
 	}()
-	listenHost4, listenHost6 := "127.0.0.1", "[::1]"
-	if runtime.GOOS != "windows" {
-		// On Linux/Android, iptables PREROUTING redirects tethered flows to the primary
-		// address of the incoming interface (e.g. 192.168.43.1:1080), so the listener
-		// must accept non-loopback packets. Security is guaranteed by SO_ORIGINAL_DST
-		// verification in handleClient.
-		listenHost4, listenHost6 = "0.0.0.0", "[::]"
-	}
-	ln, e := net.Listen("tcp4", fmt.Sprintf("%s:%d", listenHost4, defaultPort))
-	if e != nil {
-		logf("failed to open local port %d: %v", defaultPort, e)
-		if pidBytes, err := os.ReadFile(path("tgws.pid")); err == nil {
-			pidStr := strings.TrimSpace(string(pidBytes))
-			logf("port %d occupied: existing tgws.pid=%s, my pid=%d", defaultPort, pidStr, os.Getpid())
-		}
-		return
-	}
-	defer ln.Close()
-	registerShutdownHook(func() { _ = ln.Close() })
 
-	if ln6, e6 := net.Listen("tcp6", fmt.Sprintf("%s:%d", listenHost6, defaultPort)); e6 == nil {
+	if ln6, e6 := net.Listen("tcp6", fmt.Sprintf("%s:%d", listenHost6, port)); e6 == nil {
 		defer ln6.Close()
 		registerShutdownHook(func() { _ = ln6.Close() })
 		go func() {
@@ -4964,17 +4991,37 @@ func handleAcceptError(err error, proto string) bool {
 	return false
 }
 
+var clientWatchBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 // watchedClientConn performs a single read-ahead on the client socket while an
 // upstream dial race is in flight so an immediate client EOF/RST cancels the
 // dial context without spawning a permanent concurrent reader.
 type watchedClientConn struct {
 	net.Conn
-	pending   []byte
-	err       error
-	done      chan struct{}
-	cancel    context.CancelFunc
-	closeOnce sync.Once
-	closeErr  error
+	bufMu          sync.Mutex
+	bufPtr         *[]byte
+	pending        []byte
+	err            error
+	done           chan struct{}
+	cancel         context.CancelFunc
+	releaseBufOnce sync.Once
+	closeOnce      sync.Once
+	closeErr       error
+}
+
+func (w *watchedClientConn) releaseBuf() {
+	w.releaseBufOnce.Do(func() {
+		if w.bufPtr != nil {
+			w.pending = nil
+			clientWatchBufPool.Put(w.bufPtr)
+			w.bufPtr = nil
+		}
+	})
 }
 
 func watchClientDuringDial(ctx context.Context, c net.Conn) (context.Context, *watchedClientConn) {
@@ -4986,10 +5033,13 @@ func watchClientDuringDial(ctx context.Context, c net.Conn) (context.Context, *w
 	}
 	go func() {
 		defer close(w.done)
-		buf := make([]byte, 32*1024)
-		n, err := c.Read(buf)
+		bp := clientWatchBufPool.Get().(*[]byte)
+		n, err := c.Read(*bp)
 		if n > 0 {
-			w.pending = buf[:n]
+			w.bufPtr = bp
+			w.pending = (*bp)[:n]
+		} else {
+			clientWatchBufPool.Put(bp)
 		}
 		w.err = err
 		if n == 0 && err != nil {
@@ -5004,17 +5054,24 @@ func (w *watchedClientConn) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	<-w.done
+	w.bufMu.Lock()
 	if len(w.pending) > 0 {
 		n := copy(p, w.pending)
 		w.pending = w.pending[n:]
-		if len(w.pending) > 0 {
-			return n, nil
+		rem := len(w.pending)
+		if rem == 0 {
+			w.releaseBuf()
+			err := w.err
+			w.bufMu.Unlock()
+			return n, err
 		}
-		w.pending = nil
-		return n, w.err
+		w.bufMu.Unlock()
+		return n, nil
 	}
-	if w.err != nil {
-		return 0, w.err
+	err := w.err
+	w.bufMu.Unlock()
+	if err != nil {
+		return 0, err
 	}
 	return w.Conn.Read(p)
 }
@@ -5025,6 +5082,9 @@ func (w *watchedClientConn) Close() error {
 		w.closeErr = w.Conn.Close()
 	})
 	<-w.done
+	w.bufMu.Lock()
+	w.releaseBuf()
+	w.bufMu.Unlock()
 	return w.closeErr
 }
 
@@ -5264,6 +5324,7 @@ func (fc *failCache) expireOlderThan(now time.Time) {
 // cdn203Fails covers CDN endpoints whose direct dial recently failed.
 var (
 	cdn203Fails      = newFailCache(30 * time.Second)
+	cdn203LogMu      sync.Mutex
 	cdn203FailLogAt  time.Time
 	cdn203FailLogged int
 )
@@ -5273,14 +5334,18 @@ func cdn203BlockedRecently(dst string) bool { return cdn203Fails.blockedRecently
 func cdn203MarkFail(dst string) {
 	cdn203Fails.markFail(dst)
 	now := time.Now()
+	cdn203LogMu.Lock()
 	if now.Sub(cdn203FailLogAt) >= 10*time.Second {
-		until := time.Now().Add(cdn203Fails.backoff)
-		logf("CDN203 %s unreachable on the direct path (%d failed dials in 10s); failing client connections fast for %s", dst, cdn203FailLogged+1, until.Format("15:04:05"))
+		logged := cdn203FailLogged + 1
 		cdn203FailLogAt = now
 		cdn203FailLogged = 0
+		cdn203LogMu.Unlock()
+		until := time.Now().Add(cdn203Fails.backoff)
+		logf("CDN203 %s unreachable on the direct path (%d failed dials in 10s); failing client connections fast for %s", dst, logged, until.Format("15:04:05"))
 		return
 	}
 	cdn203FailLogged++
+	cdn203LogMu.Unlock()
 }
 
 func cdn203MarkReachable(dst string) { cdn203Fails.markReachable(dst) }
@@ -7282,6 +7347,20 @@ func testDCRouting(dc int, forceTest, explicitTest bool) bool {
 	return dcSpecs[dc].testIP != ""
 }
 
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*wsConn, error) {
 	hosts := wsHostsForDC(dc, isMedia)
 	if len(hosts) == 0 {
@@ -7318,9 +7397,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 	if !isTest && worker == "" {
 		if wait, parked := allFrontsParked(dc, isMedia); parked && wait > 0 {
 			if pause := clampFrontRetryWait(ctx, wait); pause > 0 {
-				select {
-				case <-time.After(pause):
-				case <-ctx.Done():
+				if !sleepWithContext(ctx, pause) {
 					return nil, ctx.Err()
 				}
 			}

@@ -181,10 +181,8 @@ func startCFDomainsUpdater(ctx context.Context) {
 
 func runCFDomainsUpdater(ctx context.Context, refreshFn func(context.Context) error, initialDelay, initialRetryDelay, maxRetryDuration, steadyInterval time.Duration) {
 	// Initial fetch shortly after boot, once network is likely up.
-	select {
-	case <-ctx.Done():
+	if !sleepWithContext(ctx, initialDelay) {
 		return
-	case <-time.After(initialDelay):
 	}
 
 	err := refreshFn(ctx)
@@ -204,10 +202,8 @@ func runCFDomainsUpdater(ctx context.Context, refreshFn func(context.Context) er
 	deadline := time.Now().Add(maxRetryDuration)
 
 	for {
-		select {
-		case <-ctx.Done():
+		if !sleepWithContext(ctx, retryDelay) {
 			return
-		case <-time.After(retryDelay):
 		}
 
 		if err := refreshFn(ctx); err == nil {

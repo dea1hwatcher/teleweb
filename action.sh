@@ -43,29 +43,43 @@ case "$CMD" in
   toggle|--toggle)
     if (timeout 4 "$MODDIR/bin/tgws" status 2>/dev/null || "$MODDIR/bin/tgws" status 2>/dev/null) | grep -q '"running":true'; then
       echo "Остановка TeleWEB..."
+      mkdir -p "$TELEWEB_DIR" 2>/dev/null || true
+      echo "0" > "$TELEWEB_DIR/enabled"
       "$MODDIR/bin/tgws" stop
       echo "TeleWEB остановлен ❌"
     else
       echo "Запуск TeleWEB..."
-      "$MODDIR/bin/tgws" boot
-      echo "TeleWEB запущен ✅"
+      mkdir -p "$TELEWEB_DIR" 2>/dev/null || true
+      echo "1" > "$TELEWEB_DIR/enabled"
+      if "$MODDIR/bin/tgws" boot && [ "$(cat "$TELEWEB_DIR/enabled" 2>/dev/null)" != "0" ]; then
+        echo "TeleWEB запущен ✅"
+      else
+        echo "Ошибка запуска TeleWEB ❌" >&2
+        exit 1
+      fi
     fi
     exit 0
     ;;
   start|boot)
+    mkdir -p "$TELEWEB_DIR" 2>/dev/null || true
+    echo "1" > "$TELEWEB_DIR/enabled"
     "$MODDIR/bin/tgws" boot
-    exit 0
+    exit $?
     ;;
   stop)
+    mkdir -p "$TELEWEB_DIR" 2>/dev/null || true
+    echo "0" > "$TELEWEB_DIR/enabled"
     "$MODDIR/bin/tgws" stop
-    exit 0
+    exit $?
     ;;
   restart)
     echo "Перезапуск службы TeleWEB..."
     "$MODDIR/bin/tgws" stop >/dev/null 2>&1
     sleep 1
+    mkdir -p "$TELEWEB_DIR" 2>/dev/null || true
+    echo "1" > "$TELEWEB_DIR/enabled"
     "$MODDIR/bin/tgws" boot
-    exit 0
+    exit $?
     ;;
   status_json)
     timeout 4 "$MODDIR/bin/tgws" status 2>/dev/null || "$MODDIR/bin/tgws" status 2>/dev/null
@@ -121,6 +135,11 @@ case "$CMD" in
     if is_stealth_enabled; then
       rm -f "$TELEWEB_DIR/stealth"
       touch "$TELEWEB_DIR/no_stealth"
+      if (timeout 4 "$MODDIR/bin/tgws" status 2>/dev/null || "$MODDIR/bin/tgws" status 2>/dev/null) | grep -q '"running":true'; then
+        update_description running
+      else
+        update_description stopped
+      fi
       echo "Режим скрытия (Stealth) принудительно отключён ❌"
     else
       rm -f "$TELEWEB_DIR/no_stealth"
