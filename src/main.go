@@ -5335,14 +5335,12 @@ func cfEdgeIPMarkReachable(ipStr string)        { cfEdgeIPFails.markReachable(ip
 
 // orderCFEdgeIPs partitions IPs into healthy vs cooling-down, rotating healthy IPs to spread load.
 func orderCFEdgeIPs(ips []netip.Addr) []netip.Addr {
+	ips = filterIPv4Addrs(ips)
 	if len(ips) <= 1 {
 		return ips
 	}
 	var healthy, cooling []netip.Addr
 	for _, ip := range ips {
-		if !ip.Is4() {
-			continue
-		}
 		if cfEdgeIPBlockedRecently(ip.String()) {
 			cooling = append(cooling, ip)
 		} else {
@@ -7477,10 +7475,8 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 			}
 			dnsWG.Wait()
 			for _, ips := range resolved {
-				for _, ip := range ips {
-					if ip.Is4() {
-						directIPs = appendUniqueIP(directIPs, ip)
-					}
+				for _, ip := range filterIPv4Addrs(ips) {
+					directIPs = appendUniqueIP(directIPs, ip)
 				}
 			}
 		}
@@ -7738,13 +7734,32 @@ func acquireCFDialSlot(ctx context.Context) (func(), error) {
 	}
 }
 
+// filterIPv4Addrs unmaps IPv4-mapped IPv6 addresses (for example ::ffff:127.0.0.2
+// returned by net.Resolver.LookupNetIP from /etc/hosts) and returns only IPv4
+// addresses.
+func filterIPv4Addrs(ips []netip.Addr) []netip.Addr {
+	if len(ips) == 0 {
+		return nil
+	}
+	out := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if ip.Is4() {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
 func resolveHostIPv4(ctx context.Context, resolver *net.Resolver, host string, dohTimeout, dnsTimeout time.Duration) ([]netip.Addr, error) {
 	if doHEnabledCached() {
 		dohCtx, dohCancel := context.WithTimeout(ctx, dohTimeout)
 		dohIPs, err := resolveDoHRace(dohCtx, host)
 		dohCancel()
-		if err == nil && len(dohIPs) > 0 {
-			return dohIPs, nil
+		if err == nil {
+			if cleaned := filterIPv4Addrs(dohIPs); len(cleaned) > 0 {
+				return cleaned, nil
+			}
 		}
 	}
 	if resolver == nil {
@@ -7756,7 +7771,11 @@ func resolveHostIPv4(ctx context.Context, resolver *net.Resolver, host string, d
 		dnsCtx, dnsCancel = context.WithTimeout(ctx, dnsTimeout)
 		defer dnsCancel()
 	}
-	return resolver.LookupNetIP(dnsCtx, "ip4", host)
+	ips, err := resolver.LookupNetIP(dnsCtx, "ip4", host)
+	if err != nil {
+		return nil, err
+	}
+	return filterIPv4Addrs(ips), nil
 }
 
 const maxTLSEvasionEscalations = 3
@@ -7779,12 +7798,7 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 	if port == "" {
 		port = "443"
 	}
-	ips := make([]netip.Addr, 0, len(cfg.ips))
-	for _, ip := range cfg.ips {
-		if ip.Is4() {
-			ips = append(ips, ip)
-		}
-	}
+	ips := filterIPv4Addrs(cfg.ips)
 	if len(ips) == 0 {
 		return nil, "", errors.New("DNS returned no IPv4 addresses")
 	}
@@ -8357,7 +8371,7 @@ func runCFTestProbe(rawTarget string) (map[string]any, error) {
 		host = hostPart
 		if addr, err := netip.ParseAddr(host); err == nil {
 			honorFrontingSNI = true
-			ips = []netip.Addr{addr}
+			ips = []netip.Addr{addr.Unmap()}
 		} else {
 			if !strings.HasPrefix(host, "kws") && host != "web.telegram.org" {
 				host = "kws2." + host
