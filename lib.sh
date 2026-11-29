@@ -16,25 +16,6 @@ DAEMON_LOG="$TELEWEB_DIR/daemon.log"
 TGWS_LOG="$TELEWEB_DIR/tgws.log"
 WATCHDOG_LOG="$TELEWEB_DIR/watchdog.log"
 
-# Resolve absolute path to module directory
-resolve_moddir() {
-  local src="$1"
-  local d="${src%/*}"
-  case "$d" in
-    ""|"$src"|".")
-      if [ -d "/data/adb/modules/teleweb" ]; then
-        echo "/data/adb/modules/teleweb"
-      elif [ -d "/data/adb/modules_update/teleweb" ]; then
-        echo "/data/adb/modules_update/teleweb"
-      else
-        echo "$(cd "$d" 2>/dev/null && pwd || echo "/data/adb/modules/teleweb")"
-      fi
-      ;;
-    /*) echo "$d" ;;
-    *)  echo "$(cd "$d" 2>/dev/null && pwd || echo "/data/adb/modules/teleweb")" ;;
-  esac
-}
-
 # Timestamped logging to supervisor log
 log_msg() {
   local lvl="$1"

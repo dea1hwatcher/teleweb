@@ -82,7 +82,6 @@ fi
 
 chown -R 0:0 /data/adb/teleweb 2>/dev/null
 chmod 0700 /data/adb/teleweb 2>/dev/null
-[ -f /data/adb/teleweb/config.json ] && chmod 0600 /data/adb/teleweb/config.json 2>/dev/null
 
 # Apply SELinux context hardening and SuSFS path protection if supported
 chcon -R u:object_r:system_file:s0 /data/adb/teleweb 2>/dev/null || true

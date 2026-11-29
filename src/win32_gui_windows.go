@@ -238,7 +238,7 @@ func setMainWindowIcon(hwnd uintptr) {
 // applyWindowsDarkTheme sets the DWM non-client attributes for dark mode,
 // Mica system backdrop, custom caption color matching WinUI 3 Base (#202020),
 // and rounded corners on Windows 11.
-func applyWindowsDarkTheme(title string) {
+func applyWindowsDarkTheme() {
 	hwnd := findMainWindow()
 	if hwnd == 0 {
 		return

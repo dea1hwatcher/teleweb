@@ -62,16 +62,6 @@ func getDoHEndpoints() []string {
 	return out
 }
 
-func setDoHEndpoints(eps []string) {
-	dohEndpointsMu.Lock()
-	defer dohEndpointsMu.Unlock()
-	dohEndpoints = make([]string, len(eps))
-	copy(dohEndpoints, eps)
-}
-
-// dohBootstrapIPs maps DoH hostnames to their canonical Anycast IPs so the DoH
-// transport can bootstrap even when the ISP's local DNS is poisoned, broken,
-// or completely blocks foreign DNS domain resolution.
 var dohBootstrapIPs = map[string][]string{
 	"cloudflare-dns.com":  {"1.1.1.1", "1.0.0.1"},
 	"dns.google":          {"8.8.8.8", "8.8.4.4"},
@@ -221,11 +211,6 @@ func markDoHOutage() {
 
 func markDoHSuccess() {
 	dohOutageUntil.Store(0)
-}
-
-func resetDoHOutage() {
-	dohOutageUntil.Store(0)
-	dohLastProbe.Store(0)
 }
 
 func buildDoHWireQuery(host string) ([]byte, error) {

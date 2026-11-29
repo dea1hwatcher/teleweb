@@ -7623,3 +7623,26 @@ func TestWatchedClientConn_ReadAndCloseReturnsBufferToPool(t *testing.T) {
 		t.Fatal("expected pooled buffer to be released on Close()")
 	}
 }
+
+func TestPhase3Helpers_SocketResetLoopbackAndPayload(t *testing.T) {
+	if !isSocketResetOrAbortErr(syscall.Errno(10054)) {
+		t.Fatal("expected WSAECONNRESET(10054) to match isSocketResetOrAbortErr")
+	}
+	if !isNeutralError(syscall.Errno(10053)) {
+		t.Fatal("expected WSAECONNABORTED(10053) to match isNeutralError")
+	}
+	if isSocketResetOrAbortErr(errors.New("unrelated TLS error")) {
+		t.Fatal("unrelated error must not match socket reset")
+	}
+	for _, host := range []string{"localhost", "LOCALHOST", "127.0.0.1", "[::1]", "::1"} {
+		if !isLoopbackHost(host) {
+			t.Errorf("isLoopbackHost(%q) = false, want true", host)
+		}
+	}
+	if isLoopbackHost("10.0.0.1") {
+		t.Error("isLoopbackHost(10.0.0.1) = true, want false")
+	}
+	if res, err := executeAPIPayload(""); err != nil || !strings.Contains(string(res), `"ok":false`) {
+		t.Fatalf("empty payload got %q err=%v, want ok:false JSON", res, err)
+	}
+}

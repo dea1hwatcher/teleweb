@@ -230,7 +230,7 @@ func guiLoop(w *app.Window) error {
 			}
 		case app.FrameEvent:
 			st.themeOnce.Do(func() {
-				applyWindowsDarkTheme("TeleWEB")
+				applyWindowsDarkTheme()
 			})
 			gtx := app.NewContext(&ops, e)
 			handleGuiEvents(w, st, gtx)
