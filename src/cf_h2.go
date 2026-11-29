@@ -213,18 +213,45 @@ func newH2ReplySequencer(write func(body []byte) error) *h2ReplySequencer {
 	return &h2ReplySequencer{buffered: make(map[uint64][]byte), write: write}
 }
 
+func markH2HostFail(host string) {
+	if host == "" {
+		return
+	}
+	h2FailsMu.Lock()
+	h2Fails[host] = time.Now().Add(10 * time.Minute)
+	capFailMapLocked(h2Fails)
+	h2FailsMu.Unlock()
+	h2SuccessMu.Lock()
+	delete(h2Success, host)
+	h2SuccessMu.Unlock()
+}
+
 // push hands one reply to the sequencer. A nil body marks a failed request:
 // it consumes its sequence slot without writing so later replies still flow.
 // Only a single goroutine (the reply writer) may call push.
 func (s *h2ReplySequencer) push(seq uint64, body []byte) error {
-	if _, exists := s.buffered[seq]; exists {
-		return fmt.Errorf("H2 reply seq %d delivered twice", seq)
+	if seq < s.next {
+		return fmt.Errorf("H2 reply seq %d already consumed", seq)
 	}
-	if len(s.buffered) >= h2MaxBufferedReplies || s.bufferedBytes+len(body) > h2MaxBufferedBytes {
-		return fmt.Errorf("H2 reply reorder window exhausted (%d replies, %d bytes): seq=%d", len(s.buffered), s.bufferedBytes, seq)
+	if seq == s.next {
+		// In-order replies stream immediately without hitting the out-of-order
+		// 4 MiB reorder cap, allowing legitimate 4-16 MiB media frames through.
+		s.next++
+		if body != nil {
+			if err := s.write(body); err != nil {
+				return err
+			}
+		}
+	} else {
+		if _, exists := s.buffered[seq]; exists {
+			return fmt.Errorf("H2 reply seq %d delivered twice", seq)
+		}
+		if len(s.buffered) >= h2MaxBufferedReplies || s.bufferedBytes+len(body) > h2MaxBufferedBytes {
+			return fmt.Errorf("H2 reply reorder window exhausted (%d replies, %d bytes): seq=%d", len(s.buffered), s.bufferedBytes, seq)
+		}
+		s.buffered[seq] = body
+		s.bufferedBytes += len(body)
 	}
-	s.buffered[seq] = body
-	s.bufferedBytes += len(body)
 	for {
 		data, ok := s.buffered[s.next]
 		if !ok {
@@ -254,13 +281,11 @@ func h2PostPacket(ctx context.Context, client *http.Client, apiURL, host string,
 
 	resp, err := client.Do(req)
 	if err != nil {
-		h2FailsMu.Lock()
-		h2Fails[host] = time.Now().Add(10 * time.Minute)
-		capFailMapLocked(h2Fails)
-		h2FailsMu.Unlock()
-		h2SuccessMu.Lock()
-		delete(h2Success, host)
-		h2SuccessMu.Unlock()
+		// Cancellation from local client EOF (bridgeCancel) cancels active POSTs
+		// and receive-slot probes; do not quarantine a healthy Cloudflare front.
+		if ctx.Err() == nil && shouldPenalizeRoute(ctx, err) {
+			markH2HostFail(host)
+		}
 		return nil
 	}
 	defer resp.Body.Close()
@@ -272,13 +297,7 @@ func h2PostPacket(ctx context.Context, client *http.Client, apiURL, host string,
 		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden) && shouldPenalizeRoute(ctx) {
 			noteRouteHTTPFailure(host, fmt.Errorf("HTTP %s", resp.Status))
 		}
-		h2FailsMu.Lock()
-		h2Fails[host] = time.Now().Add(10 * time.Minute)
-		capFailMapLocked(h2Fails)
-		h2FailsMu.Unlock()
-		h2SuccessMu.Lock()
-		delete(h2Success, host)
-		h2SuccessMu.Unlock()
+		markH2HostFail(host)
 		return nil
 	}
 
@@ -384,10 +403,7 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 		headResp, err := client.Do(headReq)
 		preCancel() // release context timer immediately after request completes
 		if err != nil {
-			h2FailsMu.Lock()
-			h2Fails[selectedHost] = time.Now().Add(10 * time.Minute)
-			capFailMapLocked(h2Fails)
-			h2FailsMu.Unlock()
+			markH2HostFail(selectedHost)
 			logf("H2 media bridge: %s preflight HEAD failed: %v; falling back to WSS", selectedHost, err)
 			return false
 		}
@@ -395,10 +411,7 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 
 		// Must negotiate HTTP/2 and return 2xx (status 200..299)
 		if headResp.ProtoMajor < 2 || headResp.StatusCode < 200 || headResp.StatusCode >= 300 {
-			h2FailsMu.Lock()
-			h2Fails[selectedHost] = time.Now().Add(10 * time.Minute)
-			capFailMapLocked(h2Fails)
-			h2FailsMu.Unlock()
+			markH2HostFail(selectedHost)
 			logf("H2 media bridge: %s does not support HTTP/2 POST /api (proto=%s, status=%d); falling back to WSS", selectedHost, headResp.Proto, headResp.StatusCode)
 			return false
 		}
@@ -428,8 +441,10 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 
 	// 4. Run HTTP/2 pipeline
 	bridgeCtx, bridgeCancel := context.WithCancel(context.Background())
+	var helperWG sync.WaitGroup
 	defer func() {
 		bridgeCancel()
+		helperWG.Wait()
 		reason := "eof"
 		if p := closeReasonPtr.Load(); p != nil {
 			reason = *p
@@ -445,7 +460,9 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 	// Single reply writer: response bodies are handed over out of band and
 	// reassembled in dispatch order before touching the shared CTR stream.
 	replyCh := make(chan h2Reply, 16)
+	helperWG.Add(1)
 	go func() {
+		defer helperWG.Done()
 		var lastWriteDeadline time.Time
 		seq := newH2ReplySequencer(func(body []byte) error {
 			encoded := encodeH2Reply(body, framer.proto)
@@ -493,7 +510,9 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 	}()
 
 	// Unblock client read loop and teardown socket immediately when the bridge is cancelled
+	helperWG.Add(1)
 	go func() {
+		defer helperWG.Done()
 		<-bridgeCtx.Done()
 		_ = c.SetReadDeadline(time.Now())
 		_ = c.Close()
@@ -518,7 +537,9 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 	// subsequent chunks stay queued on the server. If the client is idle waiting
 	// for the download, reposting the last small RPC request (up to 3 times within 30s)
 	// opens a receive slot. Telegram deduplicates msg_id and returns queued data.
+	helperWG.Add(1)
 	go func() {
+		defer helperWG.Done()
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 		for {
