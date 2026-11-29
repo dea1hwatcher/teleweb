@@ -715,7 +715,67 @@ func ipv6TCPHeaderOffset(pkt []byte) int {
 			return -1
 		}
 	}
+	// Non-first fragments for Telegram destinations cannot expose TCP ports without
+	// statefully reassembling fragmented flows, so reject them rather than passing them direct.
 	return -1
+}
+
+func isNonFirstIPv4FragmentForTelegram(pkt []byte) bool {
+	if len(pkt) < 20 || pkt[0]>>4 != 4 || pkt[9] != 6 {
+		return false
+	}
+	if pkt[6]&0x1f == 0 && pkt[7] == 0 {
+		return false
+	}
+	var dst [4]byte
+	copy(dst[:], pkt[16:20])
+	return isTelegramAggregate(netip.AddrFrom4(dst))
+}
+
+func isNonFirstIPv6FragmentForTelegram(pkt []byte) bool {
+	const ipv6HeaderLen = 40
+	if len(pkt) < ipv6HeaderLen || pkt[0]>>4 != 6 {
+		return false
+	}
+	var dst [16]byte
+	copy(dst[:], pkt[24:40])
+	if !isTelegramAggregate(netip.AddrFrom16(dst)) {
+		return false
+	}
+	next := int(pkt[6])
+	off := ipv6HeaderLen
+	for hops := 0; hops < 8; hops++ {
+		switch next {
+		case 0, 60, 43:
+			if off+2 > len(pkt) {
+				return false
+			}
+			extLen := 8 * (int(pkt[off+1]) + 1)
+			if off+extLen > len(pkt) {
+				return false
+			}
+			next = int(pkt[off])
+			off += extLen
+		case 44:
+			if off+8 > len(pkt) {
+				return true
+			}
+			return binary.BigEndian.Uint16(pkt[off+2:off+4])>>3 != 0
+		case 51:
+			if off+2 > len(pkt) {
+				return false
+			}
+			extLen := 4 * (int(pkt[off+1]) + 2)
+			if off+extLen > len(pkt) {
+				return false
+			}
+			next = int(pkt[off])
+			off += extLen
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // v6ToLoopback rewrites outbound IPv6 packet to [::1]:defaultPort from [::1]:natPort.
@@ -909,7 +969,7 @@ func ensureBFEService() error {
 			return nil
 		}
 	}
-	return nil
+	return errors.New("BFE service did not enter running state within 3s")
 }
 
 func startRedirector() error {
@@ -971,8 +1031,16 @@ func startRedirector() error {
 				logf("%s", v6CoverageNotice(hostHasGlobalIPv6()))
 				break
 			}
+			r.mu.Lock()
+			if !r.running.Load() {
+				r.mu.Unlock()
+				_, _, _ = wdClose.Call(hOut6)
+				_, _, _ = wdClose.Call(hRet6)
+				return nil
+			}
 			r.hOut6, r.hRet6 = hOut6, hRet6
 			r.runningV6.Store(true)
+			r.mu.Unlock()
 			go r.out6Loop()
 			go r.ret6Loop()
 			logf("redirector: Telegram IPv6 -> [::1]:%d; other IPv6 TCP passes through", defaultPort)
@@ -1035,7 +1103,14 @@ func (r *wdRedirector) runRecvLoop(label string, handle uintptr, active *atomic.
 	for active.Load() {
 		n, addr, err := wdRecvPacket(handle, pkt)
 		if err != nil {
-			if !active.Load() || isFatalWinDivertError(err) {
+			if !active.Load() {
+				return
+			}
+			if isFatalWinDivertError(err) {
+				logf("redirector: %s fatal recv error: %v", label, err)
+				if onFailure != nil {
+					onFailure()
+				}
 				return
 			}
 			consecErr++
@@ -1063,7 +1138,13 @@ func (r *wdRedirector) runRecvLoop(label string, handle uintptr, active *atomic.
 func (r *wdRedirector) outLoop() {
 	r.runRecvLoop("outLoop", r.hOut, &r.running, r.stopAll, func(p []byte, addr *wdAddr) bool {
 		m, ok := parseTCPv4(p)
-		if !ok || isSelfDialPort(m.sport) {
+		if !ok {
+			if isNonFirstIPv4FragmentForTelegram(p) {
+				return false
+			}
+			return true
+		}
+		if isSelfDialPort(m.sport) {
 			return true
 		}
 		isSYN := (m.flags & (tcpFlagSYN | tcpFlagACK)) == tcpFlagSYN
@@ -1140,7 +1221,13 @@ const (
 // WinDivert and without a routed IPv6 stack.
 func processOut6(p []byte) v6Verdict {
 	m, ok := parseTCPv6(p)
-	if !ok || !v6InterceptTarget(m.dstIP, m.sport) {
+	if !ok {
+		if isNonFirstIPv6FragmentForTelegram(p) {
+			return v6Drop
+		}
+		return v6PassThrough
+	}
+	if !v6InterceptTarget(m.dstIP, m.sport) {
 		return v6PassThrough
 	}
 	isSYN := (m.flags & (tcpFlagSYN | tcpFlagACK)) == tcpFlagSYN
@@ -1332,13 +1419,15 @@ func (s *telewebService) Execute(args []string, r <-chan svc.ChangeRequest, chan
 	changes <- svc.Status{State: svc.StartPending}
 	errCh := make(chan error, 1)
 	go func() { errCh <- runDesktop() }()
+	startupTimer := time.NewTimer(20 * time.Second)
+	defer startupTimer.Stop()
 	select {
 	case err := <-errCh:
 		if err != nil {
 			logf("service: start failed: %v", err)
 			return false, 1
 		}
-	case <-time.After(20 * time.Second):
+	case <-startupTimer.C:
 		go func() {
 			if err := <-errCh; err != nil {
 				logf("service: runtime error: %v", err)

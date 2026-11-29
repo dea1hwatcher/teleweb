@@ -55,6 +55,8 @@ var (
 	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
 	procEnumWindows              = user32.NewProc("EnumWindows")
 	procIsWindow                 = user32.NewProc("IsWindow")
+	procIsWindowVisible          = user32.NewProc("IsWindowVisible")
+	procGetWindowTextW           = user32.NewProc("GetWindowTextW")
 
 	procShellNotifyIcon = shell32.NewProc("Shell_NotifyIconW")
 	procShellExecute    = shell32.NewProc("ShellExecuteW")
@@ -124,11 +126,20 @@ var enumWindowsCallback = syscall.NewCallback(func(hwnd, lParam uintptr) uintptr
 	isTray := (hwnd == trayHwnd)
 	trayMu.Unlock()
 	if wndPid == windows.GetCurrentProcessId() && !isTray {
-		setMainHwnd(hwnd)
-		return 0 // stop enumeration
+		if vis, _, _ := procIsWindowVisible.Call(hwnd); vis != 0 {
+			var buf [128]uint16
+			if n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf))); n > 0 {
+				if windows.UTF16ToString(buf[:n]) == "TeleWEB" {
+					setMainWindow(hwnd)
+					return 0 // stop enumeration
+				}
+			}
+		}
 	}
 	return 1 // continue
 })
+
+func setMainWindow(hwnd uintptr) { setMainHwnd(hwnd) }
 
 func findMainWindow() uintptr {
 	mainHwndMu.Lock()
@@ -147,12 +158,16 @@ func findMainWindow() uintptr {
 
 	mainHwndMu.Lock()
 	defer mainHwndMu.Unlock()
-	if mainHwnd == 0 {
-		title, _ := windows.UTF16PtrFromString("TeleWEB")
-		h, _, _ := procFindWindow.Call(0, uintptr(unsafe.Pointer(title)))
-		mainHwnd = h
-	}
 	return mainHwnd
+}
+
+func findAnyTeleWEBWindow() uintptr {
+	if h := findMainWindow(); h != 0 {
+		return h
+	}
+	title, _ := windows.UTF16PtrFromString("TeleWEB")
+	h, _, _ := procFindWindow.Call(0, uintptr(unsafe.Pointer(title)))
+	return h
 }
 
 var (
@@ -277,6 +292,16 @@ func showMainWindow(restore bool) {
 	}(hwnd, cmd)
 }
 
+func bringExistingWindowToFront() {
+	hwnd := findAnyTeleWEBWindow()
+	if hwnd == 0 {
+		return
+	}
+	const SW_RESTORE = 9
+	procShowWindow.Call(hwnd, uintptr(SW_RESTORE))
+	procSetFgWindow.Call(hwnd)
+}
+
 func hideMainWindow() {
 	hwnd := findMainWindow()
 	if hwnd == 0 {
@@ -352,8 +377,7 @@ func acquireSingleInstance() (func(), bool) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
-	showMainWindow(true)
-	time.Sleep(60 * time.Millisecond)
+	bringExistingWindowToFront()
 	return nil, false
 }
 

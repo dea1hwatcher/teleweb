@@ -36,6 +36,19 @@ if (-not (Test-Path (Join-Path $Src "tgws.exe"))) {
 }
 $hasDriver = (Test-Path (Join-Path $Src "WinDivert.dll")) -and ((Test-Path (Join-Path $Src "WinDivert64.sys")) -or (Test-Path (Join-Path $Src "WinDivert32.sys")))
 
+# Stop any running service or standalone binary BEFORE overwriting locked exe / WinDivert driver files.
+sc.exe stop $ServiceName 2>$null | Out-Null
+$existingExe = Join-Path $Dest "tgws.exe"
+if (Test-Path $existingExe) {
+    & $existingExe stop 2>$null | Out-Null
+}
+$stopDeadline = (Get-Date).AddSeconds(6)
+while ((Get-Date) -lt $stopDeadline) {
+    $running = Get-Process -Name "tgws" -ErrorAction SilentlyContinue
+    if (-not $running) { break }
+    Start-Sleep -Milliseconds 250
+}
+
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 Copy-Item (Join-Path $Src "tgws.exe") $Dest -Force
 if ($hasDriver) {
@@ -49,9 +62,6 @@ if ($hasDriver) {
 } else {
     Write-Host "WinDivert driver not bundled (Windows ARM64): transparent interception not supported." -ForegroundColor Yellow
 }
-
-# Remove a previously running console instance before service registration.
-& (Join-Path $Dest "tgws.exe") stop 2>$null | Out-Null
 
 & (Join-Path $Dest "tgws.exe") svc-install
 sc.exe start $ServiceName | Out-Null

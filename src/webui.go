@@ -100,7 +100,7 @@ func loopbackName(hostport string) bool {
 	if err != nil {
 		host = hostport
 	}
-	host = strings.Trim(host, "[]")
+	host = strings.ToLower(strings.Trim(host, "[]"))
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
