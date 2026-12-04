@@ -43,9 +43,10 @@ import (
 )
 
 const (
-	defaultPort = 17841
-	maxWSFrame  = 16 << 20
-	wsGUID      = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	defaultPort     = 17841
+	maxWSFrame      = 16 << 20
+	maxPlainPadding = 256
+	wsGUID          = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 )
 
 var (
@@ -4561,6 +4562,7 @@ func serveOnPort(port int) {
 					}
 					continue
 				}
+				noteAcceptedConn()
 				go func(conn net.Conn) {
 					defer func() {
 						if r := recover(); r != nil {
@@ -4624,6 +4626,7 @@ func serveOnPort(port int) {
 			}
 			continue
 		}
+		noteAcceptedConn()
 		go func(conn net.Conn) {
 			defer func() {
 				if r := recover(); r != nil {
@@ -4930,7 +4933,23 @@ func acceptPause(err error) time.Duration {
 	return 50 * time.Millisecond
 }
 
-var lastAcceptWarnNs atomic.Int64
+var (
+	lastAcceptWarnNs      atomic.Int64
+	lastFDPressureCheckNs atomic.Int64
+)
+
+func shouldWarnFDPressure(open, limit uint64) bool {
+	if limit == 0 || limit == ^uint64(0) {
+		return false
+	}
+	return open >= limit-limit/10
+}
+
+func noteAcceptedConn() {
+	if shouldLogThrottled(&lastFDPressureCheckNs, time.Now(), 30*time.Second) {
+		warnFDPressure()
+	}
+}
 
 // shouldLogThrottled updates lastNs atomically using now and reports whether
 // interval has elapsed since the previous emitted log.
@@ -4959,9 +4978,15 @@ func handleAcceptError(err error, proto string) bool {
 		return true
 	}
 	if pause > 0 {
+		fdLimit := isFDLimitError(err)
+		discarded := 0
+		if fdLimit {
+			discarded = globalWsPool.DiscardIdle()
+			resetH2IdleConnections()
+		}
 		if shouldLogThrottled(&lastAcceptWarnNs, time.Now(), 30*time.Second) {
-			if isFDLimitError(err) {
-				logf("accept (%s): open file descriptor limit reached (%v); throttling accept every %s", proto, err, pause)
+			if fdLimit {
+				logf("accept (%s): open file descriptor limit reached (%v); evicted %d idle pool sockets, throttling every %s", proto, err, discarded, pause)
 			} else {
 				logf("accept (%s): %v; retrying in %s", proto, err, pause)
 			}
@@ -6494,7 +6519,9 @@ func (f *mtprotoPacketFramer) nextPacketSize() (int, bool, error) {
 		if len(f.plain) < 4 {
 			return 0, false, nil
 		}
-		n := binary.LittleEndian.Uint32(f.plain[:4])
+		// High bit marks Quick ACK in Intermediate/PaddedIntermediate; strip it when
+		// measuring frame size while leaving encrypted wire bytes intact.
+		n := binary.LittleEndian.Uint32(f.plain[:4]) & 0x7fffffff
 		if n == 0 {
 			return 0, false, fmt.Errorf("zero-length intermediate packet")
 		}
