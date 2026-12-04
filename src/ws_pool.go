@@ -365,11 +365,12 @@ func (p *WsPool) rotate() {
 }
 
 // drainAll closes every queued connection immediately without changing the
-// pool size. Used when the pool is disabled at runtime.
-func (p *WsPool) drainAll() {
+// pool size and returns how many idle sockets were closed.
+func (p *WsPool) drainAll() int {
 	if p == nil {
-		return
+		return 0
 	}
+	closed := 0
 	p.queues.Range(func(_, value any) bool {
 		q := value.(chan *poolEntry)
 		for {
@@ -377,12 +378,20 @@ func (p *WsPool) drainAll() {
 			case entry := <-q:
 				if entry != nil && entry.ws != nil {
 					_ = entry.ws.Close()
+					closed++
 				}
 			default:
 				return true
 			}
 		}
 	})
+	return closed
+}
+
+// DiscardIdle closes idle pre-warmed connections (e.g. upon EMFILE/ENFILE accept
+// pressure) while keeping active client tunnels and configured pool size intact.
+func (p *WsPool) DiscardIdle() int {
+	return p.drainAll()
 }
 
 // Close stops the pool, cancels background workers, and closes all connections.
