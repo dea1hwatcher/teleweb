@@ -7719,3 +7719,209 @@ func TestFilterIPv4Addrs_AndDial4In6(t *testing.T) {
 		t.Fatalf("usedIP = %q, want 127.0.0.1", usedIP)
 	}
 }
+
+func TestExtractH2MTProtoPayload_PaddedIntermediateAndQuickACK(t *testing.T) {
+	// Plain unencrypted envelope: auth_key_id(8)=0 + msg_id(8) + msg_len(4) + body
+	const msgLen = 24
+	const plainInnerLen = 20 + msgLen
+	plainInner := make([]byte, plainInnerLen)
+	binary.LittleEndian.PutUint32(plainInner[16:20], msgLen)
+	for i := 20; i < plainInnerLen; i++ {
+		plainInner[i] = byte(i)
+	}
+
+	// Verify full 0..maxPlainPadding range passes and strips padding cleanly.
+	for pad := 0; pad <= maxPlainPadding; pad++ {
+		pkt := make([]byte, 4+plainInnerLen+pad)
+		binary.LittleEndian.PutUint32(pkt[:4], uint32(plainInnerLen+pad))
+		copy(pkt[4:], plainInner)
+		for i := 4 + plainInnerLen; i < len(pkt); i++ {
+			pkt[i] = byte(0xA0 ^ (i & 0x1F))
+		}
+		got, err := extractH2MTProtoPayload(0xDDDDDDDD, pkt)
+		if err != nil {
+			t.Fatalf("plain padding=%d unexpected error: %v", pad, err)
+		}
+		if !bytes.Equal(got, plainInner) {
+			t.Fatalf("plain padding=%d stripped len=%d, want %d", pad, len(got), plainInnerLen)
+		}
+	}
+
+	// Exceeding maxPlainPadding (257 bytes) must fail.
+	overPad := make([]byte, 4+plainInnerLen+maxPlainPadding+1)
+	binary.LittleEndian.PutUint32(overPad[:4], uint32(plainInnerLen+maxPlainPadding+1))
+	copy(overPad[4:], plainInner)
+	if _, err := extractH2MTProtoPayload(0xDDDDDDDD, overPad); err == nil {
+		t.Fatal("expected error for plain padding exceeding maxPlainPadding (257)")
+	}
+
+	// Encrypted envelope: auth_key_id != 0, 16-byte cipher blocks + 0..15 trailing padding.
+	const encInnerLen = 24 + 16
+	encInner := make([]byte, encInnerLen)
+	encInner[0] = 0x55
+	for i := 1; i < encInnerLen; i++ {
+		encInner[i] = byte(i + 7)
+	}
+	for pad := 0; pad < 16; pad++ {
+		pkt := make([]byte, 4+encInnerLen+pad)
+		binary.LittleEndian.PutUint32(pkt[:4], uint32(encInnerLen+pad))
+		copy(pkt[4:], encInner)
+		got, err := extractH2MTProtoPayload(0xDDDDDDDD, pkt)
+		if err != nil {
+			t.Fatalf("encrypted padding=%d unexpected error: %v", pad, err)
+		}
+		if !bytes.Equal(got, encInner) {
+			t.Fatalf("encrypted padding=%d mismatch: got len %d, want %d", pad, len(got), encInnerLen)
+		}
+	}
+
+	// Malformed cases: too short (<24), unaligned plain msgLen, truncated innerLen.
+	shortPkt := make([]byte, 4+20)
+	binary.LittleEndian.PutUint32(shortPkt[:4], 20)
+	if _, err := extractH2MTProtoPayload(0xDDDDDDDD, shortPkt); err == nil {
+		t.Fatal("expected error for padded packet < 24 bytes")
+	}
+	unaligned := make([]byte, 4+41)
+	binary.LittleEndian.PutUint32(unaligned[:4], 41)
+	binary.LittleEndian.PutUint32(unaligned[4+16:4+20], 21)
+	if _, err := extractH2MTProtoPayload(0xDDDDDDDD, unaligned); err == nil {
+		t.Fatal("expected error for unaligned plain MTProto length")
+	}
+	truncated := make([]byte, 4+40)
+	binary.LittleEndian.PutUint32(truncated[:4], 40)
+	binary.LittleEndian.PutUint32(truncated[4+16:4+20], 40)
+	if _, err := extractH2MTProtoPayload(0xDDDDDDDD, truncated); err == nil {
+		t.Fatal("expected error when declared plain length exceeds packet body")
+	}
+
+	// Quick ACK high bit (0x80000000) in Intermediate / PaddedIntermediate framer.
+	for _, proto := range []uint32{0xEEEEEEEE, 0xDDDDDDDD} {
+		hdr := uint32(plainInnerLen) | 0x80000000
+		wire := make([]byte, 4+plainInnerLen)
+		binary.LittleEndian.PutUint32(wire[:4], hdr)
+		copy(wire[4:], plainInner)
+		rawCopy := append([]byte(nil), wire...)
+		f := &mtprotoPacketFramer{
+			proto: proto,
+			plain: wire,
+			raw:   rawCopy,
+		}
+		frames, packets, err := f.popPackets()
+		if err != nil {
+			t.Fatalf("proto=%#x Quick ACK popPackets error: %v", proto, err)
+		}
+		if len(frames) != 1 || len(packets) != 1 {
+			t.Fatalf("proto=%#x expected 1 frame & 1 packet, got %d/%d", proto, len(frames), len(packets))
+		}
+		if len(frames[0]) != 4+plainInnerLen || binary.LittleEndian.Uint32(frames[0][:4]) != hdr {
+			t.Fatalf("proto=%#x modified raw wire frame header", proto)
+		}
+		extracted, err := extractH2MTProtoPayload(proto, packets[0])
+		if err != nil || !bytes.Equal(extracted, plainInner) {
+			t.Fatalf("proto=%#x extractH2MTProtoPayload after Quick ACK = %v (%d bytes)", proto, err, len(extracted))
+		}
+	}
+
+	// Framing limit boundary: wire total <= maxWSFrame (including 4 MiB MTProto + 256B padding)
+	// fits within ws.writeFrame cap; exceeding maxWSFrame is rejected.
+	for _, tc := range []struct {
+		name      string
+		length    uint32
+		wantTotal int
+		wantErr   bool
+	}{
+		{name: "4MiB+256B_pad", length: (4 << 20) + maxPlainPadding, wantTotal: 4 + (4 << 20) + maxPlainPadding},
+		{name: "maxWSFrame_wire", length: maxWSFrame - 4, wantTotal: maxWSFrame},
+		{name: "over_maxWSFrame", length: maxWSFrame - 3, wantErr: true},
+	} {
+		hdr := make([]byte, 4)
+		binary.LittleEndian.PutUint32(hdr, tc.length)
+		f := &mtprotoPacketFramer{proto: 0xDDDDDDDD, plain: hdr}
+		total, ready, err := f.nextPacketSize()
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("%s: expected error for length=%d", tc.name, tc.length)
+			}
+			continue
+		}
+		if err != nil || ready || total != tc.wantTotal {
+			t.Fatalf("%s: nextPacketSize = (%d, %v, %v), want (%d, false, nil)", tc.name, total, ready, err, tc.wantTotal)
+		}
+	}
+}
+
+func TestWsPool_DiscardIdle_AndEMFILE(t *testing.T) {
+	c1a, c1b := net.Pipe()
+	defer c1b.Close()
+	c2a, c2b := net.Pipe()
+	defer c2b.Close()
+
+	p := newWsPool(context.Background(), 2)
+	defer p.Close()
+
+	q1, _ := p.getQueue(poolSlot{dc: 1, isMedia: false, isTest: false})
+	q2, _ := p.getQueue(poolSlot{dc: 2, isMedia: true, isTest: false})
+	q1 <- &poolEntry{ws: &wsConn{conn: c1a}, createdAt: time.Now()}
+	q2 <- &poolEntry{ws: &wsConn{conn: c2a}, createdAt: time.Now()}
+
+	if got := p.IdleCount(); got != 2 {
+		t.Fatalf("IdleCount before DiscardIdle = %d, want 2", got)
+	}
+	if discarded := p.DiscardIdle(); discarded != 2 {
+		t.Fatalf("DiscardIdle = %d, want 2", discarded)
+	}
+	if got := p.IdleCount(); got != 0 {
+		t.Fatalf("IdleCount after DiscardIdle = %d, want 0", got)
+	}
+	if sz := p.size.Load(); sz != 2 {
+		t.Fatalf("DiscardIdle changed pool size to %d, want 2", sz)
+	}
+	// Underlying sockets must be closed synchronously so peers observe EOF.
+	_ = c1b.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, err := c1b.Read(one[:]); err == nil {
+		t.Fatal("expected peer c1b to observe closed socket after DiscardIdle")
+	}
+
+	// Isolate globalWsPool and lastAcceptWarnNs to verify EMFILE recovery hook.
+	oldPool := globalWsPool
+	oldWarn := lastAcceptWarnNs.Load()
+	defer func() {
+		globalWsPool = oldPool
+		lastAcceptWarnNs.Store(oldWarn)
+	}()
+
+	p3 := newWsPool(context.Background(), 1)
+	defer p3.Close()
+	c3a, c3b := net.Pipe()
+	defer c3b.Close()
+	q3, _ := p3.getQueue(poolSlot{dc: 4, isMedia: false, isTest: false})
+	q3 <- &poolEntry{ws: &wsConn{conn: c3a}, createdAt: time.Now()}
+	globalWsPool = p3
+	lastAcceptWarnNs.Store(0)
+
+	if stop := handleAcceptError(syscall.EMFILE, "tcp4"); stop {
+		t.Fatal("handleAcceptError(EMFILE) must not stop accept loop")
+	}
+	if got := p3.IdleCount(); got != 0 {
+		t.Fatalf("globalWsPool IdleCount after EMFILE = %d, want 0", got)
+	}
+}
+
+func TestShouldWarnFDPressure(t *testing.T) {
+	if shouldWarnFDPressure(899, 1000) {
+		t.Fatal("899/1000 (<90%) must not warn")
+	}
+	if !shouldWarnFDPressure(900, 1000) {
+		t.Fatal("900/1000 (>=90%) must warn")
+	}
+	if !shouldWarnFDPressure(1024, 1024) {
+		t.Fatal("1024/1024 must warn")
+	}
+	if shouldWarnFDPressure(500, 0) {
+		t.Fatal("limit 0 must not warn")
+	}
+	if shouldWarnFDPressure(500, ^uint64(0)) {
+		t.Fatal("unlimited max uint64 must not warn")
+	}
+}

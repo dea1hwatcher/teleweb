@@ -26,6 +26,35 @@ const TELEGRAM_PORT = 443;
 const CONNECT_TIMEOUT_MS = 3000;
 const MAX_PENDING_BYTES = 1024 * 1024;
 const MAX_PENDING_MESSAGES = 256;
+const UTF8_ENCODER = new TextEncoder();
+
+function timingSafeEqualString(a, b) {
+  const bytesA = UTF8_ENCODER.encode(String(a));
+  const bytesB = UTF8_ENCODER.encode(String(b));
+  const maxLen = Math.max(bytesA.length, bytesB.length);
+  let diff = bytesA.length ^ bytesB.length;
+  for (let i = 0; i < maxLen; i++) {
+    const ba = i < bytesA.length ? bytesA[i] : 0;
+    const bb = i < bytesB.length ? bytesB[i] : 0;
+    diff |= ba ^ bb;
+  }
+  return diff === 0;
+}
+
+function extractWorkerToken(request, url) {
+  const headerToken = request.headers.get("X-Teleweb-Token");
+  if (headerToken && headerToken.trim().length > 0) {
+    return headerToken.trim();
+  }
+  const authHeader = request.headers.get("Authorization");
+  if (authHeader) {
+    const match = /^\s*Bearer\s+(.+?)\s*$/i.exec(authHeader);
+    if (match && match[1]) {
+      return match[1];
+    }
+  }
+  return url.searchParams.get("token") || "";
+}
 
 export default {
   async fetch(request, env = {}) {
@@ -37,9 +66,12 @@ export default {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("expected a websocket upgrade", { status: 426 });
     }
-    const token = env.TELEWEB_TOKEN;
-    if (token && url.searchParams.get("token") !== token) {
-      return new Response("forbidden", { status: 403 });
+    const expectedToken = typeof env?.TELEWEB_TOKEN === "string" ? env.TELEWEB_TOKEN.trim() : "";
+    if (expectedToken) {
+      const providedToken = extractWorkerToken(request, url);
+      if (!providedToken || !timingSafeEqualString(expectedToken, providedToken)) {
+        return new Response("forbidden", { status: 403 });
+      }
     }
 
     const destination = url.searchParams.get("dst");

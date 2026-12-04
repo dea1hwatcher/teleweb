@@ -294,4 +294,5 @@ func resetNetworkStack() error {
 	return nil
 }
 
-func checkFDLimit() {}
+func checkFDLimit()   {}
+func warnFDPressure() {}
