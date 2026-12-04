@@ -70,23 +70,64 @@ func serverListening() bool {
 	return false
 }
 
-// checkFDLimit verifies that the process has a sufficient open-file limit (ulimit -n)
-// on Linux/Android to prevent connection drops under concurrent pools and clients.
-func checkFDLimit() {
+func readSoftNofileLimit() (uint64, bool) {
 	b, err := os.ReadFile("/proc/self/limits")
 	if err != nil {
-		return
+		return 0, false
 	}
 	for _, line := range strings.Split(string(b), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) >= 4 && strings.Join(fields[:3], " ") == "Max open files" {
-			if limit, err := strconv.ParseUint(fields[3], 10, 64); err == nil {
-				if limit < 256 {
-					logf("system: current file descriptor limit is low (ulimit -n = %d); recommend >= 1024 to avoid socket exhaustion", limit)
-				}
+			limit, err := strconv.ParseUint(fields[3], 10, 64)
+			if err != nil {
+				return 0, false
 			}
-			return
+			return limit, true
 		}
+	}
+	return 0, false
+}
+
+// checkFDLimit verifies that the process has a sufficient open-file limit (ulimit -n)
+// on Linux/Android to prevent connection drops under concurrent pools and clients.
+func checkFDLimit() {
+	limit, ok := readSoftNofileLimit()
+	if !ok {
+		return
+	}
+	if limit < 256 {
+		logf("system: current file descriptor limit is low (ulimit -n = %d); recommend >= 1024 to avoid socket exhaustion", limit)
+	}
+}
+
+func countOpenFDs() (uint64, error) {
+	f, err := os.Open("/proc/self/fd")
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return 0, err
+	}
+	if len(names) == 0 {
+		return 0, nil
+	}
+	// Exclude the directory FD held open by this listing itself.
+	return uint64(len(names) - 1), nil
+}
+
+func warnFDPressure() {
+	limit, ok := readSoftNofileLimit()
+	if !ok {
+		return
+	}
+	open, err := countOpenFDs()
+	if err != nil {
+		return
+	}
+	if shouldWarnFDPressure(open, limit) {
+		logf("system: process is approaching open file descriptor limit (%d/%d FDs open)", open, limit)
 	}
 }
 
