@@ -135,26 +135,69 @@ func encodeH2Reply(body []byte, proto uint32) []byte {
 	}
 }
 
-func stripTransportPrefix(proto uint32, packetBody []byte) []byte {
+func stripPaddedIntermediate(body []byte) ([]byte, error) {
+	if len(body) < 24 {
+		return nil, fmt.Errorf("padded MTProto packet too short (%d bytes)", len(body))
+	}
+	var zero8 [8]byte
+	var innerLen uint64
+	var maxPad uint64
+	if bytes.Equal(body[:8], zero8[:]) {
+		// Unencrypted handshake/service envelope: 8B auth_key_id(0) + 8B msg_id + 4B msg_len.
+		innerLen = 20 + uint64(binary.LittleEndian.Uint32(body[16:20]))
+		maxPad = maxPlainPadding
+	} else {
+		// Encrypted envelope: 8B auth_key_id + 16B msg_key + N*16B ciphertext blocks.
+		innerLen = uint64(24 + ((len(body) - 24) / 16 * 16))
+		maxPad = 15
+	}
+	if innerLen < 24 || innerLen > uint64(len(body)) || uint64(len(body))-innerLen > maxPad {
+		return nil, fmt.Errorf("invalid padded MTProto packet (frame=%d inner=%d limit=%d)", len(body), innerLen, maxPad)
+	}
+	trimmed := body[:int(innerLen)]
+	if len(trimmed)%4 != 0 || len(trimmed) > maxWSFrame {
+		return nil, fmt.Errorf("invalid padded MTProto alignment or size (%d)", len(trimmed))
+	}
+	return trimmed, nil
+}
+
+// extractH2MTProtoPayload strips the transport length prefix and, for
+// PaddedIntermediate (0xDDDDDDDD), removes trailing random padding so H2 POSTs
+// deliver clean MTProto payloads.
+func extractH2MTProtoPayload(proto uint32, packetBody []byte) ([]byte, error) {
 	switch proto {
 	case 0xEFEFEFEF: // Abridged
 		if len(packetBody) > 0 {
 			if (packetBody[0] & 0x7f) == 0x7f {
 				if len(packetBody) >= 4 {
-					return packetBody[4:]
+					return packetBody[4:], nil
 				}
 			} else {
-				return packetBody[1:]
+				return packetBody[1:], nil
 			}
 		}
-	case 0xEEEEEEEE, 0xDDDDDDDD: // Intermediate / Padded Intermediate
+		return nil, fmt.Errorf("truncated abridged MTProto packet")
+	case 0xEEEEEEEE: // Intermediate
 		if len(packetBody) >= 4 {
-			return packetBody[4:]
+			return packetBody[4:], nil
 		}
+		return nil, fmt.Errorf("truncated intermediate MTProto packet")
+	case 0xDDDDDDDD: // Padded Intermediate
+		if len(packetBody) < 4 {
+			return nil, fmt.Errorf("truncated padded intermediate MTProto packet")
+		}
+		return stripPaddedIntermediate(packetBody[4:])
 	default:
-		return packetBody
+		return packetBody, nil
 	}
-	return nil
+}
+
+func stripTransportPrefix(proto uint32, packetBody []byte) []byte {
+	payload, err := extractH2MTProtoPayload(proto, packetBody)
+	if err != nil {
+		return nil
+	}
+	return payload
 }
 
 func createClientEncryptor(initial []byte) (cipher.Stream, error) {
@@ -606,8 +649,15 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 				break
 			}
 			for _, packetBody := range packets {
-				// Strip length prefix from packetBody before HTTP/2 POST
-				rawMTProto := stripTransportPrefix(framer.proto, packetBody)
+				// Strip transport prefix and any PaddedIntermediate trailing padding
+				// before HTTP/2 POST.
+				rawMTProto, serr := extractH2MTProtoPayload(framer.proto, packetBody)
+				if serr != nil {
+					setCloseReason("framing error")
+					logf("H2 media bridge: framing error: %v; closing session", serr)
+					bridgeCancel()
+					return true
+				}
 
 				if len(rawMTProto) == 0 {
 					continue
