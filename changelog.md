@@ -1,3 +1,15 @@
+### Изменения в v0.2.9:
+
+- **HTTP/2 Media Bridge (`src/cf_h2.go`, `src/main.go`)**:
+  - В `extractH2MTProtoPayload` и `stripPaddedIntermediate` добавлена корректная обрезка trailing padding для `PaddedIntermediate` (`0xDDDDDDDD`): до `256` байт (`maxPlainPadding`) для незашифрованных пакетов (`auth_key_id == 0`) и `0..15` байт для зашифрованных 16-байтных блоков с проверкой `len % 4 == 0` и потолка `maxWSFrame`.
+  - В `mtprotoPacketFramer.nextPacketSize` снят старший флаг Quick ACK (`& 0x7fffffff`) для `0xEEEEEEEE` и `0xDDDDDDDD` без искажения исходных wire-фреймов на WSS-пути, а ошибки фрейминга в `tryBridgeH2Media` сразу закрывают сессию.
+- **Устойчивость к нехватке файловых дескрипторов (`src/ws_pool.go`, `src/main.go`, `src/sys_linux.go`, `src/sys_*.go`)**:
+  - В `WsPool` добавлен `DiscardIdle()`; при `EMFILE`/`ENFILE` в `handleAcceptError` освобождаются простаивающие сокеты `globalWsPool` и HTTP/2-пула (`resetH2IdleConnections`) без затрагивания активных соединений.
+  - На Linux и Android добавлен throttled-мониторинг `/proc/self/fd` (`warnFDPressure`) при заполнении `>= 90%` от soft-лимита `/proc/self/limits`.
+- **Cloudflare Worker и тесты (`worker/cloudflare-worker.js`, `src/main_test.go`)**:
+  - В `cloudflare-worker.js` сравнение `TELEWEB_TOKEN` переведено на constant-time (`timingSafeEqualString`) с поддержкой `X-Teleweb-Token`, `Authorization: Bearer` и сохранением совместимости с `?token=`.
+  - Добавлены модульные тесты `TestExtractH2MTProtoPayload_PaddedIntermediateAndQuickACK`, `TestWsPool_DiscardIdle_AndEMFILE` и `TestShouldWarnFDPressure`.
+
 ### Изменения в v0.2.8:
 
 - **Стабильность трафика, DoH RFC 8484, HTTP/2 Media и DPI-эскалация (`src/main.go`, `src/cf_h2.go`, `src/doh.go`, `src/outbound.go`, `src/ws_pool.go`)**:
