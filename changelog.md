@@ -1,3 +1,16 @@
+### Изменения в v0.2.10:
+
+- **Ранжирование CF-доменов и синхронизация `WsPool` (`src/main.go`, `src/ws_pool.go`)**:
+  - Добавлен неблокирующий пер-доменный трекер здоровья и сглаженного RTT (`domainHealth`): в `frontCandidatesForRace` подтверждённые не-RU домены (Тир A) приоритетно занимают слоты перед непроверенными (Тир B) и многократно отказавшими (Тир C), с ротацией внутри здорового Тира A при `cfBalance` и гарантией непустого кандидата.
+  - Устаревшие записи `cfHostCache` и `route-cache.json` теперь удаляются при первом истечении `routeCacheTTL` вместо бесконечного перебора; `WsPool.Get` закрывает и отбрасывает простаивающие сокеты на охлаждённых/деградировавших доменах или с устаревшим поколением рейтинга `rankGen` (по идее `upstream_valnesfjord` v2.8.0).
+- **Устойчивость TLS-эскалации и разгрузка диалера (`src/main.go`, `src/tls_evasion.go`)**:
+  - В `dialEdgeWSAttempts` исправлен цикл обхода IP после эскалации TLS (`mid-sni -> sub-header -> pre-sni-pad`): после провала последнего IP с новым профилем проверяются ранние IP; `cfEdgeIPMarkReachable` перенесён за успешный `connectWS`, а терминальные TLS reset/timeout отмечают проблемные Edge IP в `cfEdgeIPFails`.
+  - Увеличен `tlsEvasionHostTTL` (`15m -> 2h`) с продлением TTL при успешном соединении (`touchTLSEvasionHost`).
+  - В `dialCFHost` и `dialCFWorker` резолвинг DNS/DoH вынесен до захвата семафора `cfDialSem` (`maxConcurrentCFDials` повышен с `4` до `8`), в `deferCandidates` при `cfPriority` публичные Workers поставлены перед прямыми IP Telegram (с 5-минутным карантином при `HTTP 403`), а `routeHTTPRejection` больше не срабатывает ложно на номера портов вроде `:40306` в сетевых ошибках.
+- **MTProto `resPQ`-диагностика и тесты (`src/main.go`, `src/main_test.go`, `src/tls_evasion_test.go`)**:
+  - Портирована реальная MTProto-проба `req_pq_multi -> resPQ` (`generateMTProtoRelayInit`, `buildReqPQMulti`, `matchesResPQ`, `probeWSRouteMTProto`), а `runCheckDiagnostic` (`--check`) теперь проверяет до 10 отсортированных доменов и доступных публичных воркеров до подтверждения `resPQ`.
+  - Добавлены детерминированные и `-race` тесты на все 6 механизмов и валидацию MTProto `resPQ`.
+
 ### Изменения в v0.2.9:
 
 - **HTTP/2 Media Bridge (`src/cf_h2.go`, `src/main.go`)**:
