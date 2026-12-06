@@ -84,6 +84,9 @@ var (
 	cfFrontSeq         uint64
 	dcDomainAffinityMu sync.RWMutex
 	dcDomainAffinity   = map[int]string{} // dc -> preferred working front domain
+	domainHealthMu     sync.RWMutex
+	domainHealth       = map[string]domainHealthEntry{} // base domain -> health and RTT stats
+	domainRankGen      atomic.Uint64
 	ioBufPool          = sync.Pool{
 		New: func() any {
 			b := make([]byte, 32*1024)
@@ -246,6 +249,25 @@ func loadRouteCache() {
 	}
 }
 
+// persistRouteCacheLocked writes routeCacheDisk atomically to disk.
+// Callers must hold routeCacheMu.
+func persistRouteCacheLocked() {
+	b, err := json.MarshalIndent(routeCacheDisk, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(getBaseDir(), 0700); err != nil {
+		return
+	}
+	tmp := path("route-cache.json.tmp")
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, path("route-cache.json")); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
 func saveRouteCache(key, host string) {
 	if host == "" {
 		return
@@ -264,20 +286,21 @@ func saveRouteCache(key, host string) {
 	entry.Host = host
 	entry.UpdatedAt = time.Now()
 	routeCacheDisk[key] = entry
-	b, err := json.MarshalIndent(routeCacheDisk, "", "  ")
-	if err != nil {
+	persistRouteCacheLocked()
+}
+
+func deleteStaleRouteCache(key, host string) {
+	if key == "" {
 		return
 	}
-	if err := os.MkdirAll(getBaseDir(), 0700); err != nil {
+	routeCacheMu.Lock()
+	defer routeCacheMu.Unlock()
+	entry, ok := routeCacheDisk[key]
+	if !ok || (host != "" && entry.Host != host) {
 		return
 	}
-	tmp := path("route-cache.json.tmp")
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, path("route-cache.json")); err != nil {
-		_ = os.Remove(tmp)
-	}
+	delete(routeCacheDisk, key)
+	persistRouteCacheLocked()
 }
 
 // routeCacheFresh reports whether key's last-known-good route is recent enough
@@ -1283,10 +1306,22 @@ func writeFlag(name string, v bool) error {
 	return err
 }
 
-func readCFPriority() bool         { return readFlag("cf-priority", false) }
-func writeCFPriority(v bool) error { return writeFlag("cf-priority", v) }
-func readCFBalance() bool          { return readFlag("cf-balance", false) }
-func writeCFBalance(v bool) error  { return writeFlag("cf-balance", v) }
+func readCFPriority() bool { return readFlag("cf-priority", false) }
+func writeCFPriority(v bool) error {
+	err := writeFlag("cf-priority", v)
+	if err == nil {
+		domainRankGen.Add(1)
+	}
+	return err
+}
+func readCFBalance() bool { return readFlag("cf-balance", false) }
+func writeCFBalance(v bool) error {
+	err := writeFlag("cf-balance", v)
+	if err == nil {
+		domainRankGen.Add(1)
+	}
+	return err
+}
 
 func readCustomCFDomain() string {
 	b, err := os.ReadFile(path("custom-cf-domain"))
@@ -1306,6 +1341,7 @@ func writeCustomCFDomain(d string) error {
 	if d == "" {
 		_ = os.Remove(path("custom-cf-domain"))
 		invalidateCfgFileCache("custom-cf-domain")
+		domainRankGen.Add(1)
 		return nil
 	}
 	if !domainPattern.MatchString(d) || strings.HasSuffix(d, ".web.telegram.org") || d == "web.telegram.org" {
@@ -1314,6 +1350,7 @@ func writeCustomCFDomain(d string) error {
 	err := os.WriteFile(path("custom-cf-domain"), []byte(d+"\n"), 0600)
 	if err == nil {
 		invalidateCfgFileCache("custom-cf-domain")
+		domainRankGen.Add(1)
 	}
 	return err
 }
@@ -6868,16 +6905,170 @@ func isRussianPoP(pop string) bool {
 	}
 }
 
+type domainHealthEntry struct {
+	failStreak int
+	lastFail   time.Time
+	lastWin    time.Time
+	ewmaRTT    time.Duration
+}
+
+const (
+	domainHealthDecay      = 10 * time.Minute
+	domainDegradeThreshold = 2
+)
+
 var domainLastPoP sync.Map // map[string]string: domain -> CF PoP code
+
+func extractBaseDomain(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return ""
+	}
+	if strings.HasPrefix(host, "kws") {
+		if idx := strings.IndexByte(host, '.'); idx > 0 && idx+1 < len(host) {
+			return host[idx+1:]
+		}
+	}
+	return host
+}
 
 func noteDomainPoP(host, pop string) {
 	if pop == "" || host == "" {
 		return
 	}
-	parts := strings.SplitN(host, ".", 2)
-	if len(parts) == 2 && parts[1] != "" {
-		domainLastPoP.Store(parts[1], pop)
+	if base := extractBaseDomain(host); base != "" {
+		domainLastPoP.Store(base, pop)
 	}
+}
+
+func capDomainHealthLocked() {
+	for len(domainHealth) > routeHealthCap {
+		var oldestKey string
+		var oldest time.Time
+		for dom, st := range domainHealth {
+			ts := st.lastWin
+			if st.lastFail.After(ts) {
+				ts = st.lastFail
+			}
+			if oldestKey == "" || ts.Before(oldest) {
+				oldestKey, oldest = dom, ts
+			}
+		}
+		if oldestKey == "" {
+			return
+		}
+		delete(domainHealth, oldestKey)
+	}
+}
+
+func noteDomainSuccess(host string, rtt time.Duration) {
+	domain := extractBaseDomain(host)
+	if domain == "" {
+		return
+	}
+	now := time.Now()
+	domainHealthMu.Lock()
+	st := domainHealth[domain]
+	wasDegraded := st.failStreak >= domainDegradeThreshold
+	wasUnknown := st.lastWin.IsZero()
+	st.failStreak = 0
+	st.lastWin = now
+	if rtt > 0 {
+		if st.ewmaRTT <= 0 {
+			st.ewmaRTT = rtt
+		} else {
+			st.ewmaRTT = (st.ewmaRTT*3 + rtt) / 4
+		}
+	}
+	domainHealth[domain] = st
+	capDomainHealthLocked()
+	domainHealthMu.Unlock()
+	if wasDegraded || wasUnknown {
+		domainRankGen.Add(1)
+	}
+}
+
+func noteDomainFailure(host string) {
+	domain := extractBaseDomain(host)
+	if domain == "" {
+		return
+	}
+	now := time.Now()
+	domainHealthMu.Lock()
+	st := domainHealth[domain]
+	if !st.lastFail.IsZero() && now.Sub(st.lastFail) > domainHealthDecay {
+		st.failStreak = 0
+	}
+	prev := st.failStreak
+	st.failStreak++
+	st.lastFail = now
+	domainHealth[domain] = st
+	capDomainHealthLocked()
+	domainHealthMu.Unlock()
+	if prev < domainDegradeThreshold && st.failStreak >= domainDegradeThreshold {
+		domainRankGen.Add(1)
+	}
+}
+
+func domainHealthRank(domain string, now time.Time) (tier int, ewmaRTT time.Duration, isRU bool) {
+	domain = extractBaseDomain(domain)
+	if pop, ok := domainLastPoP.Load(domain); ok {
+		if popStr, ok := pop.(string); ok && isRussianPoP(popStr) {
+			isRU = true
+		}
+	}
+	domainHealthMu.RLock()
+	st, ok := domainHealth[domain]
+	domainHealthMu.RUnlock()
+
+	failStreak := 0
+	if ok {
+		failStreak = st.failStreak
+		if failStreak > 0 && !st.lastFail.IsZero() && now.Sub(st.lastFail) > domainHealthDecay {
+			failStreak = 0
+		}
+		ewmaRTT = st.ewmaRTT
+	}
+	if isRU || failStreak >= domainDegradeThreshold {
+		return 2, ewmaRTT, isRU
+	}
+	if failStreak == 0 && ok && !st.lastWin.IsZero() {
+		return 0, ewmaRTT, false
+	}
+	return 1, ewmaRTT, false
+}
+
+func domainIsDegraded(domain string) bool {
+	tier, _, isRU := domainHealthRank(domain, time.Now())
+	return tier >= 2 || isRU
+}
+
+func hasHealthyTierAExcluding(domain string) bool {
+	domain = extractBaseDomain(domain)
+	now := time.Now()
+	domainHealthMu.RLock()
+	defer domainHealthMu.RUnlock()
+	for d, st := range domainHealth {
+		if d == domain || st.failStreak > 0 || st.lastWin.IsZero() {
+			continue
+		}
+		if pop, ok := domainLastPoP.Load(d); ok {
+			if popStr, ok := pop.(string); ok && isRussianPoP(popStr) {
+				continue
+			}
+		}
+		if now.Sub(st.lastWin) <= 30*time.Minute {
+			return true
+		}
+	}
+	return false
+}
+
+func clearDomainHealth() {
+	domainHealthMu.Lock()
+	clear(domainHealth)
+	domainHealthMu.Unlock()
+	domainRankGen.Add(1)
 }
 
 // clampFrontRetryWait bounds a parked-front pause by both the retry ceiling and
@@ -6897,9 +7088,9 @@ func clampFrontRetryWait(ctx context.Context, wait time.Duration) time.Duration 
 	return wait
 }
 
-// frontCandidatesForRace returns up to max usable fronts for the DC, starting
-// at a rotating offset so successive attempts still cover the whole pool while
-// each individual attempt stays inside the client's dial budget.
+// frontCandidatesForRace returns up to max usable fronts for the DC, prioritizing
+// verified non-RU healthy domains (Tier A sorted/rotated by RTT) while preserving
+// rotation across untested fronts and non-empty fallback when all routes park.
 func frontCandidatesForRace(dc int, domains []string, start, max int) []string {
 	if len(domains) == 0 || max <= 0 {
 		return nil
@@ -6907,72 +7098,129 @@ func frontCandidatesForRace(dc int, domains []string, start, max int) []string {
 	if start < 0 {
 		start = 0
 	}
+	now := time.Now()
 	hosts := make([]string, 0, max)
 	seen := map[string]bool{}
 
-	// If a preferred affinity domain exists in the active domain pool for this DC
-	// and is healthy, try it first (only if it didn't resolve to a Russian PoP).
+	// If a preferred affinity domain exists in the active domain pool for this DC,
+	// try it first when healthy and non-RU.
 	if pref := getDCDomainAffinity(dc); pref != "" {
-		inPool := false
 		for _, d := range domains {
 			if d == pref {
-				inPool = true
-				break
-			}
-		}
-		if inPool {
-			pop, _ := domainLastPoP.Load(pref)
-			popStr, _ := pop.(string)
-			if !isRussianPoP(popStr) {
+				tier, _, _ := domainHealthRank(pref, now)
 				host := frontHost(dc, pref)
-				if !routeCoolingDown(host) {
+				if tier <= 1 && !routeCoolingDown(host) {
 					hosts = append(hosts, host)
 					seen[pref] = true
 				}
+				break
 			}
 		}
 	}
 
-	// First pass: collect healthy fronts that do NOT resolve to a Russian PoP
-	for i := 0; i < len(domains) && len(hosts) < max; i++ {
+	type tierAItem struct {
+		host   string
+		rtt    time.Duration
+		rotIdx int
+	}
+	var tierA []tierAItem
+	var tierB []string
+	var tierC []string
+
+	for i := 0; i < len(domains); i++ {
 		domain := domains[(start+i)%len(domains)]
 		if seen[domain] {
 			continue
 		}
-		if pop, ok := domainLastPoP.Load(domain); ok {
-			if popStr, ok := pop.(string); ok && isRussianPoP(popStr) {
-				continue
+		seen[domain] = true
+		host := frontHost(dc, domain)
+		if routeCoolingDown(host) {
+			continue
+		}
+		tier, rtt, _ := domainHealthRank(domain, now)
+		switch tier {
+		case 0:
+			tierA = append(tierA, tierAItem{host: host, rtt: rtt, rotIdx: i})
+		case 1:
+			tierB = append(tierB, host)
+		default:
+			tierC = append(tierC, host)
+		}
+	}
+
+	if len(tierA) > 1 {
+		sort.Slice(tierA, func(i, j int) bool {
+			if tierA[i].rtt != tierA[j].rtt {
+				if tierA[i].rtt == 0 {
+					return false
+				}
+				if tierA[j].rtt == 0 {
+					return true
+				}
+				return tierA[i].rtt < tierA[j].rtt
 			}
+			return tierA[i].rotIdx < tierA[j].rotIdx
+		})
+		if cfBalanceCached() {
+			rot := start % len(tierA)
+			tierA = append(tierA[rot:], tierA[:rot]...)
 		}
-		host := frontHost(dc, domain)
-		if routeCoolingDown(host) {
-			continue
-		}
-		seen[domain] = true
-		hosts = append(hosts, host)
 	}
 
-	// Second pass: if non-RU fronts were insufficient to fill the quota, fill from
-	// the remaining fronts (including Russian PoP ones) rather than starving the pool.
-	for i := 0; i < len(domains) && len(hosts) < max; i++ {
-		domain := domains[(start+i)%len(domains)]
-		if seen[domain] {
-			continue
+	rem := max - len(hosts)
+	if len(tierA) > 0 && rem > 0 {
+		limitA := rem
+		// Reserve one slot for untested Tier-B discovery when enough slots exist
+		// so newly unblocked domains can still be promoted.
+		if len(tierB) > 0 && max >= 4 && limitA == rem && rem > 1 {
+			limitA = rem - 1
 		}
-		host := frontHost(dc, domain)
-		if routeCoolingDown(host) {
-			continue
+		takenA := 0
+		for takenA < len(tierA) && len(hosts) < max && takenA < limitA {
+			hosts = append(hosts, tierA[takenA].host)
+			takenA++
 		}
-		seen[domain] = true
-		hosts = append(hosts, host)
+		for _, h := range tierB {
+			if len(hosts) >= max {
+				break
+			}
+			hosts = append(hosts, h)
+		}
+		for ; takenA < len(tierA) && len(hosts) < max; takenA++ {
+			hosts = append(hosts, tierA[takenA].host)
+		}
+	} else {
+		for _, h := range tierB {
+			if len(hosts) >= max {
+				break
+			}
+			hosts = append(hosts, h)
+		}
 	}
 
-	// When every front is parked (an ISP drop wave or a shared 429 answers for
-	// the whole pool at once), still return one candidate. Falling through to
-	// direct-only dials, which are blocked on censored networks, is strictly
-	// worse than one attempt against a front whose park may have just expired.
+	for _, h := range tierC {
+		if len(hosts) >= max {
+			break
+		}
+		hosts = append(hosts, h)
+	}
+
+	// When every front is parked, still return one candidate preferring non-RU
+	// and lowest tier / fastest RTT rather than collapsing to direct-only dials.
 	if len(hosts) == 0 {
-		hosts = append(hosts, frontHost(dc, domains[start%len(domains)]))
+		bestHost := frontHost(dc, domains[start%len(domains)])
+		bestTier := 3
+		bestRTT := time.Duration(0)
+		for i := 0; i < len(domains); i++ {
+			d := domains[(start+i)%len(domains)]
+			tier, rtt, _ := domainHealthRank(d, now)
+			if tier < bestTier || (tier == bestTier && rtt > 0 && (bestRTT == 0 || rtt < bestRTT)) {
+				bestTier = tier
+				bestRTT = rtt
+				bestHost = frontHost(dc, d)
+			}
+		}
+		hosts = append(hosts, bestHost)
 	}
 	return hosts
 }
@@ -7082,6 +7330,19 @@ func sweepRouteCaches() {
 	}
 	capRouteHealthLocked()
 	routeHealthMu.Unlock()
+
+	domainHealthMu.Lock()
+	for dom, st := range domainHealth {
+		ts := st.lastWin
+		if st.lastFail.After(ts) {
+			ts = st.lastFail
+		}
+		if now.Sub(ts) > time.Hour {
+			delete(domainHealth, dom)
+		}
+	}
+	capDomainHealthLocked()
+	domainHealthMu.Unlock()
 
 	h2FailsMu.Lock()
 	for host, until := range h2Fails {
@@ -7435,11 +7696,17 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 		}
 
 		// 3. Fast path: cached Cloudflare route, while its stamp is fresh.
-		// A stale entry is skipped so this dial re-evaluates every route;
-		// the race stores the winner again with a new stamp.
+		// Stale entries are cleared once so subsequent dials re-evaluate
+		// without repeating stale warnings; when cfBalance is enabled, load
+		// spreading inside frontCandidatesForRace takes precedence over a
+		// single cached host.
 		if cached, ok := cfHostCache.Load(key); ok {
-			if host, ok := cached.(string); ok && host != "" && !routeCoolingDown(host) {
-				if routeCacheFresh(key, host) {
+			if host, ok := cached.(string); ok && host != "" {
+				if !routeCacheFresh(key, host) {
+					cfHostCache.Delete(key)
+					deleteStaleRouteCache(key, host)
+					logf("DC%d media=%t cached route %s is stale; cleared and re-evaluating all routes", dc, isMedia, host)
+				} else if !cfBalance && !routeCoolingDown(host) {
 					h := host
 					candCached := dialCandidate{
 						name: fmt.Sprintf("cf-cached (%s)", h),
@@ -7448,8 +7715,6 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 						},
 					}
 					candidates = append(candidates, candCached)
-				} else {
-					logf("DC%d media=%t cached route %s is stale; re-evaluating all routes", dc, isMedia, host)
 				}
 			}
 		}
@@ -7566,10 +7831,13 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 			}
 		}
 
-		// 7. Public Cloudflare Worker fallback (Tier-3)
+		// 7. Public Cloudflare Worker fallback (Tier-3), tried before direct IPs
+		// in deferCandidates when cfPriority is active so working Workers are not
+		// starved behind blocked direct Telegram endpoints.
 		if worker == "" {
 			if pubWorkers := availablePublicWorkers(dc); len(pubWorkers) > 0 {
 				dst := workerDstForDC(dc)
+				var workerCands []dialCandidate
 				for _, pubWorker := range pubWorkers {
 					w := pubWorker
 					candPubWorker := dialCandidate{
@@ -7578,21 +7846,20 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 							return dialCFWorker(c, dc, dst, w, false)
 						},
 					}
-					deferCandidates = append(deferCandidates, candPubWorker)
+					workerCands = append(workerCands, candPubWorker)
+				}
+				if cfPriority {
+					deferCandidates = append(workerCands, deferCandidates...)
+				} else {
+					deferCandidates = append(deferCandidates, workerCands...)
 				}
 			}
 		}
 	}
 
-	if cfBalance && len(candidates) > 1 {
-		offset := int(atomic.AddUint64(&cfBalanceSeq, 1) % uint64(len(candidates)))
-		rotated := make([]dialCandidate, len(candidates))
-		for i := range candidates {
-			rotated[i] = candidates[(offset+i)%len(candidates)]
-		}
-		candidates = rotated
-	}
-
+	// Tier-A internal rotation inside frontCandidatesForRace already spreads
+	// load across proven-healthy fronts when cfBalance is enabled; rotating all
+	// candidates blindly would push degraded Tier-C fronts ahead of healthy ones.
 	candidates = append(candidates, deferCandidates...)
 
 	if len(candidates) == 0 {
@@ -7656,15 +7923,42 @@ const (
 	routeRejectServer
 )
 
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+// containsStatusCode reports whether msg contains code as a standalone status
+// token rather than a substring of a TCP socket port like ":40306".
+func containsStatusCode(msg, code string) bool {
+	for idx := 0; idx < len(msg); {
+		pos := strings.Index(msg[idx:], code)
+		if pos == -1 {
+			return false
+		}
+		abs := idx + pos
+		beforeOK := abs == 0 || (!isASCIIDigit(msg[abs-1]) && msg[abs-1] != ':')
+		if abs > 0 && msg[abs-1] == ':' && strings.HasSuffix(strings.TrimSpace(msg[:abs]), "code:") {
+			beforeOK = true
+		}
+		end := abs + len(code)
+		afterOK := end == len(msg) || (!isASCIIDigit(msg[end]) && msg[end] != '.')
+		if beforeOK && afterOK {
+			return true
+		}
+		idx = abs + len(code)
+	}
+	return false
+}
+
 // routeHTTPRejection classifies a lower-cased dial failure message. These are
 // frontends rejecting the route itself (unlike timeouts or resets, which may be
 // transient), so callers either cool the host down or move to the next IP.
 func routeHTTPRejection(msg string) int {
 	switch {
-	case strings.Contains(msg, "429") || strings.Contains(msg, "rate limit") || strings.Contains(msg, "too many requests") ||
-		strings.Contains(msg, "1015") || strings.Contains(msg, "1027"):
+	case containsStatusCode(msg, "429") || strings.Contains(msg, "rate limit") || strings.Contains(msg, "too many requests") ||
+		containsStatusCode(msg, "1015") || containsStatusCode(msg, "1027"):
 		return routeRejectRateLimit
-	case strings.Contains(msg, "403") || strings.Contains(msg, "forbidden"):
+	case containsStatusCode(msg, "403") || strings.Contains(msg, "forbidden"):
 		return routeRejectForbidden
 	case strings.Contains(msg, "http 500") || strings.Contains(msg, "http 502") || strings.Contains(msg, "http 503") ||
 		strings.Contains(msg, "http 504") || strings.Contains(msg, "http 521") || strings.Contains(msg, "http 522") ||
@@ -7748,7 +8042,7 @@ func noteRouteHTTPFailure(host string, err error) {
 	}
 }
 
-const maxConcurrentCFDials = 4
+const maxConcurrentCFDials = 8
 
 var cfDialSem = make(chan struct{}, maxConcurrentCFDials)
 
@@ -7836,11 +8130,17 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 	var lastErr error
 	var lastIP string
 	escalations := 0
-	for i := 0; i < len(ips); i++ {
+	escalatedDuringPass := false
+	didEscalatedSweep := false
+	limit := len(ips)
+	for i := 0; i < limit; i++ {
 		if ctx.Err() != nil {
 			return nil, lastIP, ctx.Err()
 		}
 		ipStr := ips[i].String()
+		if didEscalatedSweep && cfg.trackEdgeIP && cfEdgeIPBlockedRecently(ipStr) {
+			continue
+		}
 		lastIP = ipStr
 		attemptCtx, cancel := context.WithTimeout(ctx, cfg.attemptTimeout)
 		raw, e := trackedDial(attemptCtx, "tcp4", net.JoinHostPort(ipStr, port), cfg.dialTimeout)
@@ -7861,9 +8161,6 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 			lastErr = e
 			continue
 		}
-		if cfg.trackEdgeIP {
-			cfEdgeIPMarkReachable(ipStr)
-		}
 		setConnSockOpts(raw)
 		helloID := utls.HelloChrome_Auto
 		if i%2 == 1 || utlsFirefoxCached() {
@@ -7875,17 +8172,36 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 			cfg.onAttemptDone(ipStr, false, e)
 		}
 		if e == nil {
+			if cfg.trackEdgeIP {
+				cfEdgeIPMarkReachable(ipStr)
+			}
 			return ws, ipStr, nil
 		}
 		_ = raw.Close()
 		if ctx.Err() != nil {
 			return nil, ipStr, ctx.Err()
 		}
+		var tlsErr *tlsHandshakeError
+		isTLSFail := errors.As(e, &tlsErr) && (tlsErr.Kind == tlsFailReset || tlsErr.Kind == tlsFailTimeout)
 		escalated := handleTLSHandshakeFailure(ctx, cfg.hostKey, e)
-		if escalated && i == len(ips)-1 && escalations < maxTLSEvasionEscalations && remainingDialBudget(ctx) >= 700*time.Millisecond {
+		if escalated {
+			escalatedDuringPass = true
+		}
+		if cfg.trackEdgeIP && !escalated && (isTLSFail || isTimeout(e) || isTimeoutText(e.Error())) {
+			cfEdgeIPMarkFail(ipStr)
+		}
+		if escalated && i == limit-1 && escalations < maxTLSEvasionEscalations && remainingDialBudget(ctx) >= 700*time.Millisecond {
 			escalations++
 			lastErr = e
 			i--
+			continue
+		}
+		if !escalated && !didEscalatedSweep && escalatedDuringPass && i == limit-1 && len(ips) > 1 && remainingDialBudget(ctx) >= 700*time.Millisecond {
+			didEscalatedSweep = true
+			escalatedDuringPass = false
+			limit = len(ips) - 1
+			lastErr = e
+			i = -1
 			continue
 		}
 		if cfg.onFailure != nil && cfg.onFailure(e, escalated) {
@@ -7897,17 +8213,17 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 }
 
 func dialCFHost(ctx context.Context, resolver *net.Resolver, host string) (*wsConn, error) {
+	ips, err := resolveHostIPv4(ctx, resolver, host, 1500*time.Millisecond, 0)
+	if err != nil {
+		return nil, fmt.Errorf("DNS: %w", err)
+	}
 	release, err := acquireCFDialSlot(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-
-	ips, err := resolveHostIPv4(ctx, resolver, host, 1500*time.Millisecond, 0)
-	if err != nil {
-		return nil, fmt.Errorf("DNS: %w", err)
-	}
 	hostKey := tlsEvasionHostKey(host, true)
+	dialStart := time.Now()
 	ws, _, err := dialEdgeWSAttempts(ctx, edgeDialConfig{
 		ips:            ips,
 		orderIPs:       true,
@@ -7928,9 +8244,14 @@ func dialCFHost(ctx context.Context, resolver *net.Resolver, host string) (*wsCo
 		},
 	})
 	if err != nil {
+		if ctx.Err() == nil && !isLocalNetworkDownError(err) && routeHTTPRejection(strings.ToLower(err.Error())) != routeRejectServer {
+			noteDomainFailure(host)
+		}
 		return nil, err
 	}
 	clearRouteHealth(host)
+	touchTLSEvasionHost(hostKey)
+	noteDomainSuccess(host, time.Since(dialStart))
 	if ws.cfPoP != "" {
 		noteDomainPoP(host, ws.cfPoP)
 	}
@@ -8287,8 +8608,13 @@ func dialCFWorker(ctx context.Context, dc int, dstIP, worker string, isTest bool
 		return nil, fmt.Errorf("worker %s (DC%d) is in rate limit cooldown", host, dc)
 	}
 
+	ips, err := resolveHostIPv4(ctx, nil, host, 1500*time.Millisecond, 0)
+	if err != nil {
+		return nil, fmt.Errorf("worker DNS %s: %w", host, err)
+	}
+
 	// Worker handshakes go to the same Cloudflare edge as the fronts, so they
-	// share cfDialSem: without this, a custom worker plus four fronts plus a
+	// share cfDialSem: without this, a custom worker plus fronts plus a
 	// warm H2 pool could open far more concurrent Cloudflare handshakes than
 	// the 429 budget the cap was introduced to protect.
 	release, err := acquireCFDialSlot(ctx)
@@ -8296,11 +8622,6 @@ func dialCFWorker(ctx context.Context, dc int, dstIP, worker string, isTest bool
 		return nil, err
 	}
 	defer release()
-
-	ips, err := resolveHostIPv4(ctx, nil, host, 1500*time.Millisecond, 0)
-	if err != nil {
-		return nil, fmt.Errorf("worker DNS %s: %w", host, err)
-	}
 
 	ws, _, err := dialEdgeWSAttempts(ctx, edgeDialConfig{
 		ips:            ips,
@@ -8314,6 +8635,12 @@ func dialCFWorker(ctx context.Context, dc int, dstIP, worker string, isTest bool
 			if errors.As(e, &rle) {
 				if shouldPenalizeRoute(ctx, e) {
 					markWorkerRateLimit(host, dc, rle)
+				}
+				return true
+			}
+			if routeHTTPRejection(strings.ToLower(e.Error())) == routeRejectForbidden {
+				if shouldPenalizeRoute(ctx, e) {
+					markWorkerCooldownDC(host, 0, 5*time.Minute)
 				}
 				return true
 			}
@@ -8525,6 +8852,175 @@ func redactSensitive(s string) string {
 	return s
 }
 
+const (
+	reqPQMultiLen        = 44
+	reqPQMultiCtor       = uint32(0xbe7e8ef1)
+	resPQCtor            = uint32(0x05162463)
+	maxMTProtoProbeReply = 1028
+)
+
+// generateMTProtoRelayInit creates a 64-byte PaddedIntermediate obfuscated2 init
+// packet for dc and returns the matching encrypt (post-init) and decrypt CTR streams.
+func generateMTProtoRelayInit(dc int16) (init [64]byte, encStream, decStream cipher.Stream, err error) {
+	for {
+		if _, err = rand.Read(init[:]); err != nil {
+			return init, nil, nil, err
+		}
+		if init[0] == 0xef {
+			continue
+		}
+		head := string(init[:4])
+		if head == "HEAD" || head == "POST" || head == "GET " || head == "OPTI" {
+			continue
+		}
+		tag32 := binary.LittleEndian.Uint32(init[:4])
+		if tag32 == 0xeeeeeeee || tag32 == 0xdddddddd || tag32 == 0x02010316 {
+			continue
+		}
+		if binary.LittleEndian.Uint32(init[4:8]) == 0 {
+			continue
+		}
+		break
+	}
+
+	encBlock, err := aes.NewCipher(init[8:40])
+	if err != nil {
+		return init, nil, nil, err
+	}
+	encStream = cipher.NewCTR(encBlock, append([]byte(nil), init[40:56]...))
+	var zero56 [56]byte
+	encStream.XORKeyStream(zero56[:], zero56[:])
+
+	var tailPlain [8]byte
+	binary.LittleEndian.PutUint32(tailPlain[0:4], 0xdddddddd)
+	binary.LittleEndian.PutUint16(tailPlain[4:6], uint16(dc))
+	copy(tailPlain[6:8], init[62:64])
+	encStream.XORKeyStream(init[56:64], tailPlain[:])
+
+	var rev [48]byte
+	for i := 0; i < len(rev); i++ {
+		rev[i] = init[55-i]
+	}
+	decBlock, err := aes.NewCipher(rev[:32])
+	if err != nil {
+		return init, nil, nil, err
+	}
+	decStream = cipher.NewCTR(decBlock, rev[32:48])
+	return init, encStream, decStream, nil
+}
+
+// buildReqPQMulti constructs an unencrypted PaddedIntermediate req_pq_multi frame
+// with a fractional fixed-point Unix msg_id and fresh 128-bit nonce.
+func buildReqPQMulti(now time.Time) ([reqPQMultiLen]byte, error) {
+	var frame [reqPQMultiLen]byte
+	fraction := (uint64(now.Nanosecond()) << 32) / 1_000_000_000
+	sub := fraction &^ 3
+	if sub == 0 {
+		sub = 4
+	}
+	msgID := (uint64(now.Unix()) << 32) | sub
+	binary.LittleEndian.PutUint32(frame[0:4], reqPQMultiLen-4)
+	binary.LittleEndian.PutUint64(frame[12:20], msgID)
+	binary.LittleEndian.PutUint32(frame[20:24], 20)
+	binary.LittleEndian.PutUint32(frame[24:28], reqPQMultiCtor)
+	if _, err := rand.Read(frame[28:44]); err != nil {
+		return frame, err
+	}
+	return frame, nil
+}
+
+// matchesResPQ validates a decrypted PaddedIntermediate reply against req.
+func matchesResPQ(req [reqPQMultiLen]byte, reply []byte) bool {
+	if len(reply) < reqPQMultiLen {
+		return false
+	}
+	frameLen := binary.LittleEndian.Uint32(reply[0:4])
+	if int(frameLen) != len(reply)-4 {
+		return false
+	}
+	if binary.LittleEndian.Uint64(reply[4:12]) != 0 {
+		return false
+	}
+	bodyLen := int(binary.LittleEndian.Uint32(reply[20:24]))
+	if bodyLen < 36 || bodyLen > len(reply)-24 {
+		return false
+	}
+	if binary.LittleEndian.Uint32(reply[24:28]) != resPQCtor {
+		return false
+	}
+	return bytes.Equal(reply[28:44], req[28:44])
+}
+
+func probeWSRouteMTProto(ws *wsConn, dc int16, timeout time.Duration) error {
+	if ws == nil || ws.conn == nil {
+		return errors.New("nil websocket")
+	}
+	init, encStream, decStream, err := generateMTProtoRelayInit(dc)
+	if err != nil {
+		return err
+	}
+	req, err := buildReqPQMulti(time.Now())
+	if err != nil {
+		return err
+	}
+	wire := req
+	encStream.XORKeyStream(wire[:], wire[:])
+
+	_ = ws.conn.SetDeadline(time.Now().Add(timeout))
+	defer ws.conn.SetDeadline(time.Time{})
+
+	if err := ws.writeFrame(2, init[:]); err != nil {
+		return err
+	}
+	if err := ws.writeFrame(2, wire[:]); err != nil {
+		return err
+	}
+
+	reply := make([]byte, 0, maxMTProtoProbeReply)
+	for {
+		op, payload, bufPtr, err := ws.readFrame()
+		if err != nil {
+			if bufPtr != nil {
+				frameBufPool.Put(bufPtr)
+			}
+			return err
+		}
+		if op == 8 {
+			if bufPtr != nil {
+				frameBufPool.Put(bufPtr)
+			}
+			return errors.New("server closed websocket before resPQ")
+		}
+		if op == 9 || op == 10 {
+			if bufPtr != nil {
+				frameBufPool.Put(bufPtr)
+			}
+			continue
+		}
+		decChunk := make([]byte, len(payload))
+		decStream.XORKeyStream(decChunk, payload)
+		if bufPtr != nil {
+			frameBufPool.Put(bufPtr)
+		}
+		if len(decChunk) > maxMTProtoProbeReply-len(reply) {
+			return errors.New("oversized MTProto probe reply")
+		}
+		reply = append(reply, decChunk...)
+		if len(reply) >= 4 {
+			frameLen := int(binary.LittleEndian.Uint32(reply[0:4]))
+			if frameLen < 40 || frameLen > maxMTProtoProbeReply-4 {
+				return fmt.Errorf("unexpected MTProto reply length %d", frameLen)
+			}
+			if len(reply) >= frameLen+4 {
+				if !matchesResPQ(req, reply[:frameLen+4]) {
+					return errors.New("invalid or mismatched resPQ response")
+				}
+				return nil
+			}
+		}
+	}
+}
+
 func runCheckDiagnostic(redact ...bool) bool {
 	isRedact := len(redact) > 0 && redact[0]
 	fmt.Println("======================================================================")
@@ -8558,36 +9054,46 @@ func runCheckDiagnostic(redact ...bool) bool {
 		anyOK = true
 	}
 
-	// 2. Check Cloudflare Fronting Pool
+	// 2. Check Cloudflare Fronting Pool (WebSocket 101 + MTProto req_pq_multi -> resPQ)
 	fmt.Println()
-	fmt.Println("2. Cloudflare Fronting Pool (WebSocket 101 to DC2):")
+	fmt.Println("2. Cloudflare Fronting Pool (WSS + MTProto DC2):")
 	domains := cfDomainsCached()
 	if len(domains) == 0 {
 		loadRemoteCFDomainsCache()
 		domains = cfDomainsCached()
 	}
+	maxProbeDomains := len(domains)
+	if maxProbeDomains > 10 {
+		maxProbeDomains = 10
+	}
+	probeHosts := frontCandidatesForRace(2, domains, 0, maxProbeDomains)
 	cfCheckPassed := 0
-	testedDomains := 0
-	for _, d := range domains {
-		if testedDomains >= 3 {
+	for _, host := range probeHosts {
+		if cfCheckPassed >= 3 {
 			break
 		}
-		host := fmt.Sprintf("kws2.%s", d)
-		testedDomains++
 		start := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		ws, err := dialCFHost(ctx, systemDNSResolver(), host)
 		cancel()
-		dur := time.Since(start).Round(time.Millisecond)
 		if err == nil && ws != nil {
 			pop := ws.cfPoP
 			if pop == "" {
 				pop = "CF"
 			}
+			mtErr := probeWSRouteMTProto(ws, 2, 2500*time.Millisecond)
 			_ = ws.Close()
-			fmt.Printf("  %-38s ... [OK ]  %v (PoP: %s)\n", host, dur, pop)
-			cfCheckPassed++
+			dur := time.Since(start).Round(time.Millisecond)
+			if mtErr == nil {
+				noteDomainSuccess(host, dur)
+				fmt.Printf("  %-38s ... [OK ]  %v (PoP: %s, resPQ OK)\n", host, dur, pop)
+				cfCheckPassed++
+			} else {
+				noteDomainFailure(host)
+				fmt.Printf("  %-38s ... [WARN] %v (PoP: %s, WS OK but resPQ failed: %v)\n", host, dur, pop, mtErr)
+			}
 		} else {
+			dur := time.Since(start).Round(time.Millisecond)
 			fmt.Printf("  %-38s ... [FAIL] %v (%v)\n", host, dur, err)
 		}
 	}
@@ -8598,23 +9104,33 @@ func runCheckDiagnostic(redact ...bool) bool {
 	// 3. Check Cloudflare Worker
 	fmt.Println()
 	fmt.Println("3. Cloudflare Worker Tunnel:")
-	worker := customCFWorkerCached()
-	if worker == "" {
-		worker = nextPublicWorker()
+	var workerTargets []string
+	if customW := customCFWorkerCached(); customW != "" {
+		workerTargets = []string{customW}
+	} else {
+		workerTargets = availablePublicWorkers(2)
 	}
-	if worker != "" {
-		start := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	if len(workerTargets) > 0 {
 		dst := workerDstForDC(2)
-		ws, err := dialCFWorker(ctx, 2, dst, worker, false)
-		cancel()
-		dur := time.Since(start).Round(time.Millisecond)
-		if err == nil && ws != nil {
-			_ = ws.Close()
-			fmt.Printf("  %-38s ... [OK ]  %v\n", worker, dur)
-			anyOK = true
-		} else {
-			fmt.Printf("  %-38s ... [FAIL] %v (%v)\n", worker, dur, err)
+		for _, w := range workerTargets {
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			ws, err := dialCFWorker(ctx, 2, dst, w, false)
+			cancel()
+			if err == nil && ws != nil {
+				mtErr := probeWSRouteMTProto(ws, 2, 2500*time.Millisecond)
+				_ = ws.Close()
+				dur := time.Since(start).Round(time.Millisecond)
+				if mtErr == nil {
+					fmt.Printf("  %-38s ... [OK ]  %v (resPQ OK)\n", w, dur)
+					anyOK = true
+					break
+				}
+				fmt.Printf("  %-38s ... [WARN] %v (WS OK but resPQ failed: %v)\n", w, dur, mtErr)
+			} else {
+				dur := time.Since(start).Round(time.Millisecond)
+				fmt.Printf("  %-38s ... [FAIL] %v (%v)\n", w, dur, err)
+			}
 		}
 	} else {
 		fmt.Println("  (no worker configured or available)         ... [SKIP]")
