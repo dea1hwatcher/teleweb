@@ -29,7 +29,7 @@ const (
 	// windows while staying comfortably inside the 16 KiB TLS record limit.
 	preSNIPaddingBytes = 4096
 	maxTLSEvasionHosts = 128
-	tlsEvasionHostTTL  = 15 * time.Minute
+	tlsEvasionHostTTL  = 2 * time.Hour
 )
 
 // tlsEvasionProfile identifies how an outgoing TLS ClientHello record is transformed.
@@ -308,6 +308,21 @@ func escalateTLSEvasion(host string, kind tlsFailureKind) (tlsEvasionProfile, bo
 	}
 	tlsEvasionHosts[key] = hostEvasionEntry{profile: next, updated: now}
 	return next, true
+}
+
+// touchTLSEvasionHost refreshes the TTL of an active host profile upon a
+// successful handshake so proven profiles do not expire mid-session.
+func touchTLSEvasionHost(host string) {
+	key := strings.ToLower(strings.TrimSpace(host))
+	if key == "" {
+		return
+	}
+	tlsEvasionMu.Lock()
+	if e, ok := tlsEvasionHosts[key]; ok {
+		e.updated = time.Now()
+		tlsEvasionHosts[key] = e
+	}
+	tlsEvasionMu.Unlock()
 }
 
 // handleTLSHandshakeFailure inspects a failed dial/handshake error and, when it

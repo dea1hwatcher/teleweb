@@ -692,3 +692,114 @@ func TestDialEdgeWSAttempts_MultiStepEscalationSingleIP(t *testing.T) {
 		}
 	}
 }
+
+func TestDialEdgeWSAttempts_CyclesBackToFirstIPAfterEscalation(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer closeTestLogAndRestoreDir(origDir)
+
+	if err := writeTLSEvasionMode(tlsEvasionModeSplit); err != nil {
+		t.Fatalf("writeTLSEvasionMode: %v", err)
+	}
+	clearTLSEvasionState()
+	defer clearTLSEvasionState()
+
+	cfEdgeIPFails.expireOlderThan(time.Now().Add(time.Hour))
+	defer cfEdgeIPFails.expireOlderThan(time.Now().Add(time.Hour))
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var connsMu sync.Mutex
+	var accepted []net.Conn
+	defer func() {
+		connsMu.Lock()
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	}()
+	go func() {
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			connsMu.Lock()
+			accepted = append(accepted, c)
+			connsMu.Unlock()
+		}
+	}()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	const testHost = "escalate-two-ips.example.com"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Two slots simulate [ip0 (works at pre-sni-pad), ip1 (always resets)].
+	// Previously: ip0 failed mid-sni -> ip1 failed sub-header -> ip1 failed pre-sni-pad -> gave up
+	// without ever retrying ip0 at pre-sni-pad.
+	attempt := 0
+	var trace []tlsEvasionProfile
+	ws, _, err := dialEdgeWSAttempts(ctx, edgeDialConfig{
+		ips:            []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.1")},
+		port:           portStr,
+		orderIPs:       false,
+		trackEdgeIP:    false,
+		hostKey:        testHost,
+		attemptTimeout: 2 * time.Second,
+		dialTimeout:    time.Second,
+		connectWS: func(_ context.Context, raw net.Conn, _ utls.ClientHelloID) (*wsConn, error) {
+			attempt++
+			prof := tlsProfileForHost(testHost)
+			trace = append(trace, prof)
+			// Attempts 1 (ip0@mid-sni), 2 (ip1@sub-header), 3 (ip1@pre-sni-pad) fail;
+			// Attempt 4 wraps back to ip0@pre-sni-pad and succeeds.
+			if attempt < 4 {
+				return nil, &tlsHandshakeError{Kind: tlsFailReset, Err: syscall.ECONNRESET}
+			}
+			return &wsConn{conn: raw}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected wrap-back retry on first IP to succeed, got %v (trace=%v)", err, trace)
+	}
+	if ws != nil {
+		_ = ws.Close()
+	}
+	wantTrace := []tlsEvasionProfile{tlsSplitMidSNI, tlsSplitSubHeader, tlsSplitPreSNIPadding, tlsSplitPreSNIPadding}
+	if len(trace) != len(wantTrace) {
+		t.Fatalf("trace = %v, want %v", trace, wantTrace)
+	}
+	for i := range wantTrace {
+		if trace[i] != wantTrace[i] {
+			t.Fatalf("attempt %d profile = %v, want %v (trace=%v)", i, trace[i], wantTrace[i], trace)
+		}
+	}
+
+	// Verify terminal TLS reset records IP into cfEdgeIPFails when trackEdgeIP is true.
+	if err := writeTLSEvasionMode(tlsEvasionModeAggressive); err != nil {
+		t.Fatalf("writeTLSEvasionMode aggressive: %v", err)
+	}
+	_, _, failErr := dialEdgeWSAttempts(ctx, edgeDialConfig{
+		ips:            []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		port:           portStr,
+		orderIPs:       false,
+		trackEdgeIP:    true,
+		hostKey:        "terminal-tls-fail.example.com",
+		attemptTimeout: 2 * time.Second,
+		dialTimeout:    time.Second,
+		connectWS: func(_ context.Context, _ net.Conn, _ utls.ClientHelloID) (*wsConn, error) {
+			return nil, &tlsHandshakeError{Kind: tlsFailReset, Err: syscall.ECONNRESET}
+		},
+	})
+	if failErr == nil {
+		t.Fatal("expected error from terminal TLS failure")
+	}
+	if !cfEdgeIPBlockedRecently("127.0.0.1") {
+		t.Fatal("expected terminal TLS reset to mark edge IP failed in cfEdgeIPFails")
+	}
+}
