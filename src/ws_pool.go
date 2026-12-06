@@ -20,6 +20,8 @@ type poolSlot struct {
 type poolEntry struct {
 	ws        *wsConn
 	createdAt time.Time
+	domain    string
+	rankGen   uint64
 }
 
 const (
@@ -115,6 +117,7 @@ func (p *WsPool) ResetAllBackoffs() {
 		}
 		return true
 	})
+	domainRankGen.Add(1)
 }
 
 func isPoolConnAlive(c net.Conn) bool {
@@ -161,6 +164,16 @@ func (p *WsPool) Get(dc int, isMedia bool, isTest bool) *wsConn {
 			if (entry.ws.r != nil && entry.ws.r.Buffered() > 0) || !isPoolConnAlive(entry.ws.conn) {
 				_ = entry.ws.Close()
 				continue
+			}
+			if entry.ws.host != "" && routeCoolingDown(entry.ws.host) {
+				_ = entry.ws.Close()
+				continue
+			}
+			if !entry.ws.isWorker && entry.domain != "" {
+				if domainIsDegraded(entry.domain) || (entry.rankGen != domainRankGen.Load() && hasHealthyTierAExcluding(entry.domain)) {
+					_ = entry.ws.Close()
+					continue
+				}
 			}
 			p.hits.Add(1)
 			p.Refill(dc, isMedia, isTest)
@@ -241,7 +254,12 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 				_ = ws.Close()
 				return
 			}
-			entry := &poolEntry{ws: ws, createdAt: time.Now()}
+			entry := &poolEntry{
+				ws:        ws,
+				createdAt: time.Now(),
+				domain:    extractBaseDomain(ws.host),
+				rankGen:   domainRankGen.Load(),
+			}
 			select {
 			case q <- entry:
 				if int(p.size.Load()) <= 0 || p.ctx.Err() != nil {

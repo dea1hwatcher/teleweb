@@ -7925,3 +7925,311 @@ func TestShouldWarnFDPressure(t *testing.T) {
 		t.Fatal("unlimited max uint64 must not warn")
 	}
 }
+
+func closeTestLogAndRestoreDir(origDir string) {
+	logMu.Lock()
+	if logFile != nil {
+		_ = logFile.Close()
+		logFile = nil
+	}
+	logMu.Unlock()
+	setBaseDir(origDir)
+}
+
+func TestFrontCandidates_HealthRankingAndFallback(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer closeTestLogAndRestoreDir(origDir)
+	_ = writeCFBalance(false)
+
+	dcDomainAffinityMu.Lock()
+	oldAff, hadAff := dcDomainAffinity[2]
+	delete(dcDomainAffinity, 2)
+	dcDomainAffinityMu.Unlock()
+	defer func() {
+		dcDomainAffinityMu.Lock()
+		if hadAff {
+			dcDomainAffinity[2] = oldAff
+		} else {
+			delete(dcDomainAffinity, 2)
+		}
+		dcDomainAffinityMu.Unlock()
+	}()
+
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	defer func() {
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+	}()
+
+	routeHealthMu.Lock()
+	oldRH := routeHealth
+	routeHealth = map[string]routeHealthState{}
+	routeHealthMu.Unlock()
+	defer func() {
+		routeHealthMu.Lock()
+		routeHealth = oldRH
+		routeHealthMu.Unlock()
+	}()
+
+	domains := []string{"blocked1.example", "slowok.example", "blocked2.example", "fastok.example", "neutral.example"}
+	noteDomainFailure("kws2.blocked1.example")
+	noteDomainFailure("kws2.blocked1.example")
+	noteDomainFailure("kws2.blocked2.example")
+	noteDomainFailure("kws2.blocked2.example")
+	noteDomainSuccess("kws2.slowok.example", 320*time.Millisecond)
+	noteDomainSuccess("kws2.fastok.example", 70*time.Millisecond)
+
+	cands := frontCandidatesForRace(2, domains, 0, 4)
+	if len(cands) != 4 {
+		t.Fatalf("expected 4 candidates, got %v", cands)
+	}
+	if cands[0] != "kws2.fastok.example" || cands[1] != "kws2.slowok.example" {
+		t.Fatalf("expected fastok then slowok in Tier A, got %v", cands)
+	}
+	if cands[2] != "kws2.neutral.example" {
+		t.Fatalf("expected untested Tier B discovery slot before degraded Tier C, got %v", cands)
+	}
+
+	// Even if every front is parked in routeHealth, fallback never returns empty.
+	for _, d := range domains {
+		noteFrontUnreachable(frontHost(2, d), errors.New("i/o timeout"))
+	}
+	fallback := frontCandidatesForRace(2, domains, 0, 4)
+	if len(fallback) != 1 || fallback[0] != "kws2.fastok.example" {
+		t.Fatalf("expected single lowest-tier fallback kws2.fastok.example, got %v", fallback)
+	}
+}
+
+func TestFrontCandidates_CFBalanceRotatesHealthyTier(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer closeTestLogAndRestoreDir(origDir)
+	_ = writeCFBalance(true)
+
+	dcDomainAffinityMu.Lock()
+	oldAff, hadAff := dcDomainAffinity[2]
+	delete(dcDomainAffinity, 2)
+	dcDomainAffinityMu.Unlock()
+	defer func() {
+		dcDomainAffinityMu.Lock()
+		if hadAff {
+			dcDomainAffinity[2] = oldAff
+		} else {
+			delete(dcDomainAffinity, 2)
+		}
+		dcDomainAffinityMu.Unlock()
+	}()
+
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	defer func() {
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+	}()
+
+	domains := []string{"dead1.example", "good0.example", "dead2.example", "good1.example", "dead3.example", "good2.example"}
+	for _, bad := range []string{"dead1.example", "dead2.example", "dead3.example"} {
+		noteDomainFailure(bad)
+		noteDomainFailure(bad)
+	}
+	noteDomainSuccess("good0.example", 80*time.Millisecond)
+	noteDomainSuccess("good1.example", 90*time.Millisecond)
+	noteDomainSuccess("good2.example", 100*time.Millisecond)
+
+	seenFirst := map[string]bool{}
+	for start := 0; start < 3; start++ {
+		cands := frontCandidatesForRace(2, domains, start, 3)
+		if len(cands) != 3 {
+			t.Fatalf("start=%d got %d candidates (%v), want 3", start, len(cands), cands)
+		}
+		seenFirst[cands[0]] = true
+		for _, c := range cands {
+			if strings.Contains(c, "dead") {
+				t.Fatalf("start=%d promoted degraded domain %s alongside healthy pool: %v", start, c, cands)
+			}
+		}
+	}
+	if len(seenFirst) != 3 {
+		t.Fatalf("cfBalance must rotate among healthy Tier A domains, got firsts=%v", seenFirst)
+	}
+}
+
+func TestDeleteStaleRouteCache(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer closeTestLogAndRestoreDir(origDir)
+
+	routeCacheMu.Lock()
+	oldDisk := routeCacheDisk
+	routeCacheDisk = map[string]persistedRoute{}
+	routeCacheMu.Unlock()
+	defer func() {
+		routeCacheMu.Lock()
+		routeCacheDisk = oldDisk
+		routeCacheMu.Unlock()
+	}()
+
+	saveRouteCache("2", "kws2.old.example")
+	routeCacheMu.Lock()
+	e := routeCacheDisk["2"]
+	e.UpdatedAt = time.Now().Add(-routeCacheTTL - time.Minute)
+	routeCacheDisk["2"] = e
+	routeCacheMu.Unlock()
+
+	if routeCacheFresh("2", "kws2.old.example") {
+		t.Fatal("backdated cache entry must be stale")
+	}
+	deleteStaleRouteCache("2", "kws2.old.example")
+
+	routeCacheMu.Lock()
+	_, exists := routeCacheDisk["2"]
+	routeCacheMu.Unlock()
+	if exists {
+		t.Fatal("deleteStaleRouteCache must remove expired entry")
+	}
+}
+
+func TestWsPool_DiscardsCoolingOrStaleRankEntry(t *testing.T) {
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	oldGen := domainRankGen.Load()
+	defer func() {
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+		domainRankGen.Store(oldGen)
+	}()
+
+	routeHealthMu.Lock()
+	oldRH := routeHealth
+	routeHealth = map[string]routeHealthState{}
+	routeHealthMu.Unlock()
+	defer func() {
+		routeHealthMu.Lock()
+		routeHealth = oldRH
+		routeHealthMu.Unlock()
+	}()
+
+	p := newWsPool(context.Background(), 2)
+	defer p.Close()
+
+	// 1. Socket whose host entered route cooldown must be discarded in Get.
+	c1a, c1b := net.Pipe()
+	defer c1b.Close()
+	q, _ := p.getQueue(poolSlot{dc: 2, isMedia: false, isTest: false})
+	q <- &poolEntry{
+		ws:        &wsConn{conn: c1a, host: "kws2.cooling.example"},
+		createdAt: time.Now(),
+		domain:    "cooling.example",
+		rankGen:   domainRankGen.Load(),
+	}
+	noteServerBusy("kws2.cooling.example", errors.New("HTTP 503"))
+	if got := p.Get(2, false, false); got != nil {
+		_ = got.Close()
+		t.Fatal("WsPool.Get must discard socket whose host is in routeHealth cooldown")
+	}
+
+	// 2. Socket built under older rankGen when another healthy Tier A exists must be discarded.
+	c2a, c2b := net.Pipe()
+	defer c2b.Close()
+	staleGen := domainRankGen.Load()
+	q <- &poolEntry{
+		ws:        &wsConn{conn: c2a, host: "kws2.stale.example"},
+		createdAt: time.Now(),
+		domain:    "stale.example",
+		rankGen:   staleGen,
+	}
+	noteDomainSuccess("kws2.better.example", 40*time.Millisecond)
+	if got := p.Get(2, false, false); got != nil {
+		_ = got.Close()
+		t.Fatal("WsPool.Get must discard socket from outdated rankGen when healthier Tier A exists")
+	}
+}
+
+func TestRouteHTTPRejection_IgnoresSocketPorts(t *testing.T) {
+	cases := map[string]int{
+		"read tcp4 26.30.1.2:40306->188.114.96.1:443: read: connection reset by peer": routeRejectNone,
+		"read tcp4 26.30.1.2:40322->188.114.96.1:443: i/o timeout":                    routeRejectNone,
+		"read tcp4 26.132.1.2:42912->104.21.1.2:443: i/o timeout":                     routeRejectNone,
+		"dial tcp4 10.1.10.27:1027->1.2.3.4:443: i/o timeout":                         routeRejectNone,
+		"read tcp4 26.30.1.2:10150->188.114.96.1:443: connection reset by peer":       routeRejectNone,
+		"http 403: forbidden":                                 routeRejectForbidden,
+		"http/1.1 403 forbidden":                              routeRejectForbidden,
+		"http 429 (retry after 5s): rate limit":               routeRejectRateLimit,
+		"attention required! | cloudflare (error code: 1015)": routeRejectRateLimit,
+		"attention required! | cloudflare (error code: 1027)": routeRejectRateLimit,
+		"error 1015: you are being rate limited":              routeRejectRateLimit,
+	}
+	for msg, want := range cases {
+		if got := routeHTTPRejection(msg); got != want {
+			t.Errorf("routeHTTPRejection(%q) = %d, want %d", msg, got, want)
+		}
+	}
+}
+
+func TestMTProtoReqPQMultiAndResPQValidation(t *testing.T) {
+	init, encStream, _, err := generateMTProtoRelayInit(2)
+	if err != nil {
+		t.Fatalf("generateMTProtoRelayInit: %v", err)
+	}
+	proto, plainTail, decCheckStream, err := decryptMTProtoInit(init[:])
+	if err != nil {
+		t.Fatalf("decryptMTProtoInit on generated relay init failed: %v", err)
+	}
+	if proto != 0xdddddddd {
+		t.Fatalf("proto = %#x, want 0xdddddddd", proto)
+	}
+	dc := int(int16(binary.LittleEndian.Uint16(plainTail[4:6])))
+	if dc != 2 {
+		t.Fatalf("dc = %d, want 2", dc)
+	}
+
+	// Exact whole second must still carry non-zero lower 32 bits (|4) with low 2 bits zero.
+	req, err := buildReqPQMulti(time.Unix(1700000000, 0).UTC())
+	if err != nil {
+		t.Fatalf("buildReqPQMulti: %v", err)
+	}
+	msgID := binary.LittleEndian.Uint64(req[12:20])
+	if msgID&3 != 0 || msgID&0xffffffff == 0 {
+		t.Fatalf("msg_id %#x invalid fixed-point client format", msgID)
+	}
+
+	wire := req
+	encStream.XORKeyStream(wire[:], wire[:])
+	var plain [reqPQMultiLen]byte
+	decCheckStream.XORKeyStream(plain[:], wire[:])
+	if !bytes.Equal(plain[:], req[:]) {
+		t.Fatal("CTR stream alignment mismatch between generateMTProtoRelayInit and decryptMTProtoInit")
+	}
+
+	// Construct valid resPQ reply (24B envelope + 36B+ body = 60B) carrying matching nonce.
+	reply := make([]byte, 60)
+	binary.LittleEndian.PutUint32(reply[0:4], 56)
+	binary.LittleEndian.PutUint32(reply[20:24], 36)
+	binary.LittleEndian.PutUint32(reply[24:28], resPQCtor)
+	copy(reply[28:44], req[28:44])
+	if !matchesResPQ(req, reply) {
+		t.Fatal("valid resPQ reply must match")
+	}
+
+	badNonce := append([]byte(nil), reply...)
+	badNonce[28] ^= 0xff
+	if matchesResPQ(req, badNonce) {
+		t.Fatal("mismatched nonce must fail matchesResPQ")
+	}
+	badCtor := append([]byte(nil), reply...)
+	binary.LittleEndian.PutUint32(badCtor[24:28], 0xdeadbeef)
+	if matchesResPQ(req, badCtor) {
+		t.Fatal("wrong constructor must fail matchesResPQ")
+	}
+}
