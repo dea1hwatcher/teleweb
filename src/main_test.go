@@ -4096,20 +4096,7 @@ func TestDCDomainAffinity(t *testing.T) {
 	}
 }
 
-func TestFrontCandidatesForRace_RussianPoPAvoidance(t *testing.T) {
-	// 1. Validate PoP classification
-	for _, pop := range []string{"DME", "LED", "KJA", "SVX", "OVB", "SVO", "ROV", "KZN", "dme", "led", "svo", "rov", "kzn"} {
-		if !isRussianPoP(pop) {
-			t.Errorf("isRussianPoP(%q) = false, want true", pop)
-		}
-	}
-	for _, pop := range []string{"FRA", "HEL", "ARN", "WAW", "AMS", "LHR", "VIE"} {
-		if isRussianPoP(pop) {
-			t.Errorf("isRussianPoP(%q) = true, want false", pop)
-		}
-	}
-
-	// 2. Isolate affinity state
+func TestFrontCandidatesForRace_RussianPoPNotPenalized(t *testing.T) {
 	dcDomainAffinityMu.Lock()
 	oldAffinity, hadAffinity := dcDomainAffinity[2]
 	delete(dcDomainAffinity, 2)
@@ -4124,38 +4111,43 @@ func TestFrontCandidatesForRace_RussianPoPAvoidance(t *testing.T) {
 		dcDomainAffinityMu.Unlock()
 	}()
 
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	oldChatGen := domainChatRankGen.Load()
+	oldMediaGen := domainMediaRankGen.Load()
+	defer func() {
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+		domainChatRankGen.Store(oldChatGen)
+		domainMediaRankGen.Store(oldMediaGen)
+	}()
+
 	domains := []string{"ru-edge.example", "eu-edge.example"}
 	domainLastPoP.Store("ru-edge.example", "DME")
 	domainLastPoP.Store("eu-edge.example", "FRA")
 	defer domainLastPoP.Delete("ru-edge.example")
 	defer domainLastPoP.Delete("eu-edge.example")
 
-	// Even if ru-edge.example is the starting index, eu-edge.example must be preferred in first pass
-	candidates := frontCandidatesForRace(2, domains, 0, 1)
-	if len(candidates) != 1 {
-		t.Fatalf("expected 1 candidate, got %v", candidates)
-	}
-	if candidates[0] != "kws2.eu-edge.example" {
-		t.Fatalf("expected eu-edge.example to be prioritized over ru-edge (DME), got %s", candidates[0])
+	noteDomainSuccess("kws2.ru-edge.example", 25*time.Millisecond)
+	noteDomainSuccess("kws2.eu-edge.example", 110*time.Millisecond)
+
+	if domainIsDegradedForScope("ru-edge.example", false) {
+		t.Fatal("healthy DME domain must not be marked degraded solely by PoP")
 	}
 
-	// Affinity domain with RU PoP must be skipped in favor of non-RU domain
+	candidates := frontCandidatesForRace(2, domains, 1, 1)
+	if len(candidates) != 1 || candidates[0] != "kws2.ru-edge.example" {
+		t.Fatalf("expected faster RU PoP domain in Tier A, got %v", candidates)
+	}
+
+	// Affinity domain with RU PoP must also be honored when healthy.
 	setDCDomainAffinity(2, "ru-edge.example")
-	candidates = frontCandidatesForRace(2, domains, 0, 1)
-	if len(candidates) != 1 || candidates[0] != "kws2.eu-edge.example" {
-		t.Fatalf("affinity for RU PoP must be skipped, got %v", candidates)
-	}
-
-	// If all domains have RU PoPs, pool must NOT be starved (rule 3: keep at least 1)
-	allRUDomains := []string{"ru1.example", "ru2.example"}
-	domainLastPoP.Store("ru1.example", "DME")
-	domainLastPoP.Store("ru2.example", "LED")
-	defer domainLastPoP.Delete("ru1.example")
-	defer domainLastPoP.Delete("ru2.example")
-
-	ruCandidates := frontCandidatesForRace(2, allRUDomains, 0, 2)
-	if len(ruCandidates) != 2 {
-		t.Fatalf("all-RU pool must not collapse to empty, got %v", ruCandidates)
+	candidates = frontCandidatesForRace(2, domains, 1, 1)
+	if len(candidates) != 1 || candidates[0] != "kws2.ru-edge.example" {
+		t.Fatalf("affinity for healthy RU PoP must not be skipped, got %v", candidates)
 	}
 }
 
@@ -7075,7 +7067,7 @@ func TestWsPoolRefillSyncsWithExhaustedRoutes(t *testing.T) {
 	}
 }
 
-func TestSelectH2MediaHost_RespectsRouteHealthAndRussianPoP(t *testing.T) {
+func TestSelectH2MediaHost_RespectsRouteHealthAndAllowsRussianPoP(t *testing.T) {
 	routeHealthMu.Lock()
 	origHealth := routeHealth
 	routeHealth = map[string]routeHealthState{}
@@ -7084,6 +7076,20 @@ func TestSelectH2MediaHost_RespectsRouteHealthAndRussianPoP(t *testing.T) {
 		routeHealthMu.Lock()
 		routeHealth = origHealth
 		routeHealthMu.Unlock()
+	})
+
+	domainHealthMu.Lock()
+	origDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	origChatGen := domainChatRankGen.Load()
+	origMediaGen := domainMediaRankGen.Load()
+	t.Cleanup(func() {
+		domainHealthMu.Lock()
+		domainHealth = origDH
+		domainHealthMu.Unlock()
+		domainChatRankGen.Store(origChatGen)
+		domainMediaRankGen.Store(origMediaGen)
 	})
 
 	h2FailsMu.Lock()
@@ -7121,12 +7127,21 @@ func TestSelectH2MediaHost_RespectsRouteHealthAndRussianPoP(t *testing.T) {
 	})
 
 	parkFront(frontHost(2, coolDom), 5*time.Minute, "test 429", nil)
+	noteDomainSuccessForScope(frontHost(2, ruDom), true, 30*time.Millisecond)
+	noteDomainSuccessForScope(frontHost(2, healthyDom), true, 90*time.Millisecond)
 	now := time.Now()
 
-	domains := []string{ruDom, coolDom, healthyDom}
+	domains := []string{coolDom, ruDom, healthyDom}
 	got := selectH2MediaHost(2, domains, now)
+	if got != frontHost(2, ruDom) {
+		t.Fatalf("selectH2MediaHost = %q, want healthy faster %q regardless of DME PoP", got, frontHost(2, ruDom))
+	}
+
+	// If ruDom fails in H2, selectH2MediaHost skips it and picks healthyDom.
+	markH2HostFail(frontHost(2, ruDom))
+	got = selectH2MediaHost(2, domains, now)
 	if got != frontHost(2, healthyDom) {
-		t.Fatalf("selectH2MediaHost = %q, want %q", got, frontHost(2, healthyDom))
+		t.Fatalf("selectH2MediaHost after H2 fail = %q, want %q", got, frontHost(2, healthyDom))
 	}
 
 	// When all candidates are parked in routeHealth, return empty so WSS fallback runs.
@@ -8102,12 +8117,14 @@ func TestWsPool_DiscardsCoolingOrStaleRankEntry(t *testing.T) {
 	oldDH := domainHealth
 	domainHealth = map[string]domainHealthEntry{}
 	domainHealthMu.Unlock()
-	oldGen := domainRankGen.Load()
+	oldChatGen := domainChatRankGen.Load()
+	oldMediaGen := domainMediaRankGen.Load()
 	defer func() {
 		domainHealthMu.Lock()
 		domainHealth = oldDH
 		domainHealthMu.Unlock()
-		domainRankGen.Store(oldGen)
+		domainChatRankGen.Store(oldChatGen)
+		domainMediaRankGen.Store(oldMediaGen)
 	}()
 
 	routeHealthMu.Lock()
@@ -8131,7 +8148,7 @@ func TestWsPool_DiscardsCoolingOrStaleRankEntry(t *testing.T) {
 		ws:        &wsConn{conn: c1a, host: "kws2.cooling.example"},
 		createdAt: time.Now(),
 		domain:    "cooling.example",
-		rankGen:   domainRankGen.Load(),
+		rankGen:   domainChatRankGen.Load(),
 	}
 	noteServerBusy("kws2.cooling.example", errors.New("HTTP 503"))
 	if got := p.Get(2, false, false); got != nil {
@@ -8142,7 +8159,7 @@ func TestWsPool_DiscardsCoolingOrStaleRankEntry(t *testing.T) {
 	// 2. Socket built under older rankGen when another healthy Tier A exists must be discarded.
 	c2a, c2b := net.Pipe()
 	defer c2b.Close()
-	staleGen := domainRankGen.Load()
+	staleGen := domainChatRankGen.Load()
 	q <- &poolEntry{
 		ws:        &wsConn{conn: c2a, host: "kws2.stale.example"},
 		createdAt: time.Now(),
@@ -8153,6 +8170,23 @@ func TestWsPool_DiscardsCoolingOrStaleRankEntry(t *testing.T) {
 	if got := p.Get(2, false, false); got != nil {
 		_ = got.Close()
 		t.Fatal("WsPool.Get must discard socket from outdated rankGen when healthier Tier A exists")
+	}
+
+	// 3. Healthy pre-warmed socket with RU PoP telemetry must NOT be evicted.
+	domainLastPoP.Store("ru-pool.example", "DME")
+	defer domainLastPoP.Delete("ru-pool.example")
+	c3a, c3b := net.Pipe()
+	defer c3b.Close()
+	q <- &poolEntry{
+		ws:        &wsConn{conn: c3a, host: "kws2.ru-pool.example"},
+		createdAt: time.Now(),
+		domain:    "ru-pool.example",
+		rankGen:   domainChatRankGen.Load(),
+	}
+	if got := p.Get(2, false, false); got == nil {
+		t.Fatal("WsPool.Get must keep healthy socket even when domainLastPoP is RU")
+	} else {
+		_ = got.Close()
 	}
 }
 
@@ -8231,5 +8265,374 @@ func TestMTProtoReqPQMultiAndResPQValidation(t *testing.T) {
 	binary.LittleEndian.PutUint32(badCtor[24:28], 0xdeadbeef)
 	if matchesResPQ(req, badCtor) {
 		t.Fatal("wrong constructor must fail matchesResPQ")
+	}
+}
+
+func TestCFDialSem_BackgroundQuotaPreservesClientSlots(t *testing.T) {
+	if len(cfDialSem) != 0 || len(bgCFDialSem) != 0 {
+		t.Fatalf("semaphores not empty before test: cf=%d bg=%d", len(cfDialSem), len(bgCFDialSem))
+	}
+
+	var releases []func()
+	defer func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+		if len(cfDialSem) != 0 || len(bgCFDialSem) != 0 {
+			t.Fatalf("semaphores leaked after test: cf=%d bg=%d", len(cfDialSem), len(bgCFDialSem))
+		}
+	}()
+
+	// Occupy all maxBackgroundCFDials (2) background slots.
+	for i := 0; i < maxBackgroundCFDials; i++ {
+		rel, err := acquireCFDialSlot(withBackgroundDial(context.Background()))
+		if err != nil {
+			t.Fatalf("bg acquire #%d failed: %v", i, err)
+		}
+		releases = append(releases, rel)
+	}
+
+	// Another background dial must fail immediately on an expired deadline without
+	// consuming client capacity in cfDialSem.
+	expired, cancel := context.WithTimeout(withBackgroundDial(context.Background()), time.Nanosecond)
+	defer cancel()
+	<-expired.Done()
+	if rel, err := acquireCFDialSlot(expired); err == nil {
+		rel()
+		t.Fatal("3rd background dial must be blocked by background quota")
+	}
+
+	// All remaining client slots (maxConcurrentCFDials - maxBackgroundCFDials = 6)
+	// must stay immediately available for live client dials.
+	clientSlots := maxConcurrentCFDials - maxBackgroundCFDials
+	for i := 0; i < clientSlots; i++ {
+		rel, err := acquireCFDialSlot(context.Background())
+		if err != nil {
+			t.Fatalf("client acquire #%d failed while bg saturated: %v", i, err)
+		}
+		releases = append(releases, rel)
+	}
+}
+
+func TestPipeWSTunnel_FrontChatResponseWatchdog(t *testing.T) {
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	oldChatGen := domainChatRankGen.Load()
+	oldMediaGen := domainMediaRankGen.Load()
+	defer func() {
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+		domainChatRankGen.Store(oldChatGen)
+		domainMediaRankGen.Store(oldMediaGen)
+	}()
+
+	origTimeout := getFrontChatResponseTimeout()
+	setFrontChatResponseTimeout(40 * time.Millisecond)
+	defer setFrontChatResponseTimeout(origTimeout)
+
+	// 1. Non-worker chat session that sends a request and never receives any reply
+	// must be cut by the front chat watchdog and note a chat-scope domain failure.
+	clientConn, proxyClient := net.Pipe()
+	defer clientConn.Close()
+	defer proxyClient.Close()
+
+	serverConn, proxyServer := net.Pipe()
+	defer serverConn.Close()
+	defer proxyServer.Close()
+
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			if _, err := serverConn.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	const stallHost = "kws2.front-stall-watchdog.invalid"
+	init := makeObfuscatedInit(t, 2, 0xEEEEEEEE)
+	ws := &wsConn{conn: proxyServer, r: bufio.NewReader(proxyServer), host: stallHost, isWorker: false}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pipeWSTunnel(proxyClient, ws, init, 1001, 2, false, "149.154.167.220", false)
+	}()
+
+	// Send one encrypted Intermediate packet (4-byte length = 4, 4-byte body).
+	_, _, encStream, err := decryptMTProtoInit(init)
+	if err != nil {
+		t.Fatalf("decryptMTProtoInit failed: %v", err)
+	}
+	pkt := make([]byte, 8)
+	binary.LittleEndian.PutUint32(pkt[:4], 4)
+	encStream.XORKeyStream(pkt, pkt)
+	if _, err := clientConn.Write(pkt); err != nil {
+		t.Fatalf("client write failed: %v", err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled non-worker front chat session was not cut by watchdog")
+	}
+
+	domainHealthMu.RLock()
+	st := domainHealth["front-stall-watchdog.invalid"]
+	domainHealthMu.RUnlock()
+	if st.chat.failStreak != 1 || st.media.failStreak != 0 {
+		t.Fatalf("unexpected scoped failStreak after front chat stall: chat=%d media=%d", st.chat.failStreak, st.media.failStreak)
+	}
+
+	// 2. Idle non-worker chat session without any client upload must NOT be closed.
+	idleClient, idleProxyClient := net.Pipe()
+	defer idleClient.Close()
+	defer idleProxyClient.Close()
+	idleServer, idleProxyServer := net.Pipe()
+	defer idleServer.Close()
+	defer idleProxyServer.Close()
+
+	wsIdle := &wsConn{conn: idleProxyServer, r: bufio.NewReader(idleProxyServer), host: "kws2.front-idle.invalid", isWorker: false}
+	idleDone := make(chan struct{})
+	go func() {
+		defer close(idleDone)
+		pipeWSTunnel(idleProxyClient, wsIdle, makeObfuscatedInit(t, 2, 0xEEEEEEEE), 1002, 2, false, "149.154.167.220", false)
+	}()
+
+	select {
+	case <-idleDone:
+		t.Fatal("idle non-worker chat tunnel with no uploads must not be cut by response watchdog")
+	case <-time.After(90 * time.Millisecond):
+	}
+	_ = idleClient.Close()
+	_ = idleServer.Close()
+	<-idleDone
+}
+
+func TestDomainHealth_ChatAndMediaIsolated(t *testing.T) {
+	dcDomainAffinityMu.Lock()
+	oldAff, hadAff := dcDomainAffinity[2]
+	delete(dcDomainAffinity, 2)
+	dcDomainAffinityMu.Unlock()
+	defer func() {
+		dcDomainAffinityMu.Lock()
+		if hadAff {
+			dcDomainAffinity[2] = oldAff
+		} else {
+			delete(dcDomainAffinity, 2)
+		}
+		dcDomainAffinityMu.Unlock()
+	}()
+
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	oldChatGen := domainChatRankGen.Load()
+	oldMediaGen := domainMediaRankGen.Load()
+	defer func() {
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+		domainChatRankGen.Store(oldChatGen)
+		domainMediaRankGen.Store(oldMediaGen)
+	}()
+
+	noteDomainSuccessForScope("kws2.shared.example", false, 35*time.Millisecond)
+	noteDomainFailureForScope("kws2.shared.example", true)
+	noteDomainFailureForScope("kws2.shared.example", true)
+
+	domains := []string{"shared.example", "other.example"}
+	chatCands := frontCandidatesForRaceForScope(2, false, domains, 1, 2)
+	if len(chatCands) != 2 || chatCands[0] != "kws2.shared.example" {
+		t.Fatalf("chat scope must keep shared.example first despite media failures, got %v", chatCands)
+	}
+	mediaCands := frontCandidatesForRaceForScope(2, true, domains, 0, 2)
+	if len(mediaCands) != 2 || mediaCands[0] != "kws2.other.example" {
+		t.Fatalf("media scope must demote shared.example below untested other.example, got %v", mediaCands)
+	}
+
+	p := newWsPool(context.Background(), 2)
+	defer p.Close()
+
+	cc1, cc2 := net.Pipe()
+	defer cc2.Close()
+	qc, _ := p.getQueue(poolSlot{dc: 2, isMedia: false, isTest: false})
+	qc <- &poolEntry{
+		ws:        &wsConn{conn: cc1, host: "kws2.shared.example"},
+		createdAt: time.Now(),
+		domain:    "shared.example",
+		rankGen:   domainChatRankGen.Load(),
+	}
+
+	mc1, mc2 := net.Pipe()
+	defer mc2.Close()
+	qm, _ := p.getQueue(poolSlot{dc: 2, isMedia: true, isTest: false})
+	qm <- &poolEntry{
+		ws:        &wsConn{conn: mc1, host: "kws2.shared.example"},
+		createdAt: time.Now(),
+		domain:    "shared.example",
+		rankGen:   domainMediaRankGen.Load(),
+	}
+
+	if got := p.Get(2, true, false); got != nil {
+		_ = got.Close()
+		t.Fatal("media-degraded domain socket must be evicted from media WsPool slot")
+	}
+	if got := p.Get(2, false, false); got == nil {
+		t.Fatal("chat WsPool slot must retain healthy shared.example socket despite media degradation")
+	} else {
+		_ = got.Close()
+	}
+}
+
+func TestPauseBeforeFailedRouteClose(t *testing.T) {
+	orig := getFailedRouteCloseDelay()
+	defer setFailedRouteCloseDelay(orig)
+
+	// Cancelled context (e.g. client disconnected) returns immediately without waiting.
+	setFailedRouteCloseDelay(2 * time.Second)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	pauseBeforeFailedRouteClose(cancelled)
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("cancelled pause took %v, want immediate return", elapsed)
+	}
+
+	// Active context honors the bounded delay.
+	setFailedRouteCloseDelay(25 * time.Millisecond)
+	start = time.Now()
+	pauseBeforeFailedRouteClose(context.Background())
+	if elapsed := time.Since(start); elapsed < 20*time.Millisecond {
+		t.Fatalf("active pause returned too fast (%v), want >=20ms", elapsed)
+	}
+}
+
+func TestSleepWakeDetector_AndResetTransientState(t *testing.T) {
+	det := newSleepWakeDetector()
+	if _, woke := det.observe(time.Now(), sleepWakeDriftThreshold); woke {
+		t.Fatal("sequential time.Now() samples must not falsely report suspend wake")
+	}
+	if drift, woke := det.evaluateDeltas(5*time.Second, 5*time.Second, sleepWakeDriftThreshold); woke || drift != 0 {
+		t.Fatalf("normal tick got drift=%v woke=%t, want 0 false", drift, woke)
+	}
+	if drift, woke := det.evaluateDeltas(-30*time.Second, 5*time.Second, sleepWakeDriftThreshold); woke || drift != -35*time.Second {
+		t.Fatalf("backward NTP jump got drift=%v woke=%t, want -35s false", drift, woke)
+	}
+	if drift, woke := det.evaluateDeltas(20*time.Second, 5*time.Second, sleepWakeDriftThreshold); woke || drift != 15*time.Second {
+		t.Fatalf("exact threshold got drift=%v woke=%t, want 15s false", drift, woke)
+	}
+	if drift, woke := det.evaluateDeltas(65*time.Second, 5*time.Second, sleepWakeDriftThreshold); !woke || drift != 60*time.Second {
+		t.Fatalf("suspend wake got drift=%v woke=%t, want 60s true", drift, woke)
+	}
+
+	// Verify resetTransientStateOnWake clears idle sockets, DoH cache/outage, and cooldowns.
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer closeTestLogAndRestoreDir(origDir)
+
+	routeHealthMu.Lock()
+	oldRH := routeHealth
+	routeHealth = map[string]routeHealthState{}
+	routeHealthMu.Unlock()
+	defer func() {
+		routeHealthMu.Lock()
+		routeHealth = oldRH
+		routeHealthMu.Unlock()
+	}()
+
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	oldChatGen := domainChatRankGen.Load()
+	oldMediaGen := domainMediaRankGen.Load()
+	defer func() {
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+		domainChatRankGen.Store(oldChatGen)
+		domainMediaRankGen.Store(oldMediaGen)
+	}()
+
+	h2FailsMu.Lock()
+	oldH2 := h2Fails
+	h2Fails = map[string]time.Time{}
+	h2FailsMu.Unlock()
+	defer func() {
+		h2FailsMu.Lock()
+		h2Fails = oldH2
+		h2FailsMu.Unlock()
+	}()
+
+	workerStrikesMu.Lock()
+	oldStrikes := workerStrikes
+	workerStrikes = map[string]workerStrikeState{}
+	workerStrikesMu.Unlock()
+	defer func() {
+		workerStrikesMu.Lock()
+		workerStrikes = oldStrikes
+		workerStrikesMu.Unlock()
+	}()
+
+	defer directDialFails.clear()
+	defer cfEdgeIPFails.clear()
+	defer cdn203Fails.clear()
+	defer clearDoHCache()
+	defer globalMediaCircuitBreaker.Reset()
+
+	oldPool := globalWsPool
+	p := newWsPool(context.Background(), 2)
+	globalWsPool = p
+	defer func() {
+		p.Close()
+		globalWsPool = oldPool
+	}()
+
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	q, _ := p.getQueue(poolSlot{dc: 2, isMedia: false, isTest: false})
+	q <- &poolEntry{
+		ws:        &wsConn{conn: c1, host: "kws2.wake-test.invalid"},
+		createdAt: time.Now(),
+		domain:    "wake-test.invalid",
+		rankGen:   domainChatRankGen.Load(),
+	}
+
+	parkFront("kws2.wake-test.invalid", 5*time.Minute, "test park", nil)
+	markH2HostFail("kws2.wake-test.invalid")
+	directDialMarkFail("149.154.167.220")
+	cfEdgeIPMarkFail("104.21.1.1")
+	cdn203Fails.markFail("91.105.192.100")
+	globalMediaCircuitBreaker.RecordStall(2)
+	noteDomainFailure("kws2.wake-test.invalid")
+	markDoHOutage()
+	storeDoHCache("wake-test.invalid", dohCacheEntry{
+		ips:     []netip.Addr{netip.MustParseAddr("104.21.1.1")},
+		expires: time.Now().Add(5 * time.Minute),
+	})
+
+	resetTransientStateOnWake("unit test wake")
+
+	if p.IdleCount() != 0 {
+		t.Fatalf("IdleCount after wake reset = %d, want 0", p.IdleCount())
+	}
+	if routeCoolingDown("kws2.wake-test.invalid") {
+		t.Fatal("routeHealth must be cleared on wake")
+	}
+	if directDialBlockedRecently("149.154.167.220") || cfEdgeIPBlockedRecently("104.21.1.1") || cdn203BlockedRecently("91.105.192.100") {
+		t.Fatal("failCaches must be cleared on wake")
+	}
+	if globalMediaCircuitBreaker.IsBlocked(2) {
+		t.Fatal("media circuit breaker must reset on wake")
+	}
+	if isDoHInCooldown() {
+		t.Fatal("DoH outage cooldown must reset on wake")
+	}
+	if _, ok := dohCache.Load("wake-test.invalid"); ok {
+		t.Fatal("DoH cache entries must clear on wake")
 	}
 }

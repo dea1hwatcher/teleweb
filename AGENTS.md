@@ -169,8 +169,8 @@ The following invariants prevent critical outages, memory death spirals, and sec
    Transparent ingress intercepts (`serveConn`) must validate MTProto Obfuscated2 transport headers via `decryptMTProtoInit`. Non-Telegram traffic (e.g. Google connectivity probes to `194.221.250.50`, raw TLS ClientHello, HTTP requests) must be rejected immediately without dialing WSS tunnels.
 8. **Cloudflare Error Code Preservation**:
    `cleanHTTPErrorBody` must preserve specific Cloudflare error codes (`Error 1015`, `Error 1027`, `Error 1101`) even when HTML `<title>` tags are present. `routeHTTPRejection` must classify codes 1015 and 1027 as `routeRejectRateLimit` to trigger exponential backoff rather than short forbidden cooldowns.
-9. **Russian Cloudflare PoP Avoidance**:
-   `isRussianPoP` identifies and avoids Cloudflare edge nodes located in Russia (`DME`, `LED`, `KJA`, `SVX`, `OVB`, `SVO`, `ROV`, `KZN`) to bypass domestic TSPU/DPI throttling and destination-based MTProto filtering.
+9. **Cloudflare PoP Telemetry Without False Penalty**:
+   `domainLastPoP` / `lastCFPoP` record `CF-Ray` PoP codes strictly as observability telemetry. Because domestic DPI/TSPU operates upstream of Cloudflare TLS termination, RU PoP codes (`DME`, `LED`, `SVO`, etc.) must NEVER automatically demote healthy domains, skip affinity caching, or evict live `WsPool` sockets; route quality is judged purely by real failures and RTT.
 10. **Zero-Allocation Hot Relays**:
     WebSocket frame masking must use 64-bit SIMD-friendly vector operations (`binary.NativeEndian.Uint64`). Buffer recycling must return raw pointers (`*[]byte`) to `sync.Pool` to prevent slice header heap allocations.
 
@@ -253,5 +253,6 @@ The GitHub Actions `release.yml` workflow automatically builds all platforms, ch
 | `upstream_flowseal` | `Flowseal/tg-ws-proxy` | Upstream Go implementation; reference for CF Worker protocols and routing. |
 | `upstream_spatiumstas`| `spatiumstas/tg-ws-proxy-go` | High-performance Go proxy reference; DoH concurrency and early-boot retries. |
 | `upstream_valnesfjord`| `valnesfjord/tg-ws-proxy-rs` | Rust reference; connection pooling and memory safety patterns. |
-| `upstream_mirrly` | `joycecurcirt539-dot/Mirrly-TG-Proxy` | Rust engine reference; scope-isolated rate limiting and PoP filtering. |
+| `upstream_mirrly` | `joycecurcirt539-dot/Mirrly-TG-Proxy` | Rust engine reference; scope-isolated rate limiting and PoP telemetry. |
+| `upstream_pvtarget` | `pvtarget-glitch/tg-ws-proxy-android` | Active Android APK fork of `amurcanov/tg-ws-proxy-android`; reference for `ChatResponseWatch`, background dial quota, chat/media isolation, and `MsgSplitter` experiments. |
 | `upstream_regstar` | `Regstar2/tg-ws-proxy-android` | **Completely separate legacy codebase** with v1.11.x tags. Do NOT cherry-pick from it or confuse its tags with TeleWEB releases. |
