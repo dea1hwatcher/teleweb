@@ -85,8 +85,9 @@ var (
 	dcDomainAffinityMu sync.RWMutex
 	dcDomainAffinity   = map[int]string{} // dc -> preferred working front domain
 	domainHealthMu     sync.RWMutex
-	domainHealth       = map[string]domainHealthEntry{} // base domain -> health and RTT stats
-	domainRankGen      atomic.Uint64
+	domainHealth       = map[string]domainHealthEntry{} // base domain -> scoped (chat/media) health and RTT stats
+	domainChatRankGen  atomic.Uint64
+	domainMediaRankGen atomic.Uint64
 	ioBufPool          = sync.Pool{
 		New: func() any {
 			b := make([]byte, 32*1024)
@@ -209,6 +210,15 @@ func (m *mediaCircuitBreaker) RecordResponsive(dc int) {
 			delete(m.states, dc)
 		}
 	}
+}
+
+func (m *mediaCircuitBreaker) Reset() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.states = make(map[int]mediaStallState)
 }
 
 type persistedRoute struct {
@@ -1310,7 +1320,7 @@ func readCFPriority() bool { return readFlag("cf-priority", false) }
 func writeCFPriority(v bool) error {
 	err := writeFlag("cf-priority", v)
 	if err == nil {
-		domainRankGen.Add(1)
+		bumpAllDomainRankGens()
 	}
 	return err
 }
@@ -1318,7 +1328,7 @@ func readCFBalance() bool { return readFlag("cf-balance", false) }
 func writeCFBalance(v bool) error {
 	err := writeFlag("cf-balance", v)
 	if err == nil {
-		domainRankGen.Add(1)
+		bumpAllDomainRankGens()
 	}
 	return err
 }
@@ -1341,7 +1351,7 @@ func writeCustomCFDomain(d string) error {
 	if d == "" {
 		_ = os.Remove(path("custom-cf-domain"))
 		invalidateCfgFileCache("custom-cf-domain")
-		domainRankGen.Add(1)
+		bumpAllDomainRankGens()
 		return nil
 	}
 	if !domainPattern.MatchString(d) || strings.HasSuffix(d, ".web.telegram.org") || d == "web.telegram.org" {
@@ -1350,7 +1360,7 @@ func writeCustomCFDomain(d string) error {
 	err := os.WriteFile(path("custom-cf-domain"), []byte(d+"\n"), 0600)
 	if err == nil {
 		invalidateCfgFileCache("custom-cf-domain")
-		domainRankGen.Add(1)
+		bumpAllDomainRankGens()
 	}
 	return err
 }
@@ -4623,6 +4633,7 @@ func serveOnPort(port int) {
 	}
 	logf("local proxy listening on %s:%d; %s; go=%s", listenHost4, defaultPort, procSummary(os.Getpid()), runtimeVersion())
 	writeStatus()
+	sleepWake := newSleepWakeDetector()
 	go func() {
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
@@ -4631,6 +4642,9 @@ func serveOnPort(port int) {
 			case <-workerCtx.Done():
 				return
 			case <-t.C:
+				if drift, woke := sleepWake.observe(time.Now(), sleepWakeDriftThreshold); woke {
+					resetTransientStateOnWake(fmt.Sprintf("sleep/doze wake (+%s)", drift.Round(time.Second)))
+				}
 				if redirectorSupported() && readEnabled() && !localRedirectorHealthy() {
 					logf("redirector: local redirector stopped unexpectedly; attempting restart")
 					_ = startRedirector()
@@ -5252,6 +5266,7 @@ func serveConn(c net.Conn, orig netip.AddrPort) {
 			if !isNeutralError(err) {
 				atomic.AddInt64(&failCnt, 1)
 				logf("DC%d (test=%t) media=%t WSS failed: %v; WSS-only, connection closed", dc, isTestDC, isMedia, err)
+				pauseBeforeFailedRouteClose(ctx)
 			}
 			return
 		}
@@ -5345,6 +5360,12 @@ func (fc *failCache) expireOlderThan(now time.Time) {
 			delete(fc.m, key)
 		}
 	}
+}
+
+func (fc *failCache) clear() {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	clear(fc.m)
 }
 
 // cdn203Fails covers CDN endpoints whose direct dial recently failed.
@@ -5481,7 +5502,7 @@ func handleCDN203(c net.Conn, orig netip.AddrPort, init []byte, id int64) {
 		if len(domains) > 0 {
 			resolver := systemDNSResolver()
 			start := int(atomic.AddUint64(&cfFrontSeq, 1) % uint64(len(domains)))
-			frontHosts := frontCandidatesForRace(203, domains, start, 2)
+			frontHosts := frontCandidatesForRaceForScope(203, true, domains, start, 2)
 			if len(frontHosts) > 0 {
 				var candList []dialCandidate
 				for _, host := range frontHosts {
@@ -5489,7 +5510,7 @@ func handleCDN203(c net.Conn, orig netip.AddrPort, init []byte, id int64) {
 					candList = append(candList, dialCandidate{
 						name: fmt.Sprintf("cf-domain (%s)", h),
 						dial: func(ctx context.Context) (*wsConn, error) {
-							return dialCFHost(ctx, resolver, h)
+							return dialCFHostForScope(ctx, resolver, h, true)
 						},
 					})
 				}
@@ -5686,10 +5707,12 @@ func pipeTCPToTCP(c, remote net.Conn, id int64, dc int, onFinish func(up, down i
 }
 
 var (
-	relayStallCloseNs   atomic.Int64
-	relayAnswerDueNs    atomic.Int64
-	relayGaveUpWithinNs atomic.Int64
-	mediaStallTimeoutNs atomic.Int64
+	relayStallCloseNs        atomic.Int64
+	relayAnswerDueNs         atomic.Int64
+	relayGaveUpWithinNs      atomic.Int64
+	mediaStallTimeoutNs      atomic.Int64
+	frontChatResponseDelayNs atomic.Int64
+	failedRouteCloseDelayNs  atomic.Int64
 )
 
 func init() {
@@ -5697,6 +5720,8 @@ func init() {
 	relayAnswerDueNs.Store(int64(150 * time.Millisecond))
 	relayGaveUpWithinNs.Store(int64(300 * time.Millisecond))
 	mediaStallTimeoutNs.Store(int64(mediaStallTimeout))
+	frontChatResponseDelayNs.Store(int64(25 * time.Second))
+	failedRouteCloseDelayNs.Store(int64(500 * time.Millisecond))
 }
 
 func getRelayStallClose() time.Duration {
@@ -5713,6 +5738,27 @@ func getMediaStallTimeout() time.Duration {
 
 func getRelayGaveUpWithin() time.Duration {
 	return time.Duration(relayGaveUpWithinNs.Load())
+}
+
+func getFrontChatResponseTimeout() time.Duration {
+	return time.Duration(frontChatResponseDelayNs.Load())
+}
+
+func getFailedRouteCloseDelay() time.Duration {
+	return time.Duration(failedRouteCloseDelayNs.Load())
+}
+
+func pauseBeforeFailedRouteClose(ctx context.Context) {
+	d := getFailedRouteCloseDelay()
+	if d <= 0 || ctx.Err() != nil {
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
 }
 
 func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia bool, targetIP string, guessedDC bool) {
@@ -5820,32 +5866,68 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 		}
 	}
 
-	if ws != nil && ws.isWorker && !isMedia {
-		go func() {
-			tick := stallClose / 8
-			if tick > time.Second {
-				tick = time.Second
-			}
-			if tick < 10*time.Millisecond {
-				tick = 10 * time.Millisecond
-			}
-			ticker := time.NewTicker(tick)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopIdle:
-					return
-				case <-ticker.C:
-					if stalled() {
-						logf("conn #%d DC%d: %s silent for >%v with %d B awaiting answer; cutting stalled relay",
-							id, dc, ws.host, stallClose, upSinceDown.Load())
-						reportStall()
-						closeBoth()
+	if !isMedia {
+		if ws != nil && ws.isWorker {
+			go func() {
+				tick := stallClose / 8
+				if tick > time.Second {
+					tick = time.Second
+				}
+				if tick < 10*time.Millisecond {
+					tick = 10 * time.Millisecond
+				}
+				ticker := time.NewTicker(tick)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopIdle:
 						return
+					case <-ticker.C:
+						if stalled() {
+							logf("conn #%d DC%d: %s silent for >%v with %d B awaiting answer; cutting stalled relay",
+								id, dc, ws.host, stallClose, upSinceDown.Load())
+							reportStall()
+							closeBoth()
+							return
+						}
 					}
 				}
-			}
-		}()
+			}()
+		} else if frontDur := getFrontChatResponseTimeout(); frontDur > 0 {
+			go func() {
+				tick := frontDur / 8
+				if tick > time.Second {
+					tick = time.Second
+				}
+				if tick < 10*time.Millisecond {
+					tick = 10 * time.Millisecond
+				}
+				ticker := time.NewTicker(tick)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopIdle:
+						return
+					case <-ticker.C:
+						pending := upSinceDown.Load()
+						sentAt := lastUp.Load()
+						if pending > 0 && sentAt > 0 && time.Since(time.Unix(0, sentAt)) >= frontDur && upSinceDown.Load() > 0 {
+							host := ""
+							if ws != nil {
+								host = ws.host
+							}
+							logf("conn #%d DC%d: front %s silent for >%v with %d B awaiting answer; cutting stalled relay",
+								id, dc, host, frontDur, pending)
+							if host != "" {
+								noteDomainFailureForScope(host, false)
+							}
+							closeBoth()
+							return
+						}
+					}
+				}
+			}()
+		}
 	}
 
 	if isMedia {
@@ -5882,6 +5964,7 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 						strikes, blockedFor := globalMediaCircuitBreaker.RecordStall(dc)
 						if host != "" {
 							parkFront(host, blockedFor, fmt.Sprintf("media relay stall strike %d", strikes), nil)
+							noteDomainFailureForScope(host, true)
 						}
 						closeBoth()
 						return
@@ -6892,24 +6975,51 @@ func setDCDomainAffinity(dc int, domain string) {
 	dcDomainAffinity[dc] = domain
 }
 
-// isRussianPoP reports whether the given Cloudflare Point of Presence (PoP)
-// code is located in Russia (e.g. DME = Moscow Domodedovo, LED = St. Petersburg
-// Pulkovo, KJA = Krasnoyarsk). Russian edges frequently face DPI/TSPU throttling
-// or domestic MTProto blocking on Telegram destinations.
-func isRussianPoP(pop string) bool {
-	switch strings.ToUpper(strings.TrimSpace(pop)) {
-	case "DME", "LED", "KJA", "SVX", "OVB", "SVO", "ROV", "KZN":
-		return true
-	default:
-		return false
-	}
-}
-
-type domainHealthEntry struct {
+type scopedDomainHealth struct {
 	failStreak int
 	lastFail   time.Time
 	lastWin    time.Time
 	ewmaRTT    time.Duration
+}
+
+func (s *scopedDomainHealth) latestTimestamp() time.Time {
+	ts := s.lastWin
+	if s.lastFail.After(ts) {
+		ts = s.lastFail
+	}
+	return ts
+}
+
+type domainHealthEntry struct {
+	chat  scopedDomainHealth
+	media scopedDomainHealth
+}
+
+func (e *domainHealthEntry) scope(isMedia bool) *scopedDomainHealth {
+	if isMedia {
+		return &e.media
+	}
+	return &e.chat
+}
+
+func (e domainHealthEntry) latestTimestamp() time.Time {
+	ts := e.chat.latestTimestamp()
+	if mts := e.media.latestTimestamp(); mts.After(ts) {
+		ts = mts
+	}
+	return ts
+}
+
+func domainRankGenPtr(isMedia bool) *atomic.Uint64 {
+	if isMedia {
+		return &domainMediaRankGen
+	}
+	return &domainChatRankGen
+}
+
+func bumpAllDomainRankGens() {
+	domainChatRankGen.Add(1)
+	domainMediaRankGen.Add(1)
 }
 
 const (
@@ -6917,7 +7027,7 @@ const (
 	domainDegradeThreshold = 2
 )
 
-var domainLastPoP sync.Map // map[string]string: domain -> CF PoP code
+var domainLastPoP sync.Map // map[string]string: domain -> CF PoP telemetry code
 
 func extractBaseDomain(host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
@@ -6946,10 +7056,7 @@ func capDomainHealthLocked() {
 		var oldestKey string
 		var oldest time.Time
 		for dom, st := range domainHealth {
-			ts := st.lastWin
-			if st.lastFail.After(ts) {
-				ts = st.lastFail
-			}
+			ts := st.latestTimestamp()
 			if oldestKey == "" || ts.Before(oldest) {
 				oldestKey, oldest = dom, ts
 			}
@@ -6961,14 +7068,15 @@ func capDomainHealthLocked() {
 	}
 }
 
-func noteDomainSuccess(host string, rtt time.Duration) {
+func noteDomainSuccessForScope(host string, isMedia bool, rtt time.Duration) {
 	domain := extractBaseDomain(host)
 	if domain == "" {
 		return
 	}
 	now := time.Now()
 	domainHealthMu.Lock()
-	st := domainHealth[domain]
+	entry := domainHealth[domain]
+	st := entry.scope(isMedia)
 	wasDegraded := st.failStreak >= domainDegradeThreshold
 	wasUnknown := st.lastWin.IsZero()
 	st.failStreak = 0
@@ -6980,82 +7088,88 @@ func noteDomainSuccess(host string, rtt time.Duration) {
 			st.ewmaRTT = (st.ewmaRTT*3 + rtt) / 4
 		}
 	}
-	domainHealth[domain] = st
+	domainHealth[domain] = entry
 	capDomainHealthLocked()
 	domainHealthMu.Unlock()
 	if wasDegraded || wasUnknown {
-		domainRankGen.Add(1)
+		domainRankGenPtr(isMedia).Add(1)
 	}
 }
 
-func noteDomainFailure(host string) {
+func noteDomainSuccess(host string, rtt time.Duration) {
+	noteDomainSuccessForScope(host, false, rtt)
+}
+
+func noteDomainFailureForScope(host string, isMedia bool) {
 	domain := extractBaseDomain(host)
 	if domain == "" {
 		return
 	}
 	now := time.Now()
 	domainHealthMu.Lock()
-	st := domainHealth[domain]
+	entry := domainHealth[domain]
+	st := entry.scope(isMedia)
 	if !st.lastFail.IsZero() && now.Sub(st.lastFail) > domainHealthDecay {
 		st.failStreak = 0
 	}
 	prev := st.failStreak
 	st.failStreak++
 	st.lastFail = now
-	domainHealth[domain] = st
+	domainHealth[domain] = entry
 	capDomainHealthLocked()
 	domainHealthMu.Unlock()
 	if prev < domainDegradeThreshold && st.failStreak >= domainDegradeThreshold {
-		domainRankGen.Add(1)
+		domainRankGenPtr(isMedia).Add(1)
 	}
 }
 
-func domainHealthRank(domain string, now time.Time) (tier int, ewmaRTT time.Duration, isRU bool) {
+func noteDomainFailure(host string) {
+	noteDomainFailureForScope(host, false)
+}
+
+func domainHealthRankForScope(domain string, isMedia bool, now time.Time) (tier int, ewmaRTT time.Duration) {
 	domain = extractBaseDomain(domain)
-	if pop, ok := domainLastPoP.Load(domain); ok {
-		if popStr, ok := pop.(string); ok && isRussianPoP(popStr) {
-			isRU = true
-		}
-	}
 	domainHealthMu.RLock()
-	st, ok := domainHealth[domain]
+	entry, ok := domainHealth[domain]
 	domainHealthMu.RUnlock()
 
 	failStreak := 0
+	var lastWin time.Time
 	if ok {
+		st := entry.scope(isMedia)
 		failStreak = st.failStreak
 		if failStreak > 0 && !st.lastFail.IsZero() && now.Sub(st.lastFail) > domainHealthDecay {
 			failStreak = 0
 		}
+		lastWin = st.lastWin
 		ewmaRTT = st.ewmaRTT
 	}
-	if isRU || failStreak >= domainDegradeThreshold {
-		return 2, ewmaRTT, isRU
+	if failStreak >= domainDegradeThreshold {
+		return 2, ewmaRTT
 	}
-	if failStreak == 0 && ok && !st.lastWin.IsZero() {
-		return 0, ewmaRTT, false
+	if failStreak == 0 && ok && !lastWin.IsZero() {
+		return 0, ewmaRTT
 	}
-	return 1, ewmaRTT, false
+	return 1, ewmaRTT
 }
 
-func domainIsDegraded(domain string) bool {
-	tier, _, isRU := domainHealthRank(domain, time.Now())
-	return tier >= 2 || isRU
+func domainIsDegradedForScope(domain string, isMedia bool) bool {
+	tier, _ := domainHealthRankForScope(domain, isMedia, time.Now())
+	return tier >= 2
 }
 
-func hasHealthyTierAExcluding(domain string) bool {
+func hasHealthyTierAExcludingForScope(domain string, isMedia bool) bool {
 	domain = extractBaseDomain(domain)
 	now := time.Now()
 	domainHealthMu.RLock()
 	defer domainHealthMu.RUnlock()
-	for d, st := range domainHealth {
-		if d == domain || st.failStreak > 0 || st.lastWin.IsZero() {
+	for d, entry := range domainHealth {
+		if d == domain {
 			continue
 		}
-		if pop, ok := domainLastPoP.Load(d); ok {
-			if popStr, ok := pop.(string); ok && isRussianPoP(popStr) {
-				continue
-			}
+		st := entry.scope(isMedia)
+		if st.failStreak > 0 || st.lastWin.IsZero() {
+			continue
 		}
 		if now.Sub(st.lastWin) <= 30*time.Minute {
 			return true
@@ -7068,7 +7182,7 @@ func clearDomainHealth() {
 	domainHealthMu.Lock()
 	clear(domainHealth)
 	domainHealthMu.Unlock()
-	domainRankGen.Add(1)
+	bumpAllDomainRankGens()
 }
 
 // clampFrontRetryWait bounds a parked-front pause by both the retry ceiling and
@@ -7088,10 +7202,16 @@ func clampFrontRetryWait(ctx context.Context, wait time.Duration) time.Duration 
 	return wait
 }
 
-// frontCandidatesForRace returns up to max usable fronts for the DC, prioritizing
-// verified non-RU healthy domains (Tier A sorted/rotated by RTT) while preserving
-// rotation across untested fronts and non-empty fallback when all routes park.
+// frontCandidatesForRace returns up to max usable fronts for the DC (chat scope),
+// prioritizing verified healthy domains while preserving rotation and non-empty fallback.
 func frontCandidatesForRace(dc int, domains []string, start, max int) []string {
+	return frontCandidatesForRaceForScope(dc, false, domains, start, max)
+}
+
+// frontCandidatesForRaceForScope returns up to max usable fronts for the DC and traffic
+// scope (chat vs media), prioritizing verified healthy domains (Tier A sorted/rotated
+// by RTT) while preserving rotation across untested fronts and non-empty fallback.
+func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, start, max int) []string {
 	if len(domains) == 0 || max <= 0 {
 		return nil
 	}
@@ -7103,11 +7223,11 @@ func frontCandidatesForRace(dc int, domains []string, start, max int) []string {
 	seen := map[string]bool{}
 
 	// If a preferred affinity domain exists in the active domain pool for this DC,
-	// try it first when healthy and non-RU.
+	// try it first when healthy in this scope.
 	if pref := getDCDomainAffinity(dc); pref != "" {
 		for _, d := range domains {
 			if d == pref {
-				tier, _, _ := domainHealthRank(pref, now)
+				tier, _ := domainHealthRankForScope(pref, isMedia, now)
 				host := frontHost(dc, pref)
 				if tier <= 1 && !routeCoolingDown(host) {
 					hosts = append(hosts, host)
@@ -7137,7 +7257,7 @@ func frontCandidatesForRace(dc int, domains []string, start, max int) []string {
 		if routeCoolingDown(host) {
 			continue
 		}
-		tier, rtt, _ := domainHealthRank(domain, now)
+		tier, rtt := domainHealthRankForScope(domain, isMedia, now)
 		switch tier {
 		case 0:
 			tierA = append(tierA, tierAItem{host: host, rtt: rtt, rotIdx: i})
@@ -7205,15 +7325,15 @@ func frontCandidatesForRace(dc int, domains []string, start, max int) []string {
 		hosts = append(hosts, h)
 	}
 
-	// When every front is parked, still return one candidate preferring non-RU
-	// and lowest tier / fastest RTT rather than collapsing to direct-only dials.
+	// When every front is parked, still return one candidate preferring lowest
+	// tier and fastest RTT rather than collapsing to direct-only dials.
 	if len(hosts) == 0 {
 		bestHost := frontHost(dc, domains[start%len(domains)])
 		bestTier := 3
 		bestRTT := time.Duration(0)
 		for i := 0; i < len(domains); i++ {
 			d := domains[(start+i)%len(domains)]
-			tier, rtt, _ := domainHealthRank(d, now)
+			tier, rtt := domainHealthRankForScope(d, isMedia, now)
 			if tier < bestTier || (tier == bestTier && rtt > 0 && (bestRTT == 0 || rtt < bestRTT)) {
 				bestTier = tier
 				bestRTT = rtt
@@ -7317,6 +7437,66 @@ func nextExhaustedRouteWait(dc int, isMedia, isTest, checkDirect bool) time.Dura
 	return wait
 }
 
+const sleepWakeDriftThreshold = 15 * time.Second
+
+type sleepWakeDetector struct {
+	prev time.Time
+}
+
+func newSleepWakeDetector() *sleepWakeDetector {
+	return &sleepWakeDetector{prev: time.Now()}
+}
+
+// observe computes wall-clock advance minus monotonic advance between samples.
+// On Linux/Android CLOCK_MONOTONIC pauses while suspended (Doze), whereas wall
+// time keeps advancing; positive drift beyond threshold detects wakeup.
+func (d *sleepWakeDetector) observe(now time.Time, threshold time.Duration) (drift time.Duration, woke bool) {
+	monoDelta := now.Sub(d.prev)
+	wallDelta := now.Round(0).Sub(d.prev.Round(0))
+	d.prev = now
+	return d.evaluateDeltas(wallDelta, monoDelta, threshold)
+}
+
+func (d *sleepWakeDetector) evaluateDeltas(wallDelta, monoDelta, threshold time.Duration) (time.Duration, bool) {
+	drift := wallDelta - monoDelta
+	return drift, drift > threshold
+}
+
+// resetTransientStateOnWake clears idle sockets and transient route/DNS/edge
+// backoff caches after suspend/Doze wakeup without altering persistent config.
+func resetTransientStateOnWake(reason string) {
+	if reason != "" {
+		logf("power: %s; resetting idle pools and transient cooldowns", reason)
+	}
+	resetDoHIdleConnections()
+	resetH2IdleConnections()
+	clearDoHCache()
+
+	routeHealthMu.Lock()
+	clear(routeHealth)
+	routeHealthMu.Unlock()
+
+	h2FailsMu.Lock()
+	clear(h2Fails)
+	h2FailsMu.Unlock()
+
+	directDialFails.clear()
+	cfEdgeIPFails.clear()
+	cdn203Fails.clear()
+	globalMediaCircuitBreaker.Reset()
+
+	workerStrikesMu.Lock()
+	clear(workerStrikes)
+	workerStrikesMu.Unlock()
+
+	clearDomainHealth()
+
+	if globalWsPool != nil {
+		globalWsPool.DiscardIdle()
+		globalWsPool.ResetAllBackoffs()
+	}
+}
+
 // sweepRouteCaches bounds the host-keyed health maps. Keys accumulate as the
 // hourly-updated Cloudflare domain list drifts, so stale entries must be
 // evicted or the maps grow without bound for the lifetime of the daemon.
@@ -7333,10 +7513,7 @@ func sweepRouteCaches() {
 
 	domainHealthMu.Lock()
 	for dom, st := range domainHealth {
-		ts := st.lastWin
-		if st.lastFail.After(ts) {
-			ts = st.lastFail
-		}
+		ts := st.latestTimestamp()
 		if now.Sub(ts) > time.Hour {
 			delete(domainHealth, dom)
 		}
@@ -7682,13 +7859,11 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 		// 2. DC1 special preferred host: kws1.pclead.co.uk
 		if dc == 1 && !cfBalance {
 			const preferredDC1Host = "kws1.pclead.co.uk"
-			pop, _ := domainLastPoP.Load("pclead.co.uk")
-			popStr, _ := pop.(string)
-			if !isRussianPoP(popStr) && !routeCoolingDown(preferredDC1Host) {
+			if !routeCoolingDown(preferredDC1Host) {
 				candDC1 := dialCandidate{
 					name: fmt.Sprintf("cf-preferred (%s)", preferredDC1Host),
 					dial: func(c context.Context) (*wsConn, error) {
-						return dialCFHost(c, resolver, preferredDC1Host)
+						return dialCFHostForScope(c, resolver, preferredDC1Host, isMedia)
 					},
 				}
 				candidates = append(candidates, candDC1)
@@ -7711,7 +7886,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 					candCached := dialCandidate{
 						name: fmt.Sprintf("cf-cached (%s)", h),
 						dial: func(c context.Context) (*wsConn, error) {
-							return dialCFHost(c, resolver, h)
+							return dialCFHostForScope(c, resolver, h, isMedia)
 						},
 					}
 					candidates = append(candidates, candCached)
@@ -7820,11 +7995,11 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 		domains := cfDomainsCached()
 		if len(domains) > 0 {
 			start := int(atomic.AddUint64(&cfFrontSeq, 1) % uint64(len(domains)))
-			for _, host := range frontCandidatesForRace(dc, domains, start, maxFrontsPerRace) {
+			for _, host := range frontCandidatesForRaceForScope(dc, isMedia, domains, start, maxFrontsPerRace) {
 				candDomain := dialCandidate{
 					name: fmt.Sprintf("cf-domain (%s)", host),
 					dial: func(c context.Context) (*wsConn, error) {
-						return dialCFHost(c, resolver, host)
+						return dialCFHostForScope(c, resolver, host, isMedia)
 					},
 				}
 				candidates = append(candidates, candDomain)
@@ -7878,15 +8053,11 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 			if end := strings.IndexByte(winningRoute[start:], ')'); end != -1 {
 				h := winningRoute[start+1 : start+end]
 				if !cfBalance && h != "" && !strings.HasPrefix(winningRoute, "cf-worker") {
-					if !isRussianPoP(ws.cfPoP) {
-						cfHostCache.Store(key, h)
-						saveRouteCache(key, h)
-						parts := strings.SplitN(h, ".", 2)
-						if len(parts) == 2 && parts[1] != "" {
-							setDCDomainAffinity(dc, parts[1])
-						}
-					} else {
-						logf("DC%d: front %s connected via RU PoP %s; avoiding affinity cache to prefer non-RU edges", dc, h, ws.cfPoP)
+					cfHostCache.Store(key, h)
+					saveRouteCache(key, h)
+					parts := strings.SplitN(h, ".", 2)
+					if len(parts) == 2 && parts[1] != "" && (!isMedia || getDCDomainAffinity(dc) == "") {
+						setDCDomainAffinity(dc, parts[1])
 					}
 				}
 			}
@@ -8042,15 +8213,38 @@ func noteRouteHTTPFailure(host string, err error) {
 	}
 }
 
-const maxConcurrentCFDials = 8
+const (
+	maxConcurrentCFDials = 8
+	maxBackgroundCFDials = 2
+)
 
-var cfDialSem = make(chan struct{}, maxConcurrentCFDials)
+var (
+	cfDialSem   = make(chan struct{}, maxConcurrentCFDials)
+	bgCFDialSem = make(chan struct{}, maxBackgroundCFDials)
+)
 
 func acquireCFDialSlot(ctx context.Context) (func(), error) {
+	bgAcquired := false
+	if isBackgroundDial(ctx) {
+		select {
+		case bgCFDialSem <- struct{}{}:
+			bgAcquired = true
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	select {
 	case cfDialSem <- struct{}{}:
-		return func() { <-cfDialSem }, nil
+		return func() {
+			<-cfDialSem
+			if bgAcquired {
+				<-bgCFDialSem
+			}
+		}, nil
 	case <-ctx.Done():
+		if bgAcquired {
+			<-bgCFDialSem
+		}
 		return nil, ctx.Err()
 	}
 }
@@ -8213,6 +8407,10 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 }
 
 func dialCFHost(ctx context.Context, resolver *net.Resolver, host string) (*wsConn, error) {
+	return dialCFHostForScope(ctx, resolver, host, false)
+}
+
+func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string, isMedia bool) (*wsConn, error) {
 	ips, err := resolveHostIPv4(ctx, resolver, host, 1500*time.Millisecond, 0)
 	if err != nil {
 		return nil, fmt.Errorf("DNS: %w", err)
@@ -8245,13 +8443,13 @@ func dialCFHost(ctx context.Context, resolver *net.Resolver, host string) (*wsCo
 	})
 	if err != nil {
 		if ctx.Err() == nil && !isLocalNetworkDownError(err) && routeHTTPRejection(strings.ToLower(err.Error())) != routeRejectServer {
-			noteDomainFailure(host)
+			noteDomainFailureForScope(host, isMedia)
 		}
 		return nil, err
 	}
 	clearRouteHealth(host)
 	touchTLSEvasionHost(hostKey)
-	noteDomainSuccess(host, time.Since(dialStart))
+	noteDomainSuccessForScope(host, isMedia, time.Since(dialStart))
 	if ws.cfPoP != "" {
 		noteDomainPoP(host, ws.cfPoP)
 	}
