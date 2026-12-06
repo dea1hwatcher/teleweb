@@ -1,3 +1,15 @@
+### Изменения в v0.2.11:
+
+- **Снятие штрафов за российские PoP Cloudflare и изоляция `chat`/`media` скоринга (`src/main.go`, `src/ws_pool.go`, `src/cf_h2.go`)**:
+  - Коды Cloudflare `CF-Ray` PoP (`domainLastPoP`, `lastCFPoP`) переведены в чистую телеметрию без пессимизации: здоровые домены на RU PoP (`DME`, `LED`, `SVO` и т.д.) больше не сбрасываются в `Tier C`, сохраняются в `cfHostCache`/`dcDomainAffinity` и не выбрасываются из `WsPool` и `selectH2MediaHost`.
+  - В `domainHealthEntry` введён раздельный скоринг `chat` и `media` с независимыми счётчиками поколений `domainChatRankGen`/`domainMediaRankGen`: сбои и `media relay stall` больше не понижают домены для чат-соединений и не выселяют живые чат-сокеты из `WsPool`.
+- **Устойчивость при пробуждении, квота пула и защита чатов (`src/main.go`, `src/doh.go`, `upstream_pvtarget`, `v3rtexx`)**:
+  - В `acquireCFDialSlot` добавлена выделенная квота фона `bgCFDialSem` (`2` из `8` слотов `cfDialSem`), чтобы прогрев `WsPool.Refill` не вытеснял живые клиентские диалы.
+  - Для не-Worker чат-сессий в `pipeWSTunnel` добавлен консервативный `25s` response-watchdog (`frontChatResponseDelayNs`) и отменяемая пауза `500ms` (`pauseBeforeFailedRouteClose`) при тотальном отказе маршрутов против tight-loop реконнектов клиента.
+  - В 5-секундный тикер демона встроен детектор пробуждения после сна / Android Doze (`sleepWakeDetector`, порог дрифта `> 15s`) со сбросом простаивающих сокетов и временных кэшей отказов (`resetTransientStateOnWake`, `clearDoHCache`).
+- **Документация и тесты (`AGENTS.md`, `MEMORY.md`, `src/main_test.go`)**:
+  - Обновлены `AGENTS.md` (телеметрия PoP в §5.9, добавлен `upstream_pvtarget` в §8) и `MEMORY.md`; добавлены детерминированные и `-race` тесты на все механизмы `v0.2.11`.
+
 ### Изменения в v0.2.10:
 
 - **Ранжирование CF-доменов и синхронизация `WsPool` (`src/main.go`, `src/ws_pool.go`)**:
