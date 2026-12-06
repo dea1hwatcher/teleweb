@@ -41,7 +41,7 @@ Go-демон `tgws`, прозрачно заворачивающий MTProto-т
 
 ### Дополнительные remote'ы (не наши релизы)
 
-`upstream_flowseal`, `upstream_mirrly`, `upstream_regstar`,
+`upstream_flowseal`, `upstream_mirrly`, `upstream_pvtarget`, `upstream_regstar`,
 `upstream_spatiumstas`, `upstream_valnesfjord` — **чужие кодовые базы** со
 своими тегами (вплоть до v2.7.0 в локальном пространстве тегов). Не путать с
 нашими `v0.1.x`/`v0.2.x`, не черри-пикать без явной задачи.
