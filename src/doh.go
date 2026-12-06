@@ -140,6 +140,14 @@ func resetDoHIdleConnections() {
 	}
 }
 
+func clearDoHCache() {
+	dohCache.Range(func(key, _ any) bool {
+		dohCache.Delete(key)
+		return true
+	})
+	resetDoHOutage()
+}
+
 func readDoHEnabled() bool         { return readFlag("doh_enabled", true) }
 func writeDoHEnabled(v bool) error { return writeFlag("doh_enabled", v) }
 
@@ -179,6 +187,11 @@ var (
 	dohOutageUntil atomic.Int64
 	dohLastProbe   atomic.Int64
 )
+
+func resetDoHOutage() {
+	dohOutageUntil.Store(0)
+	dohLastProbe.Store(0)
+}
 
 const (
 	dohOutageCooldownDuration = 30 * time.Second

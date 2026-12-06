@@ -117,7 +117,7 @@ func (p *WsPool) ResetAllBackoffs() {
 		}
 		return true
 	})
-	domainRankGen.Add(1)
+	bumpAllDomainRankGens()
 }
 
 func isPoolConnAlive(c net.Conn) bool {
@@ -170,7 +170,7 @@ func (p *WsPool) Get(dc int, isMedia bool, isTest bool) *wsConn {
 				continue
 			}
 			if !entry.ws.isWorker && entry.domain != "" {
-				if domainIsDegraded(entry.domain) || (entry.rankGen != domainRankGen.Load() && hasHealthyTierAExcluding(entry.domain)) {
+				if domainIsDegradedForScope(entry.domain, isMedia) || (entry.rankGen != domainRankGenPtr(isMedia).Load() && hasHealthyTierAExcludingForScope(entry.domain, isMedia)) {
 					_ = entry.ws.Close()
 					continue
 				}
@@ -258,7 +258,7 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 				ws:        ws,
 				createdAt: time.Now(),
 				domain:    extractBaseDomain(ws.host),
-				rankGen:   domainRankGen.Load(),
+				rankGen:   domainRankGenPtr(isMedia).Load(),
 			}
 			select {
 			case q <- entry:

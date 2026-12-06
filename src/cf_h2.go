@@ -389,8 +389,8 @@ func dispatchH2PostInternal(h2InFlight chan struct{}, bridgeCtx context.Context,
 }
 
 // selectH2MediaHost picks the highest-priority Cloudflare domain for H2 media
-// bridging while respecting shared routeHealth parks, Russian PoP avoidance,
-// per-DC domain affinity, and H2-specific preflight failures.
+// bridging while respecting shared routeHealth parks, per-DC domain affinity,
+// media domain health, and H2-specific preflight failures.
 func selectH2MediaHost(dc int, domains []string, now time.Time) string {
 	if len(domains) == 0 {
 		return ""
@@ -399,7 +399,7 @@ func selectH2MediaHost(dc int, domains []string, now time.Time) string {
 	if len(domains) > 1 {
 		start = int(atomic.AddUint64(&cfFrontSeq, 1) % uint64(len(domains)))
 	}
-	hosts := frontCandidatesForRace(dc, domains, start, len(domains))
+	hosts := frontCandidatesForRaceForScope(dc, true, domains, start, len(domains))
 	h2FailsMu.RLock()
 	defer h2FailsMu.RUnlock()
 	for _, h := range hosts {
@@ -420,7 +420,7 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 		return false
 	}
 
-	// 1. Pick candidate host for DC honoring affinity, RU PoP avoidance, routeHealth, and h2Fails
+	// 1. Pick candidate host for DC honoring affinity, routeHealth, media domain score, and h2Fails
 	now := time.Now()
 	selectedHost := selectH2MediaHost(dc, cfDomainsCached(), now)
 	if selectedHost == "" {
