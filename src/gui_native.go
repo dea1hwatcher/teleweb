@@ -106,6 +106,7 @@ type guiState struct {
 	swH2Media           widget.Bool
 	swForceTestDC       widget.Bool
 	swDC203             widget.Bool
+	swZoneSNI           widget.Bool
 
 	edCustomDomain widget.Editor
 	edCustomWorker widget.Editor
@@ -290,6 +291,7 @@ func (st *guiState) refresh() {
 		st.swH2Media.Value = s.H2MediaEnabled
 		st.swForceTestDC.Value = s.ForceTestDC
 		st.swDC203.Value = s.DC203DirectTCP
+		st.swZoneSNI.Value = s.ZoneSNI
 		// widget.Editor is not thread-safe: the poll goroutine must never
 		// call SetText while the UI thread is in Layout. Queue the strings
 		// and apply them in handleGuiEvents, which holds st.mu on the UI
@@ -421,6 +423,7 @@ func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
 		h2m := st.swH2Media.Value
 		tdc := st.swForceTestDC.Value
 		dc203 := st.swDC203.Value
+		zsni := st.swZoneSNI.Value
 		cDom := strings.TrimSpace(st.edCustomDomain.Text())
 		cWork := strings.TrimSpace(st.edCustomWorker.Text())
 		dcOvr := strings.TrimSpace(st.edDCOverrides.Text())
@@ -439,6 +442,7 @@ func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
 				H2MediaEnabled: &h2m,
 				ForceTestDC:    &tdc,
 				DC203DirectTCP: &dc203,
+				ZoneSNI:        &zsni,
 				CustomCFDomain: &cDom,
 				CustomCFWorker: &cWork,
 				DCOverrides:    &dcOvr,
@@ -1325,6 +1329,10 @@ func renderRoutingPage(st *guiState, gtx layout.Context, th *material.Theme) lay
 			func(gtx layout.Context) layout.Dimensions { return layout.Spacer{Height: unit.Dp(6)}.Layout(gtx) },
 			func(gtx layout.Context) layout.Dimensions {
 				return renderSettingsSwitchCard(gtx, th, &st.swDC203, "Прямой TCP-путь для CDN203", "Прямой маршрут без WSS для CDN-кэша медиафайлов")
+			},
+			func(gtx layout.Context) layout.Dimensions { return layout.Spacer{Height: unit.Dp(6)}.Layout(gtx) },
+			func(gtx layout.Context) layout.Dimensions {
+				return renderSettingsSwitchCard(gtx, th, &st.swZoneSNI, "Скрывать префикс kws в SNI (Zone SNI)", "Использовать корневой домен фронта в TLS SNI (Host остаётся полным)")
 			},
 			// Section 2 Header
 			func(gtx layout.Context) layout.Dimensions {
