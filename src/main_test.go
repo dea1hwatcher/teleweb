@@ -1297,6 +1297,7 @@ func TestFlagStorageDefaultsAndValues(t *testing.T) {
 		{"doh_enabled", true, readDoHEnabled, writeDoHEnabled},
 		{"h2_media_enabled", false, readH2MediaEnabled, writeH2MediaEnabled},
 		{"dc203_direct_tcp", true, readDC203DirectTCP, writeDC203DirectTCP},
+		{"zone_sni", true, readZoneSNI, writeZoneSNI},
 	}
 	for _, flag := range flags {
 		t.Run(flag.name, func(t *testing.T) {
@@ -8634,5 +8635,963 @@ func TestSleepWakeDetector_AndResetTransientState(t *testing.T) {
 	}
 	if _, ok := dohCache.Load("wake-test.invalid"); ok {
 		t.Fatal("DoH cache entries must clear on wake")
+	}
+}
+
+func readMaskedClientWSFrame(r *bufio.Reader) (byte, []byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	op := hdr[0] & 0x0f
+	if hdr[1]&0x80 == 0 {
+		return 0, nil, fmt.Errorf("expected masked client WS frame")
+	}
+	n := uint64(hdr[1] & 0x7f)
+	switch n {
+	case 126:
+		var ext [2]byte
+		if _, err := io.ReadFull(r, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		n = uint64(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(r, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		n = binary.BigEndian.Uint64(ext[:])
+	}
+	var mask [4]byte
+	if _, err := io.ReadFull(r, mask[:]); err != nil {
+		return 0, nil, err
+	}
+	payload := make([]byte, n)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return 0, nil, err
+	}
+	for i := range payload {
+		payload[i] ^= mask[i%4]
+	}
+	return op, payload, nil
+}
+
+func writeUnmaskedServerWSFrame(w io.Writer, opcode byte, payload []byte) error {
+	var hdr [2]byte
+	hdr[0] = 0x80 | (opcode & 0x0f)
+	if len(payload) < 126 {
+		hdr[1] = byte(len(payload))
+		if _, err := w.Write(hdr[:]); err != nil {
+			return err
+		}
+	} else {
+		hdr[1] = 126
+		var ext [2]byte
+		binary.BigEndian.PutUint16(ext[:], uint16(len(payload)))
+		if _, err := w.Write(hdr[:]); err != nil {
+			return err
+		}
+		if _, err := w.Write(ext[:]); err != nil {
+			return err
+		}
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+func sendTwoEncryptedIntermediatePkts(t *testing.T, clientConn net.Conn, init []byte) {
+	t.Helper()
+	block, err := aes.NewCipher(init[8:40])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctr := cipher.NewCTR(block, init[40:56])
+	ctr.XORKeyStream(make([]byte, 64), make([]byte, 64))
+
+	for seq := 0; seq < 2; seq++ {
+		pkt := make([]byte, 12)
+		binary.LittleEndian.PutUint32(pkt[0:4], 8)
+		binary.LittleEndian.PutUint32(pkt[4:8], uint32(0x11110000+seq))
+		enc := make([]byte, len(pkt))
+		ctr.XORKeyStream(enc, pkt)
+		if _, err := clientConn.Write(enc); err != nil {
+			t.Fatalf("client write pkt %d: %v", seq, err)
+		}
+	}
+}
+
+func TestPipeWSTunnel_WSCloseOp8BeforeReply_LogsAndDegradesFront(t *testing.T) {
+	host := "kws2.wsclose-test.invalid"
+	domain := extractBaseDomain(host)
+	key := routeKey(2, false)
+
+	routeHealthMu.Lock()
+	delete(routeHealth, host)
+	routeHealthMu.Unlock()
+	defer func() {
+		routeHealthMu.Lock()
+		delete(routeHealth, host)
+		routeHealthMu.Unlock()
+	}()
+
+	domainHealthMu.Lock()
+	delete(domainHealth, domain)
+	domainHealthMu.Unlock()
+	defer func() {
+		domainHealthMu.Lock()
+		delete(domainHealth, domain)
+		domainHealthMu.Unlock()
+	}()
+
+	oldCached, hadCached := cfHostCache.Load(key)
+	cfHostCache.Store(key, host)
+	defer func() {
+		if hadCached {
+			cfHostCache.Store(key, oldCached)
+		} else {
+			cfHostCache.Delete(key)
+		}
+	}()
+
+	oldFrontTimeout := time.Duration(frontChatResponseDelayNs.Load())
+	setFrontChatResponseTimeout(5 * time.Second)
+	defer setFrontChatResponseTimeout(oldFrontTimeout)
+
+	clientConn, proxyClient := net.Pipe()
+	defer clientConn.Close()
+	defer proxyClient.Close()
+
+	serverConn, proxyServer := net.Pipe()
+	defer serverConn.Close()
+	defer proxyServer.Close()
+
+	init := makeObfuscatedInit(t, 2, 0xEEEEEEEE)
+	ws := &wsConn{conn: proxyServer, r: bufio.NewReader(proxyServer), host: host, isWorker: false}
+
+	tunnelDone := make(chan struct{})
+	go func() {
+		defer close(tunnelDone)
+		pipeWSTunnel(proxyClient, ws, init, 9101, 2, false, "149.154.167.220", false)
+	}()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		sr := bufio.NewReader(serverConn)
+		// First WS frame coalesces 64B init + pkt0; second frame delivers pkt1.
+		for i := 0; i < 2; i++ {
+			if _, _, err := readMaskedClientWSFrame(sr); err != nil {
+				serverErr <- err
+				return
+			}
+		}
+		var closePayload [8]byte
+		binary.BigEndian.PutUint16(closePayload[:2], 1008)
+		copy(closePayload[2:], "policy")
+		serverErr <- writeUnmaskedServerWSFrame(serverConn, 8, closePayload[:])
+	}()
+
+	sendTwoEncryptedIntermediatePkts(t, clientConn, init)
+
+	var tmp [16]byte
+	if n, err := clientConn.Read(tmp[:]); n != 0 || err == nil {
+		t.Fatalf("expected clean EOF with 0 downstream bytes, got n=%d err=%v", n, err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("mock WS server failed: %v", err)
+	}
+	<-tunnelDone
+
+	if _, ok := cfHostCache.Load(key); ok {
+		t.Fatalf("expected cfHostCache entry %q to be evicted on zero-reply WS close", key)
+	}
+	domainHealthMu.RLock()
+	st, hasSt := domainHealth[domain]
+	domainHealthMu.RUnlock()
+	if !hasSt || st.chat.failStreak < 1 {
+		t.Fatalf("expected failStreak >= 1 for %s after zero-reply op=8 close, got has=%t %+v", domain, hasSt, st)
+	}
+}
+
+func TestPipeWSTunnel_ClientAbortZeroDown_DegradesFront(t *testing.T) {
+	runCase := func(t *testing.T, sendPayload bool) (evicted bool, streak int) {
+		host := "kws2.client-abort-test.invalid"
+		domain := extractBaseDomain(host)
+		key := routeKey(2, false)
+
+		routeHealthMu.Lock()
+		delete(routeHealth, host)
+		routeHealthMu.Unlock()
+		defer func() {
+			routeHealthMu.Lock()
+			delete(routeHealth, host)
+			routeHealthMu.Unlock()
+		}()
+
+		domainHealthMu.Lock()
+		delete(domainHealth, domain)
+		domainHealthMu.Unlock()
+		defer func() {
+			domainHealthMu.Lock()
+			delete(domainHealth, domain)
+			domainHealthMu.Unlock()
+		}()
+
+		oldCached, hadCached := cfHostCache.Load(key)
+		cfHostCache.Store(key, host)
+		defer func() {
+			if hadCached {
+				cfHostCache.Store(key, oldCached)
+			} else {
+				cfHostCache.Delete(key)
+			}
+		}()
+
+		oldAbortAge := getSilentClientAbortMinAge()
+		setSilentClientAbortMinAge(20 * time.Millisecond)
+		defer setSilentClientAbortMinAge(oldAbortAge)
+
+		oldFrontTimeout := time.Duration(frontChatResponseDelayNs.Load())
+		setFrontChatResponseTimeout(5 * time.Second)
+		defer setFrontChatResponseTimeout(oldFrontTimeout)
+
+		clientConn, proxyClient := net.Pipe()
+		defer clientConn.Close()
+		defer proxyClient.Close()
+
+		serverConn, proxyServer := net.Pipe()
+		defer serverConn.Close()
+		defer proxyServer.Close()
+
+		init := makeObfuscatedInit(t, 2, 0xEEEEEEEE)
+		ws := &wsConn{conn: proxyServer, r: bufio.NewReader(proxyServer), host: host, isWorker: false}
+
+		framesWanted := 0
+		if sendPayload {
+			framesWanted = 2
+		}
+		framesSeen := make(chan error, 1)
+		go func() {
+			sr := bufio.NewReader(serverConn)
+			for i := 0; i < framesWanted; i++ {
+				if _, _, err := readMaskedClientWSFrame(sr); err != nil {
+					framesSeen <- err
+					return
+				}
+			}
+			framesSeen <- nil
+			var buf [256]byte
+			for {
+				if _, err := serverConn.Read(buf[:]); err != nil {
+					return
+				}
+			}
+		}()
+
+		tunnelDone := make(chan struct{})
+		go func() {
+			defer close(tunnelDone)
+			pipeWSTunnel(proxyClient, ws, init, 9102, 2, false, "149.154.167.220", false)
+		}()
+
+		if sendPayload {
+			sendTwoEncryptedIntermediatePkts(t, clientConn, init)
+		}
+		if err := <-framesSeen; err != nil {
+			t.Fatalf("server drain failed: %v", err)
+		}
+
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 35*time.Millisecond)
+		<-waitCtx.Done()
+		waitCancel()
+
+		_ = clientConn.Close()
+		<-tunnelDone
+
+		_, stillCached := cfHostCache.Load(key)
+		domainHealthMu.RLock()
+		if st, hasSt := domainHealth[domain]; hasSt {
+			streak = st.chat.failStreak
+		}
+		domainHealthMu.RUnlock()
+		return !stillCached, streak
+	}
+
+	t.Run("SilentUpstreamAfterUploadDegrades", func(t *testing.T) {
+		evicted, streak := runCase(t, true)
+		if !evicted {
+			t.Fatal("expected cfHostCache eviction on silent zero-down client abort")
+		}
+		if streak < 1 {
+			t.Fatalf("expected domain failStreak >= 1 on silent zero-down client abort, got %d", streak)
+		}
+	})
+
+	t.Run("IdleZeroUpDoesNotPenalize", func(t *testing.T) {
+		evicted, streak := runCase(t, false)
+		if evicted {
+			t.Fatal("idle zero-up close must not evict cfHostCache")
+		}
+		if streak != 0 {
+			t.Fatalf("idle zero-up close must not penalize domain, got failStreak=%d", streak)
+		}
+	})
+}
+
+func TestPipeWSTunnel_EncryptedMinus444AndMinus404(t *testing.T) {
+	oldDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer func() {
+		persistLearnedDCWG.Wait()
+		setBaseDir(oldDir)
+	}()
+
+	encryptS2C := func(t *testing.T, init, plain []byte) []byte {
+		t.Helper()
+		s2c, err := newMTProtoServerDecryptStream(init)
+		if err != nil {
+			t.Fatalf("newMTProtoServerDecryptStream: %v", err)
+		}
+		enc := make([]byte, len(plain))
+		s2c.XORKeyStream(enc, plain)
+		return enc
+	}
+
+	t.Run("Abridged_EncryptedMinus444_RemapsSiblingDC", func(t *testing.T) {
+		targetIP := "149.154.167.44"
+		learnedDCs.Delete(targetIP)
+		defer func() {
+			persistLearnedDCWG.Wait()
+			learnedDCs.Delete(targetIP)
+		}()
+
+		clientConn, proxyClient := net.Pipe()
+		defer clientConn.Close()
+		defer proxyClient.Close()
+
+		serverConn, proxyServer := net.Pipe()
+		defer serverConn.Close()
+		defer proxyServer.Close()
+
+		init := makeObfuscatedInit(t, 2, 0xEFEFEFEF)
+		ws := &wsConn{conn: proxyServer, r: bufio.NewReader(proxyServer), host: "kws2.abridged-444.invalid"}
+
+		// Abridged 5-byte error: [0x01, int32(-444)] encrypted with s2c CTR stream.
+		var plainErr [5]byte
+		plainErr[0] = 1
+		binary.LittleEndian.PutUint32(plainErr[1:5], uint32(^uint32(444)+1))
+		encFrame := encryptS2C(t, init, plainErr[:])
+
+		go func() {
+			buf := make([]byte, 1024)
+			for {
+				if _, err := serverConn.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+
+		tunnelDone := make(chan struct{})
+		go func() {
+			defer close(tunnelDone)
+			pipeWSTunnel(proxyClient, ws, init, 9103, 2, false, targetIP, true)
+		}()
+
+		serverErr := make(chan error, 1)
+		go func() {
+			serverErr <- writeUnmaskedServerWSFrame(serverConn, 2, encFrame)
+		}()
+
+		var buf [16]byte
+		if n, err := clientConn.Read(buf[:]); n != 0 || err == nil {
+			t.Fatalf("encrypted -444 must be suppressed from client, got n=%d err=%v", n, err)
+		}
+		if err := <-serverErr; err != nil {
+			t.Fatalf("mock server write failed: %v", err)
+		}
+		<-tunnelDone
+
+		wantDC := siblingDC(2)
+		gotDC, _, ok := lookupLearnedDC(targetIP)
+		if !ok || gotDC != wantDC {
+			t.Fatalf("lookupLearnedDC(%s) = (%d, %t), want (%d, true)", targetIP, gotDC, ok, wantDC)
+		}
+	})
+
+	t.Run("PaddedIntermediate_EncryptedMinus404_Suppressed", func(t *testing.T) {
+		clientConn, proxyClient := net.Pipe()
+		defer clientConn.Close()
+		defer proxyClient.Close()
+
+		serverConn, proxyServer := net.Pipe()
+		defer serverConn.Close()
+		defer proxyServer.Close()
+
+		init := makeObfuscatedInit(t, 2, 0xDDDDDDDD)
+		ws := &wsConn{conn: proxyServer, r: bufio.NewReader(proxyServer), host: "kws2.padded-404.invalid"}
+
+		// PaddedIntermediate 10-byte frame: len=6 (4 + 2 padding), code=-404, pad=0xaa,0xbb.
+		var plainErr [10]byte
+		binary.LittleEndian.PutUint32(plainErr[0:4], 6)
+		binary.LittleEndian.PutUint32(plainErr[4:8], uint32(^uint32(404)+1))
+		plainErr[8], plainErr[9] = 0xaa, 0xbb
+		encFrame := encryptS2C(t, init, plainErr[:])
+
+		go func() {
+			buf := make([]byte, 1024)
+			for {
+				if _, err := serverConn.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+
+		tunnelDone := make(chan struct{})
+		go func() {
+			defer close(tunnelDone)
+			pipeWSTunnel(proxyClient, ws, init, 9104, 2, false, "149.154.167.100", false)
+		}()
+
+		serverErr := make(chan error, 1)
+		go func() {
+			serverErr <- writeUnmaskedServerWSFrame(serverConn, 2, encFrame)
+		}()
+
+		var buf [16]byte
+		if n, err := clientConn.Read(buf[:]); n != 0 || err == nil {
+			t.Fatalf("encrypted -404 must be suppressed from client, got n=%d err=%v", n, err)
+		}
+		if err := <-serverErr; err != nil {
+			t.Fatalf("mock server write failed: %v", err)
+		}
+		<-tunnelDone
+	})
+}
+
+func TestNoteEarlyRemoteClose_LargeUploadZeroMeaningfulDown(t *testing.T) {
+	hosts := []string{
+		"kws2.early-large-up-down5.invalid",
+		"kws2.early-large-up-wsclose.invalid",
+		"kws2.normal-traffic.invalid",
+		"kws2.graceful-wsclose.invalid",
+	}
+	cleanup := func() {
+		routeHealthMu.Lock()
+		for _, h := range hosts {
+			delete(routeHealth, h)
+		}
+		routeHealthMu.Unlock()
+	}
+	cleanup()
+	defer cleanup()
+
+	// Real log cases: up=7244, down=5 (io.EOF) and up=10529, down=0 (ws close 1000).
+	noteEarlyRemoteClose("2:false:early-1", hosts[0], io.EOF, 5*time.Second, 7244, 5)
+	noteEarlyRemoteClose("2:false:early-1", hosts[0], io.EOF, 5*time.Second, 7244, 5)
+	if !routeCoolingDown(hosts[0]) {
+		t.Fatal("up=7244 down=5 early EOF twice must cool route")
+	}
+
+	wsClose1000 := errors.New("ws close 1000 (bye)")
+	noteEarlyRemoteClose("2:false:early-2", hosts[1], wsClose1000, 4*time.Second, 10529, 0)
+	noteEarlyRemoteClose("2:false:early-2", hosts[1], wsClose1000, 4*time.Second, 10529, 0)
+	if !routeCoolingDown(hosts[1]) {
+		t.Fatal("up=10529 down=0 early WS close 1000 twice must cool route")
+	}
+
+	// Healthy traffic above threshold (down > 64 and up+down > 4096) must not cool down.
+	noteEarlyRemoteClose("2:false:healthy", hosts[2], io.EOF, 5*time.Second, 5000, 5000)
+	noteEarlyRemoteClose("2:false:healthy", hosts[2], io.EOF, 5*time.Second, 5000, 5000)
+	if routeCoolingDown(hosts[2]) {
+		t.Fatal("normal traffic (>4096 bytes with >64 downstream) must not cool route")
+	}
+
+	// Graceful WS 1000 close after >64 downstream bytes must not cool down.
+	noteEarlyRemoteClose("2:false:graceful", hosts[3], wsClose1000, 5*time.Second, 100, 200)
+	noteEarlyRemoteClose("2:false:graceful", hosts[3], wsClose1000, 5*time.Second, 100, 200)
+	if routeCoolingDown(hosts[3]) {
+		t.Fatal("graceful ws close 1000 with >64 downstream must not cool route")
+	}
+}
+
+func TestH2Preflight_OutageCooldownAndHalfOpenRecovery(t *testing.T) {
+	resetH2OutageState()
+	defer resetH2OutageState()
+
+	now := time.Now()
+	netErr := errors.New("dial tcp timeout")
+
+	// context.Canceled must not contribute to the outage counter.
+	for i := 0; i < 6; i++ {
+		allowed, rel := tryAcquireH2PreflightSlot(now)
+		if !allowed {
+			t.Fatalf("iteration %d: unexpected block before outage", i)
+		}
+		rel(context.Canceled)
+	}
+
+	// h2OutageThreshold consecutive transport failures pause subsequent preflights.
+	for i := 0; i < h2OutageThreshold; i++ {
+		allowed, rel := tryAcquireH2PreflightSlot(now)
+		if !allowed {
+			t.Fatalf("attempt %d/%d should be allowed before outage threshold", i+1, h2OutageThreshold)
+		}
+		rel(netErr)
+	}
+
+	if allowed, _ := tryAcquireH2PreflightSlot(now.Add(10 * time.Second)); allowed {
+		t.Fatal("preflight must be paused inside h2OutageCooldown")
+	}
+
+	// After cooldown elapses, strictly one half-open probe is permitted while in-flight.
+	afterCooldown := now.Add(h2OutageCooldown + time.Second)
+	probeAllowed, releaseProbe := tryAcquireH2PreflightSlot(afterCooldown)
+	if !probeAllowed {
+		t.Fatal("expected half-open probe to be allowed after cooldown")
+	}
+	if concurrentAllowed, _ := tryAcquireH2PreflightSlot(afterCooldown); concurrentAllowed {
+		t.Fatal("concurrent caller must not bypass in-flight half-open probe")
+	}
+
+	// Successful probe clears outage state cleanly.
+	releaseProbe(nil)
+	if allowed, rel := tryAcquireH2PreflightSlot(afterCooldown); !allowed {
+		t.Fatal("expected outage to clear after successful half-open probe")
+	} else {
+		rel(nil)
+	}
+
+	// Verify resetH2IdleConnections clears active pause too.
+	for i := 0; i < h2OutageThreshold; i++ {
+		allowed, rel := tryAcquireH2PreflightSlot(now)
+		if !allowed {
+			t.Fatalf("re-arm %d rejected unexpectedly", i)
+		}
+		rel(netErr)
+	}
+	if allowed, _ := tryAcquireH2PreflightSlot(now.Add(time.Second)); allowed {
+		t.Fatal("expected outage to re-arm")
+	}
+	resetH2IdleConnections()
+	if allowed, rel := tryAcquireH2PreflightSlot(now.Add(time.Second)); !allowed {
+		t.Fatal("resetH2IdleConnections must clear active H2 outage pause")
+	} else {
+		rel(nil)
+	}
+}
+
+func TestDialH2Target_UsesDoHAndOrdersEdgeIPs(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	const testHost = "h2-edge-doh-unit.invalid"
+	dohCache.Delete(testHost)
+	defer dohCache.Delete(testHost)
+	cfEdgeIPFails.clear()
+	defer cfEdgeIPFails.clear()
+
+	storeDoHCache(testHost, dohCacheEntry{
+		ips:     []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		expires: time.Now().Add(time.Minute),
+	})
+	cfEdgeIPMarkFail("127.0.0.1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := dialH2Target(ctx, "tcp", net.JoinHostPort(testHost, port), "127.0.0.1")
+	if err != nil {
+		t.Fatalf("dialH2Target failed via DoH cache: %v", err)
+	}
+	_ = conn.Close()
+
+	if cfEdgeIPBlockedRecently("127.0.0.1") {
+		t.Fatal("dialH2Target should clear 127.0.0.1 cooldown via cfEdgeIPMarkReachable")
+	}
+}
+
+func TestTLSHandshakeForHost_ZoneSNIFlagAndFallback(t *testing.T) {
+	oldDir := getBaseDir()
+	tmp := t.TempDir()
+	setBaseDir(tmp)
+	invalidateCfgFileCache("zone_sni")
+	apexSNIUnsupported.clear()
+	defer func() {
+		apexSNIUnsupported.clear()
+		invalidateCfgFileCache("zone_sni")
+		setBaseDir(oldDir)
+	}()
+
+	// Default zone_sni=true strips kwsN. for CF fronts while keeping strict verification ON.
+	sni, skip := tlsHandshakeForHost("kws2.pclead.co.uk", true)
+	if sni != "pclead.co.uk" || skip {
+		t.Fatalf("default CF front SNI = (%q, %t), want (pclead.co.uk, false)", sni, skip)
+	}
+	if sni2, skip2 := tlsHandshakeForHost("kws2-1.notelega.co.uk", true); sni2 != "notelega.co.uk" || skip2 {
+		t.Fatalf("kws2-1 front SNI = (%q, %t), want (notelega.co.uk, false)", sni2, skip2)
+	}
+
+	// Direct Telegram relays never use zone SNI stripping even when honorFrontingSNI=true.
+	if got := frontApexSNI("kws2.web.telegram.org"); got != "" {
+		t.Fatalf("frontApexSNI must ignore direct relay host, got %q", got)
+	}
+	if sniDir, skipDir := tlsHandshakeForHost("kws2.web.telegram.org", false); sniDir != "kws2.web.telegram.org" || skipDir {
+		t.Fatalf("direct relay SNI = (%q, %t), want (kws2.web.telegram.org, false)", sniDir, skipDir)
+	}
+
+	// Marking apex unsupported falls back cleanly to full host SNI without disabling verification.
+	apexSNIUnsupported.markFail("pclead.co.uk")
+	if sniFB, skipFB := tlsHandshakeForHost("kws2.pclead.co.uk", true); sniFB != "kws2.pclead.co.uk" || skipFB {
+		t.Fatalf("apex fallback SNI = (%q, %t), want (kws2.pclead.co.uk, false)", sniFB, skipFB)
+	}
+	apexSNIUnsupported.clear()
+
+	// Disabling zone_sni preserves full host SNI.
+	if err := writeZoneSNI(false); err != nil {
+		t.Fatalf("writeZoneSNI(false): %v", err)
+	}
+	if sniOff, skipOff := tlsHandshakeForHost("kws2.pclead.co.uk", true); sniOff != "kws2.pclead.co.uk" || skipOff {
+		t.Fatalf("disabled zone_sni = (%q, %t), want (kws2.pclead.co.uk, false)", sniOff, skipOff)
+	}
+
+	// Explicit fronting-sni file takes highest precedence and keeps peer-chain verify mode.
+	_ = writeZoneSNI(true)
+	if err := os.WriteFile(filepath.Join(tmp, "fronting-sni"), []byte("sprinthost.ru\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if sniCustom, skipCustom := tlsHandshakeForHost("kws2.pclead.co.uk", true); sniCustom != "sprinthost.ru" || !skipCustom {
+		t.Fatalf("custom fronting-sni = (%q, %t), want (sprinthost.ru, true)", sniCustom, skipCustom)
+	}
+}
+
+func TestDialEdgeWSAttempts_ApexSNICertErrorTriggersFullHostRetry(t *testing.T) {
+	oldDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	invalidateCfgFileCache("zone_sni")
+	apexSNIUnsupported.clear()
+	clearCFEdgeHealth()
+	isolateTLSEvasionEnv(t)
+	defer func() {
+		clearCFEdgeHealth()
+		apexSNIUnsupported.clear()
+		invalidateCfgFileCache("zone_sni")
+		setBaseDir(oldDir)
+	}()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "kws2.apex-fallback.test"},
+		DNSNames:     []string{"kws2.apex-fallback.test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := utls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var seenSNIs []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				srv := utls.Server(c, &utls.Config{
+					GetConfigForClient: func(info *utls.ClientHelloInfo) (*utls.Config, error) {
+						mu.Lock()
+						seenSNIs = append(seenSNIs, info.ServerName)
+						mu.Unlock()
+						return &utls.Config{
+							Certificates: []utls.Certificate{cert},
+							NextProtos:   []string{"http/1.1"},
+						}, nil
+					},
+				})
+				_ = srv.Handshake()
+			}(raw)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _, _ = dialEdgeWSAttempts(ctx, edgeDialConfig{
+		ips:            []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		port:           port,
+		hostKey:        "apex-fallback.test",
+		attemptTimeout: time.Second,
+		dialTimeout:    time.Second,
+		trackEdgeIP:    true,
+		connectWS: func(attemptCtx context.Context, raw net.Conn, helloID utls.ClientHelloID) (*wsConn, error) {
+			return finishTelegramWS(attemptCtx, raw, "kws2.apex-fallback.test", helloID)
+		},
+	})
+	_ = ln.Close()
+	<-done
+
+	mu.Lock()
+	gotSNIs := append([]string(nil), seenSNIs...)
+	mu.Unlock()
+	if len(gotSNIs) < 2 || gotSNIs[0] != "apex-fallback.test" || gotSNIs[1] != "kws2.apex-fallback.test" {
+		t.Fatalf("expected apex SNI then full-host SNI retry, saw %v", gotSNIs)
+	}
+	if !apexSNIUnsupported.blockedRecently("apex-fallback.test") {
+		t.Fatal("expected apex-fallback.test to be marked in apexSNIUnsupported")
+	}
+}
+
+func TestWebsocketUpgrade_503KeepAliveReuse(t *testing.T) {
+	t.Run("ReusesSameConnAfterKeepAlive503", func(t *testing.T) {
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+		defer serverConn.Close()
+
+		serverErr := make(chan error, 1)
+		go func() {
+			sr := bufio.NewReader(serverConn)
+			for attempt := 0; attempt < 3; attempt++ {
+				req, err := http.ReadRequest(sr)
+				if err != nil {
+					serverErr <- err
+					return
+				}
+				_ = req.Body.Close()
+				if attempt < 2 {
+					_, err = io.WriteString(serverConn, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy")
+				} else {
+					key := req.Header.Get("Sec-WebSocket-Key")
+					acc := base64.StdEncoding.EncodeToString(sha1Sum([]byte(key + wsGUID)))
+					_, err = io.WriteString(serverConn, fmt.Sprintf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", acc))
+				}
+				if err != nil {
+					serverErr <- err
+					return
+				}
+			}
+			serverErr <- nil
+		}()
+
+		r := bufio.NewReaderSize(clientConn, 32*1024)
+		var ws *wsConn
+		for i := 0; i < 3; i++ {
+			got, canReuse, err := websocketUpgradePathWithReader(clientConn, r, "kws2.pclead.co.uk", "/apiws", i < 2)
+			if i < 2 {
+				if err == nil || !canReuse {
+					t.Fatalf("attempt %d: expected reusable 503 error, got ws=%v canReuse=%t err=%v", i, got, canReuse, err)
+				}
+			} else {
+				if err != nil || got == nil {
+					t.Fatalf("attempt 3: expected 101 success on reused conn, got err=%v", err)
+				}
+				ws = got
+			}
+		}
+		if ws.host != "kws2.pclead.co.uk" {
+			t.Fatalf("ws.host = %q, want kws2.pclead.co.uk", ws.host)
+		}
+		if err := <-serverErr; err != nil {
+			t.Fatalf("server failed: %v", err)
+		}
+	})
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"ConnectionClose503NotReusable", "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 4\r\n\r\nbusy"},
+		{"CF1015In503NotReusable", "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 16\r\n\r\nerror code: 1015"},
+		{"429NotReusable", "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 9\r\n\r\nrate limit"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			defer serverConn.Close()
+			go func() {
+				sr := bufio.NewReader(serverConn)
+				if req, err := http.ReadRequest(sr); err == nil {
+					_ = req.Body.Close()
+					_, _ = io.WriteString(serverConn, tc.raw)
+				}
+			}()
+			r := bufio.NewReaderSize(clientConn, 32*1024)
+			_, canReuse, err := websocketUpgradePathWithReader(clientConn, r, "kws2.pclead.co.uk", "/apiws", true)
+			if err == nil || canReuse {
+				t.Fatalf("expected non-reusable error, got canReuse=%t err=%v", canReuse, err)
+			}
+		})
+	}
+}
+
+func TestDomainHealth_SustainedProofVsHandshake101(t *testing.T) {
+	const host = "kws2.proof-test.invalid"
+	domain := extractBaseDomain(host)
+
+	domainHealthMu.Lock()
+	delete(domainHealth, domain)
+	domainHealthMu.Unlock()
+	defer func() {
+		domainHealthMu.Lock()
+		delete(domainHealth, domain)
+		domainHealthMu.Unlock()
+	}()
+
+	// Degrade media scope twice.
+	noteDomainFailureForScope(host, true)
+	noteDomainFailureForScope(host, true)
+	if !domainIsDegradedForScope(domain, true) {
+		t.Fatal("expected media domain to be degraded after 2 failures")
+	}
+
+	// HTTP 101 handshake updates RTT only; it must not clear media failStreak.
+	noteDomainDialRTTForScope(host, true, 50*time.Millisecond)
+	domainHealthMu.RLock()
+	stAfter101 := domainHealth[domain].media
+	domainHealthMu.RUnlock()
+	if stAfter101.ewmaRTT != 50*time.Millisecond || stAfter101.failStreak != 2 {
+		t.Fatalf("after 101 handshake: got %+v, want ewma=50ms failStreak=2", stAfter101)
+	}
+
+	runStream := func(sendBytes int) {
+		clientConn, proxyClient := net.Pipe()
+		defer clientConn.Close()
+		defer proxyClient.Close()
+		serverConn, proxyServer := net.Pipe()
+		defer serverConn.Close()
+		defer proxyServer.Close()
+
+		init := makeObfuscatedInit(t, -2, 0xEEEEEEEE)
+		ws := &wsConn{conn: proxyServer, r: bufio.NewReader(proxyServer), host: host, isWorker: false}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pipeWSTunnel(proxyClient, ws, init, 9105, 2, true, "149.154.167.220", false)
+		}()
+		go func() {
+			buf := make([]byte, 1024)
+			for {
+				if _, err := serverConn.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+		payload := make([]byte, 1024)
+		go func() {
+			for rem := sendBytes; rem > 0; {
+				chunk := len(payload)
+				if rem < chunk {
+					chunk = rem
+				}
+				hdr := []byte{0x82, 126, byte(chunk >> 8), byte(chunk)}
+				if chunk < 126 {
+					hdr = []byte{0x82, byte(chunk)}
+				}
+				if _, err := serverConn.Write(hdr); err != nil {
+					return
+				}
+				if _, err := serverConn.Write(payload[:chunk]); err != nil {
+					return
+				}
+				rem -= chunk
+			}
+			_ = writeUnmaskedServerWSFrame(serverConn, 8, []byte{0x03, 0xe8})
+		}()
+		got := 0
+		rb := make([]byte, 4096)
+		for got < sendBytes {
+			n, err := clientConn.Read(rb)
+			got += n
+			if err != nil {
+				break
+			}
+		}
+		if got != sendBytes {
+			t.Fatalf("client received %d bytes, want %d", got, sendBytes)
+		}
+		_ = clientConn.Close()
+		<-done
+	}
+
+	// Below directProofBytes (1 KiB) keeps media domain degraded.
+	runStream(1024)
+	if !domainIsDegradedForScope(domain, true) {
+		t.Fatal("1 KiB media reply must not clear degraded failStreak")
+	}
+
+	// Sustained delivery >= directProofBytes (32 KiB) clears failStreak.
+	runStream(int(directProofBytes))
+	if domainIsDegradedForScope(domain, true) {
+		t.Fatal("sustained 32 KiB media delivery must clear degraded failStreak")
+	}
+}
+
+func TestOrderCFEdgeIPs_PrefixDeprioritizationAndDot99AndPool70s(t *testing.T) {
+	clearCFEdgeHealth()
+	defer clearCFEdgeHealth()
+
+	cfEdgeIPMarkFail("104.21.1.1")
+	cfEdgeIPMarkFail("104.21.2.2")
+	if !cfEdgePrefixBlockedRecently("104.21.9.9") {
+		t.Fatal("expected 104.21 prefix to be deprioritized after 2 failures")
+	}
+
+	ips := []netip.Addr{
+		netip.MustParseAddr("104.21.9.9"),
+		netip.MustParseAddr("172.67.1.1"),
+	}
+	ordered := orderCFEdgeIPs(ips)
+	if len(ordered) != 2 || ordered[0] != netip.MustParseAddr("172.67.1.1") || ordered[1] != netip.MustParseAddr("104.21.9.9") {
+		t.Fatalf("orderCFEdgeIPs = %v, want [172.67.1.1 104.21.9.9]", ordered)
+	}
+
+	cfEdgeIPMarkReachable("104.21.9.9")
+	if cfEdgePrefixBlockedRecently("104.21.1.1") {
+		t.Fatal("expected reachable 104.21 IP to clear prefix penalty")
+	}
+	if !anyCFTCPWinRecently(30 * time.Second) {
+		t.Fatal("expected anyCFTCPWinRecently(30s) to report true after reachable mark")
+	}
+
+	has99 := func(list []string) bool {
+		for _, ip := range list {
+			if ip == "149.154.167.99" {
+				return true
+			}
+		}
+		return false
+	}
+	if !has99(dcSpecs[2].candidates) || !has99(dcSpecs[4].candidates) {
+		t.Fatalf("dcSpecs[2]/[4] must include 149.154.167.99: dc2=%v dc4=%v", dcSpecs[2].candidates, dcSpecs[4].candidates)
+	}
+	if wsPoolMaxAge != 70*time.Second {
+		t.Fatalf("wsPoolMaxAge = %v, want 70s", wsPoolMaxAge)
 	}
 }

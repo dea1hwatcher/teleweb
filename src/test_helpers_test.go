@@ -43,6 +43,10 @@ func setFailedRouteCloseDelay(d time.Duration) {
 	failedRouteCloseDelayNs.Store(int64(d))
 }
 
+func setSilentClientAbortMinAge(d time.Duration) {
+	silentClientAbortMinAgeNs.Store(int64(d))
+}
+
 func prepareUTLSForHTTP1(conn *utls.UConn) error {
 	return prepareUTLSForHTTP1WithProfile(conn, tlsSplitNone)
 }
