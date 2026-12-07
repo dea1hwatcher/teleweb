@@ -7,24 +7,35 @@ import (
 	"crypto/cipher"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
+const (
+	h2OutageThreshold = 4
+	h2OutageCooldown  = 60 * time.Second
+)
+
 var (
-	h2ClientsMu sync.RWMutex
-	h2Clients   = make(map[string]*http.Client)
-	h2LastUsed  = make(map[string]time.Time)
-	h2FailsMu   sync.RWMutex
-	h2Fails     = make(map[string]time.Time)
-	h2SuccessMu sync.RWMutex
-	h2Success   = make(map[string]time.Time)
+	h2ClientsMu            sync.RWMutex
+	h2Clients              = make(map[string]*http.Client)
+	h2LastUsed             = make(map[string]time.Time)
+	h2FailsMu              sync.RWMutex
+	h2Fails                = make(map[string]time.Time)
+	h2SuccessMu            sync.RWMutex
+	h2Success              = make(map[string]time.Time)
+	h2OutageMu             sync.Mutex
+	h2ConsecPreflightFails int
+	h2OutageUntil          time.Time
+	h2OutageProbeInFlight  bool
 )
 
 func readH2MediaEnabled() bool         { return readFlag("h2_media_enabled", false) }
@@ -60,11 +71,7 @@ func getH2Client(host string) *http.Client {
 
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := trackedDial(ctx, network, addr, 5*time.Second)
-			if err != nil {
-				return nil, err
-			}
-			return wrapStdTLSConn(conn, host), nil
+			return dialH2Target(ctx, network, addr, host)
 		},
 		TLSClientConfig: &tls.Config{
 			ServerName: host,
@@ -91,7 +98,106 @@ func getH2Client(host string) *http.Client {
 	return c
 }
 
+func dialH2Target(ctx context.Context, network, addr, serverHost string) (net.Conn, error) {
+	dialHost, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		conn, dialErr := trackedDial(ctx, network, addr, 5*time.Second)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		return wrapStdTLSConn(conn, serverHost), nil
+	}
+	cleanHost := strings.TrimSuffix(strings.TrimSpace(dialHost), ".")
+	if _, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
+		conn, dialErr := trackedDial(ctx, network, addr, 3*time.Second)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		return wrapStdTLSConn(conn, serverHost), nil
+	}
+	ips, _ := resolveHostIPv4(ctx, nil, cleanHost, 1200*time.Millisecond, 1200*time.Millisecond)
+	ordered := orderCFEdgeIPs(ips)
+	if len(ordered) == 0 {
+		conn, dialErr := trackedDial(ctx, network, addr, 3*time.Second)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		return wrapStdTLSConn(conn, serverHost), nil
+	}
+	if len(ordered) > 4 {
+		ordered = ordered[:4]
+	}
+	var lastErr error
+	for _, ip := range ordered {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		ipStr := ip.String()
+		target := net.JoinHostPort(ipStr, port)
+		conn, dialErr := trackedDial(ctx, network, target, 1200*time.Millisecond)
+		if dialErr != nil {
+			lastErr = dialErr
+			cfEdgeIPMarkFail(ipStr)
+			continue
+		}
+		cfEdgeIPMarkReachable(ipStr)
+		return wrapStdTLSConn(conn, serverHost), nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no reachable edge IP for %s", cleanHost)
+	}
+	return nil, lastErr
+}
+
+func resetH2OutageState() {
+	h2OutageMu.Lock()
+	h2ConsecPreflightFails = 0
+	h2OutageUntil = time.Time{}
+	h2OutageProbeInFlight = false
+	h2OutageMu.Unlock()
+}
+
+func tryAcquireH2PreflightSlot(now time.Time) (bool, func(error)) {
+	h2OutageMu.Lock()
+	defer h2OutageMu.Unlock()
+	if !h2OutageUntil.IsZero() {
+		if now.Before(h2OutageUntil) || h2OutageProbeInFlight {
+			return false, nil
+		}
+		h2OutageProbeInFlight = true
+		return true, func(outcome error) {
+			h2OutageMu.Lock()
+			defer h2OutageMu.Unlock()
+			h2OutageProbeInFlight = false
+			if outcome == nil {
+				h2ConsecPreflightFails = 0
+				h2OutageUntil = time.Time{}
+			} else if !errors.Is(outcome, context.Canceled) {
+				h2OutageUntil = time.Now().Add(h2OutageCooldown)
+			}
+		}
+	}
+	return true, func(outcome error) {
+		h2OutageMu.Lock()
+		defer h2OutageMu.Unlock()
+		if outcome == nil {
+			h2ConsecPreflightFails = 0
+			h2OutageUntil = time.Time{}
+			return
+		}
+		if errors.Is(outcome, context.Canceled) {
+			return
+		}
+		h2ConsecPreflightFails++
+		if h2ConsecPreflightFails >= h2OutageThreshold && h2OutageUntil.IsZero() {
+			h2OutageUntil = time.Now().Add(h2OutageCooldown)
+			logf("H2 media bridge: pausing preflight checks for %s after %d consecutive transport failures", h2OutageCooldown, h2ConsecPreflightFails)
+		}
+	}
+}
+
 func resetH2IdleConnections() {
+	resetH2OutageState()
 	h2ClientsMu.Lock()
 	defer h2ClientsMu.Unlock()
 	for h, c := range h2Clients {
@@ -436,16 +542,25 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 	h2SuccessMu.RUnlock()
 
 	if !preflightCached || now.After(validUntil) {
-		preflightCtx, preCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		headReq, err := http.NewRequestWithContext(preflightCtx, http.MethodHead, apiURL, nil)
-		if err != nil {
-			preCancel()
+		allowed, releaseOutageSlot := tryAcquireH2PreflightSlot(now)
+		if !allowed {
 			return false
 		}
+		headReq, err := http.NewRequest(http.MethodHead, apiURL, nil)
+		if err != nil {
+			releaseOutageSlot(context.Canceled)
+			return false
+		}
+		preflightCtx, preCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		headReq = headReq.WithContext(preflightCtx)
 		headReq.Header.Set("User-Agent", "Mozilla/5.0")
 		headResp, err := client.Do(headReq)
 		preCancel() // release context timer immediately after request completes
+		releaseOutageSlot(err)
 		if err != nil {
+			if kind := classifyTLSHandshakeErr(err); kind != tlsFailNone {
+				escalateTLSEvasion(tlsEvasionHostKey(selectedHost, false), kind)
+			}
 			markH2HostFail(selectedHost)
 			logf("H2 media bridge: %s preflight HEAD failed: %v; falling back to WSS", selectedHost, err)
 			return false
@@ -458,6 +573,7 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 			logf("H2 media bridge: %s does not support HTTP/2 POST /api (proto=%s, status=%d); falling back to WSS", selectedHost, headResp.Proto, headResp.StatusCode)
 			return false
 		}
+		touchTLSEvasionHost(tlsEvasionHostKey(selectedHost, false))
 		h2SuccessMu.Lock()
 		h2Success[selectedHost] = time.Now().Add(5 * time.Minute)
 		h2SuccessMu.Unlock()

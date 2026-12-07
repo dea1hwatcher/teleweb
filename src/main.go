@@ -413,6 +413,7 @@ type Status struct {
 	ForceTestDC       bool           `json:"forceTestDc"`
 	H2MediaEnabled    bool           `json:"h2MediaEnabled"`
 	DC203DirectTCP    bool           `json:"dc203DirectTcp"`
+	ZoneSNI           bool           `json:"zoneSni"`
 	TLSEvasion        string         `json:"tlsEvasion"`
 	Redirector        bool           `json:"redirector"`
 	IsAndroid         bool           `json:"isAndroid"`
@@ -455,6 +456,7 @@ type apiRequest struct {
 	ForceTestDC    *bool   `json:"forceTestDc,omitempty"`
 	H2MediaEnabled *bool   `json:"h2MediaEnabled,omitempty"`
 	DC203DirectTCP *bool   `json:"dc203DirectTcp,omitempty"`
+	ZoneSNI        *bool   `json:"zoneSni,omitempty"`
 	TLSEvasion     *string `json:"tlsEvasion,omitempty"`
 	StealthMode    *string `json:"stealthMode,omitempty"`
 }
@@ -1270,6 +1272,19 @@ func doHEnabledCached() bool {
 
 func dc203DirectTCPCached() bool {
 	return cachedFileRead("dc203_direct_tcp", func() any { return readDC203DirectTCP() }).(bool)
+}
+
+func zoneSNICached() bool {
+	return cachedFileRead("zone_sni", func() any { return readZoneSNI() }).(bool)
+}
+
+func readZoneSNI() bool { return readFlag("zone_sni", true) }
+func writeZoneSNI(v bool) error {
+	err := writeFlag("zone_sni", v)
+	if err == nil && globalWsPool != nil {
+		globalWsPool.DiscardIdle()
+	}
+	return err
 }
 
 func cfDomainsCached() []string {
@@ -3969,6 +3984,7 @@ func buildStatus(apps []App) Status {
 		ForceTestDC:    readForceTestDC(),
 		H2MediaEnabled: readH2MediaEnabled(),
 		DC203DirectTCP: readDC203DirectTCP(),
+		ZoneSNI:        readZoneSNI(),
 		TLSEvasion:     readTLSEvasionMode(),
 		Redirector:     localRedirectorHealthy(),
 		IsAndroid:      isAndroidRuntime(),
@@ -4200,6 +4216,11 @@ func executeAPICommand(q apiRequest) (any, error) {
 		}
 		if q.DC203DirectTCP != nil {
 			if err := writeDC203DirectTCP(*q.DC203DirectTCP); err != nil {
+				return nil, err
+			}
+		}
+		if q.ZoneSNI != nil {
+			if err := writeZoneSNI(*q.ZoneSNI); err != nil {
 				return nil, err
 			}
 		}
@@ -5407,38 +5428,121 @@ func directDialMarkFail(ipStr string) { directDialFails.markFail(ipStr) }
 func directDialMarkReachable(ipStr string) { directDialFails.markReachable(ipStr) }
 
 // cfEdgeIPFails covers Cloudflare edge Anycast IPs whose dial recently failed.
+const cfPrefixFailThreshold = 2
+
 var (
-	cfEdgeIPFails = newFailCache(90 * time.Second)
-	cfIPRotation  atomic.Uint64
+	cfEdgeIPFails       = newFailCache(90 * time.Second)
+	cfEdgePrefixFails   = newFailCache(2 * time.Minute)
+	cfPrefixHitsMu      sync.Mutex
+	cfPrefixFailStrikes = map[string]int{}
+	cfIPRotation        atomic.Uint64
+	lastAnyCFTCPWin     atomic.Int64 // unix nano of latest successful CF edge TCP connect
 )
 
-func cfEdgeIPBlockedRecently(ipStr string) bool { return cfEdgeIPFails.blockedRecently(ipStr) }
-func cfEdgeIPMarkFail(ipStr string)             { cfEdgeIPFails.markFail(ipStr) }
-func cfEdgeIPMarkReachable(ipStr string)        { cfEdgeIPFails.markReachable(ipStr) }
+func ipPrefix16Key(ipStr string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil {
+		return ""
+	}
+	addr = addr.Unmap()
+	if !addr.Is4() {
+		return ""
+	}
+	b := addr.As4()
+	return fmt.Sprintf("%d.%d", b[0], b[1])
+}
 
-// orderCFEdgeIPs partitions IPs into healthy vs cooling-down, rotating healthy IPs to spread load.
+func recordAnyCFTCPWin() {
+	lastAnyCFTCPWin.Store(time.Now().UnixNano())
+}
+
+func anyCFTCPWinRecently(window time.Duration) bool {
+	ts := lastAnyCFTCPWin.Load()
+	return ts > 0 && time.Since(time.Unix(0, ts)) < window
+}
+
+func cfEdgeIPBlockedRecently(ipStr string) bool { return cfEdgeIPFails.blockedRecently(ipStr) }
+
+func cfEdgePrefixBlockedRecently(ipStr string) bool {
+	if p := ipPrefix16Key(ipStr); p != "" {
+		return cfEdgePrefixFails.blockedRecently(p)
+	}
+	return false
+}
+
+func cfEdgeIPMarkFail(ipStr string) {
+	cfEdgeIPFails.markFail(ipStr)
+	if p := ipPrefix16Key(ipStr); p != "" {
+		cfPrefixHitsMu.Lock()
+		if len(cfPrefixFailStrikes) >= routeHealthCap {
+			clear(cfPrefixFailStrikes)
+		}
+		cfPrefixFailStrikes[p]++
+		tripped := cfPrefixFailStrikes[p] >= cfPrefixFailThreshold
+		cfPrefixHitsMu.Unlock()
+		if tripped {
+			cfEdgePrefixFails.markFail(p)
+		}
+	}
+}
+
+func cfEdgeIPMarkReachable(ipStr string) {
+	cfEdgeIPFails.markReachable(ipStr)
+	recordAnyCFTCPWin()
+	if p := ipPrefix16Key(ipStr); p != "" {
+		cfPrefixHitsMu.Lock()
+		delete(cfPrefixFailStrikes, p)
+		cfPrefixHitsMu.Unlock()
+		cfEdgePrefixFails.markReachable(p)
+	}
+}
+
+func clearCFEdgeHealth() {
+	cfEdgeIPFails.clear()
+	cfEdgePrefixFails.clear()
+	cfPrefixHitsMu.Lock()
+	clear(cfPrefixFailStrikes)
+	cfPrefixHitsMu.Unlock()
+	lastAnyCFTCPWin.Store(0)
+}
+
+// orderCFEdgeIPs partitions IPs into healthy (/32 + /16), prefix-degraded (/16),
+// and cooling-down (/32), rotating healthy IPs to spread load without ever
+// dropping any address.
 func orderCFEdgeIPs(ips []netip.Addr) []netip.Addr {
 	ips = filterIPv4Addrs(ips)
 	if len(ips) <= 1 {
 		return ips
 	}
-	var healthy, cooling []netip.Addr
+	var healthy, prefixDegraded, cooling []netip.Addr
 	for _, ip := range ips {
-		if cfEdgeIPBlockedRecently(ip.String()) {
+		ipStr := ip.String()
+		if cfEdgeIPBlockedRecently(ipStr) {
 			cooling = append(cooling, ip)
+		} else if cfEdgePrefixBlockedRecently(ipStr) {
+			prefixDegraded = append(prefixDegraded, ip)
 		} else {
 			healthy = append(healthy, ip)
 		}
 	}
-	if len(healthy) > 1 {
-		start := int(cfIPRotation.Add(1) % uint64(len(healthy)))
-		rotated := make([]netip.Addr, len(healthy))
-		for i := range healthy {
-			rotated[i] = healthy[(start+i)%len(healthy)]
+	rotate := func(list []netip.Addr) []netip.Addr {
+		if len(list) <= 1 {
+			return list
 		}
-		healthy = rotated
+		start := int(cfIPRotation.Add(1) % uint64(len(list)))
+		out := make([]netip.Addr, len(list))
+		for i := range list {
+			out[i] = list[(start+i)%len(list)]
+		}
+		return out
 	}
-	return append(healthy, cooling...)
+	healthy = rotate(healthy)
+	prefixDegraded = rotate(prefixDegraded)
+	out := make([]netip.Addr, 0, len(ips))
+	out = append(out, healthy...)
+	out = append(out, prefixDegraded...)
+	out = append(out, cooling...)
+	return out
 }
 
 // directProofBytes is the minimum amount of payload that must be transferred
@@ -5707,12 +5811,13 @@ func pipeTCPToTCP(c, remote net.Conn, id int64, dc int, onFinish func(up, down i
 }
 
 var (
-	relayStallCloseNs        atomic.Int64
-	relayAnswerDueNs         atomic.Int64
-	relayGaveUpWithinNs      atomic.Int64
-	mediaStallTimeoutNs      atomic.Int64
-	frontChatResponseDelayNs atomic.Int64
-	failedRouteCloseDelayNs  atomic.Int64
+	relayStallCloseNs         atomic.Int64
+	relayAnswerDueNs          atomic.Int64
+	relayGaveUpWithinNs       atomic.Int64
+	mediaStallTimeoutNs       atomic.Int64
+	frontChatResponseDelayNs  atomic.Int64
+	failedRouteCloseDelayNs   atomic.Int64
+	silentClientAbortMinAgeNs atomic.Int64
 )
 
 func init() {
@@ -5720,8 +5825,118 @@ func init() {
 	relayAnswerDueNs.Store(int64(150 * time.Millisecond))
 	relayGaveUpWithinNs.Store(int64(300 * time.Millisecond))
 	mediaStallTimeoutNs.Store(int64(mediaStallTimeout))
-	frontChatResponseDelayNs.Store(int64(25 * time.Second))
+	frontChatResponseDelayNs.Store(int64(15 * time.Second))
 	failedRouteCloseDelayNs.Store(int64(500 * time.Millisecond))
+	silentClientAbortMinAgeNs.Store(int64(3 * time.Second))
+}
+
+func getSilentClientAbortMinAge() time.Duration {
+	if ns := silentClientAbortMinAgeNs.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return 3 * time.Second
+}
+
+// newMTProtoServerDecryptStream derives the AES-256-CTR decrypt stream for
+// server->client payloads from a client 64-byte Obfuscated2 init header.
+func newMTProtoServerDecryptStream(init []byte) (cipher.Stream, error) {
+	if len(init) < 56 {
+		return nil, fmt.Errorf("mtproto init too short: %d", len(init))
+	}
+	var rev [48]byte
+	for i := 0; i < len(rev); i++ {
+		rev[i] = init[55-i]
+	}
+	decBlock, err := aes.NewCipher(rev[:32])
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewCTR(decBlock, rev[32:48]), nil
+}
+
+// detectMTProtoTransportError inspects the first downstream payload for -444
+// (Invalid DC) or -404 (KEY_NOT_FOUND), supporting both synthetic raw 4-byte
+// frames and Obfuscated2-encrypted Abridged/Intermediate/PaddedIntermediate errors.
+func detectMTProtoTransportError(payload []byte, proto uint32, decStream cipher.Stream) (int32, bool) {
+	if len(payload) < 4 {
+		return 0, false
+	}
+	if len(payload) <= 7 {
+		code := int32(binary.LittleEndian.Uint32(payload[:4]))
+		if code == -444 || code == -404 {
+			return code, true
+		}
+	}
+	if decStream == nil || len(payload) < 5 || len(payload) > 23 {
+		return 0, false
+	}
+	var decBuf [23]byte
+	dec := decBuf[:len(payload)]
+	decStream.XORKeyStream(dec, payload)
+	var rawCode []byte
+	switch proto {
+	case 0xEFEFEFEF:
+		if len(dec) == 5 && (dec[0]&0x7f) == 1 {
+			rawCode = dec[1:5]
+		}
+	case 0xEEEEEEEE:
+		if len(dec) == 8 {
+			n := binary.LittleEndian.Uint32(dec[:4]) & 0x7fffffff
+			if n == 4 {
+				rawCode = dec[4:8]
+			}
+		}
+	case 0xDDDDDDDD:
+		if len(dec) >= 8 {
+			n := binary.LittleEndian.Uint32(dec[:4]) & 0x7fffffff
+			pad := int(n) - 4
+			if pad >= 0 && pad <= 15 && len(dec) == 4+int(n) {
+				rawCode = dec[4:8]
+			}
+		}
+	}
+	if len(rawCode) != 4 {
+		return 0, false
+	}
+	code := int32(binary.LittleEndian.Uint32(rawCode))
+	if code == -444 || code == -404 {
+		return code, true
+	}
+	return 0, false
+}
+
+func formatWSCloseDetail(payload []byte) (uint16, string) {
+	if len(payload) < 2 {
+		return 0, "ws close (empty)"
+	}
+	code := binary.BigEndian.Uint16(payload[:2])
+	reasonRaw := payload[2:]
+	if len(reasonRaw) == 0 {
+		return code, fmt.Sprintf("ws close %d", code)
+	}
+	var b strings.Builder
+	for _, r := range string(reasonRaw) {
+		if r >= 0x20 && r <= 0x7e {
+			b.WriteRune(r)
+			if b.Len() >= 80 {
+				break
+			}
+		}
+	}
+	reason := strings.TrimSpace(b.String())
+	if reason == "" {
+		return code, fmt.Sprintf("ws close %d", code)
+	}
+	return code, fmt.Sprintf("ws close %d (%s)", code, reason)
+}
+
+func evictCFHostCacheEntry(key, host string) {
+	if key == "" || host == "" {
+		return
+	}
+	if cached, ok := cfHostCache.Load(key); ok && cached == host {
+		cfHostCache.Delete(key)
+	}
 }
 
 func getRelayStallClose() time.Duration {
@@ -5766,9 +5981,16 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 	atomic.AddInt64(&trafficUpBytes, int64(len(init)))
 	var upBytes int64   // client -> WSS payload bytes observed after the init header
 	var downBytes int64 // WSS -> client payload bytes
+	initProto, _, _, initErr := decryptMTProtoInit(init)
+	var s2cDecStream cipher.Stream
+	if initErr == nil {
+		s2cDecStream, _ = newMTProtoServerDecryptStream(init)
+	}
 	var once sync.Once
+	var closeStarted atomic.Bool
 	stopIdle := make(chan struct{})
 	closeBoth := func() {
+		closeStarted.Store(true)
 		once.Do(func() {
 			close(stopIdle)
 			_ = c.Close()
@@ -5981,15 +6203,32 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 		if err := pipeTCPToWSCount(c, ws, init, &upBytes, &lastActivity, noteUp); err != nil && !isNeutralError(err) {
 			logf("conn #%d DC%d client->WSS error: %T: %v (up=%d down=%d)", id, dc, err, err, atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
 		}
+		relayClosedFirst := closeStarted.Load()
 		if gaveUp() {
 			logf("conn #%d DC%d: client gave up waiting for %s after >8s; recording stall", id, dc, ws.host)
 			reportStall()
+		} else if !relayClosedFirst && ws != nil && atomic.LoadInt64(&downBytes) == 0 && upSinceDown.Load() > 0 {
+			age := time.Since(startedAt)
+			if age >= getSilentClientAbortMinAge() {
+				up := atomic.LoadInt64(&upBytes)
+				logf("conn #%d DC%d (media=%t) closed by client without upstream reply after %s (host=%s up=%d)", id, dc, isMedia, age.Round(time.Millisecond), ws.host, up)
+				if ws.isWorker {
+					if isMedia {
+						reportStall()
+					}
+				} else if ws.host != "" {
+					noteEarlyRemoteClose(routeKey(dc, isMedia), ws.host, io.EOF, age, up, 0)
+					noteDomainFailureForScope(ws.host, isMedia)
+					evictCFHostCacheEntry(routeKey(dc, isMedia), ws.host)
+				}
+			}
 		}
 		closeBoth()
 	}()
 	go func() {
 		defer wg.Done()
 		var lastWriteDeadline time.Time
+		var frontProofRecorded bool
 		for {
 			_ = ws.conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
 			op, payload, bufPtr, readErr := ws.readFrame()
@@ -6005,10 +6244,12 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 			switch op {
 			case 2:
 				if len(payload) > 0 {
-					// Intercept 4-byte MTProto transport error from DC (e.g. -444 Invalid DC)
-					if atomic.LoadInt64(&downBytes) == 0 && len(payload) >= 4 && len(payload) <= 7 {
-						code := int32(binary.LittleEndian.Uint32(payload[:4]))
-						if code == -444 {
+					// Intercept 4-byte MTProto transport error from DC (e.g. -444 Invalid DC),
+					// including obfuscated2-encrypted first frames.
+					if atomic.LoadInt64(&downBytes) == 0 {
+						code, matched := detectMTProtoTransportError(payload, initProto, s2cDecStream)
+						s2cDecStream = nil
+						if matched && code == -444 {
 							logf("conn #%d DC%d: upstream returned -444 (Invalid DC); suppressing from client", id, dc)
 							if guessedDC && targetIP != "" {
 								if alt := siblingDC(dc); alt != 0 {
@@ -6020,7 +6261,7 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 							closeBoth()
 							return
 						}
-						if code == -404 {
+						if matched && code == -404 {
 							logf("conn #%d DC%d: upstream returned -404 (KEY_NOT_FOUND); suppressing from client to preserve session key", id, dc)
 							releaseFrame(bufPtr)
 							closeBoth()
@@ -6050,13 +6291,41 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 					}
 					atomic.AddInt64(&downBytes, int64(len(payload)))
 					atomic.AddInt64(&trafficDownBytes, int64(len(payload)))
+					if !frontProofRecorded && ws != nil && !ws.isWorker && isCFFrontHost(ws.host) {
+						proofThreshold := int64(32)
+						if isMedia {
+							proofThreshold = directProofBytes
+						}
+						if atomic.LoadInt64(&downBytes) >= proofThreshold {
+							frontProofRecorded = true
+							noteDomainSuccessForScope(ws.host, isMedia, 0)
+						}
+					}
 				}
 				releaseFrame(bufPtr)
 			case 9:
 				_ = ws.writeFrame(10, payload)
 				releaseFrame(bufPtr)
 			case 8:
+				wsCode, detail := formatWSCloseDetail(payload)
 				releaseFrame(bufPtr)
+				up := atomic.LoadInt64(&upBytes)
+				down := atomic.LoadInt64(&downBytes)
+				age := time.Since(startedAt)
+				if down == 0 || (wsCode != 0 && wsCode != 1000 && wsCode != 1001) {
+					logf("conn #%d DC%d WSS closed by %s: %s (age=%s up=%d down=%d)", id, dc, ws.host, detail, age.Round(time.Millisecond), up, down)
+				}
+				noteEarlyRemoteClose(routeKey(dc, isMedia), ws.host, fmt.Errorf("%s", detail), age, up, down)
+				if down == 0 && upSinceDown.Load() > 0 && ws.host != "" {
+					if ws.isWorker {
+						reportStall()
+					} else {
+						noteDomainFailureForScope(ws.host, isMedia)
+						evictCFHostCacheEntry(routeKey(dc, isMedia), ws.host)
+					}
+				} else if ws.host != "" && !ws.isWorker && age <= 45*time.Second && down <= 64 && wsCode >= 1002 && wsCode != 1005 {
+					noteDomainFailureForScope(ws.host, isMedia)
+				}
 				closeBoth()
 				return
 			case 10:
@@ -6440,7 +6709,7 @@ var dcSpecs = map[int]dcSpec{
 	},
 	2: {
 		ingress:    "149.154.167.220",
-		candidates: []string{"149.154.167.220", "149.154.167.51", "149.154.167.50", "149.154.167.41", "149.154.167.35", "149.154.167.36"},
+		candidates: []string{"149.154.167.220", "149.154.167.99", "149.154.167.51", "149.154.167.50", "149.154.167.41", "149.154.167.35", "149.154.167.36"},
 		workerDst:  "149.154.167.51",
 		testIP:     "149.154.167.40",
 	},
@@ -6452,7 +6721,7 @@ var dcSpecs = map[int]dcSpec{
 	},
 	4: {
 		ingress:    "149.154.167.220",
-		candidates: []string{"149.154.167.220", "149.154.167.91", "149.154.167.92"},
+		candidates: []string{"149.154.167.220", "149.154.167.99", "149.154.167.91", "149.154.167.92"},
 		workerDst:  "149.154.167.91",
 	},
 	5: {
@@ -7068,6 +7337,47 @@ func capDomainHealthLocked() {
 	}
 }
 
+func isCFFrontHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return h != "" && strings.HasPrefix(h, "kws") &&
+		!strings.HasSuffix(h, ".web.telegram.org") &&
+		!strings.HasSuffix(h, ".workers.dev")
+}
+
+// noteDomainDialRTTForScope records handshake RTT after HTTP 101 without
+// clearing an active failStreak: bruised or throttled fronts must prove
+// sustained MTProto delivery before clearing failStreak via noteDomainSuccessForScope.
+func noteDomainDialRTTForScope(host string, isMedia bool, rtt time.Duration) {
+	domain := extractBaseDomain(host)
+	if domain == "" {
+		return
+	}
+	now := time.Now()
+	domainHealthMu.Lock()
+	entry := domainHealth[domain]
+	st := entry.scope(isMedia)
+	if st.failStreak > 0 && !st.lastFail.IsZero() && now.Sub(st.lastFail) > domainHealthDecay {
+		st.failStreak = 0
+	}
+	wasUnknown := st.lastWin.IsZero() && st.failStreak == 0
+	if st.failStreak == 0 {
+		st.lastWin = now
+	}
+	if rtt > 0 {
+		if st.ewmaRTT <= 0 {
+			st.ewmaRTT = rtt
+		} else {
+			st.ewmaRTT = (st.ewmaRTT*3 + rtt) / 4
+		}
+	}
+	domainHealth[domain] = entry
+	capDomainHealthLocked()
+	domainHealthMu.Unlock()
+	if wasUnknown {
+		domainRankGenPtr(isMedia).Add(1)
+	}
+}
+
 func noteDomainSuccessForScope(host string, isMedia bool, rtt time.Duration) {
 	domain := extractBaseDomain(host)
 	if domain == "" {
@@ -7481,7 +7791,8 @@ func resetTransientStateOnWake(reason string) {
 	h2FailsMu.Unlock()
 
 	directDialFails.clear()
-	cfEdgeIPFails.clear()
+	clearCFEdgeHealth()
+	apexSNIUnsupported.clear()
 	cdn203Fails.clear()
 	globalMediaCircuitBreaker.Reset()
 
@@ -7541,6 +7852,8 @@ func sweepRouteCaches() {
 	directDialFails.expireOlderThan(now)
 	cdn203Fails.expireOlderThan(now)
 	cfEdgeIPFails.expireOlderThan(now)
+	cfEdgePrefixFails.expireOlderThan(now)
+	apexSNIUnsupported.expireOlderThan(now)
 
 	workerCooldowns.Range(func(key, val any) bool {
 		if cd, ok := val.(workerCooldownState); ok {
@@ -7623,7 +7936,13 @@ func capFailMapLocked(m map[string]time.Time) {
 // next Telegram reconnect can select another WSS frontend. One EOF alone is
 // not enough: normal client/auth flows can close short-lived connections.
 func noteEarlyRemoteClose(key, host string, err error, age time.Duration, up, down int64) {
-	if host == "" || age > 45*time.Second || up+down > 4096 || (err != io.EOF && !strings.Contains(strings.ToLower(err.Error()), "eof")) {
+	if host == "" || age > 45*time.Second || (up+down > 4096 && down > 64) || err == nil {
+		return
+	}
+	errLower := strings.ToLower(err.Error())
+	isEOF := err == io.EOF || strings.Contains(errLower, "eof")
+	isEarlyWSClose := strings.HasPrefix(errLower, "ws close") && (down <= 64 || !strings.HasPrefix(errLower, "ws close 1000"))
+	if !isEOF && !isEarlyWSClose {
 		return
 	}
 	now := time.Now()
@@ -8356,6 +8675,9 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 			continue
 		}
 		setConnSockOpts(raw)
+		if cfg.trackEdgeIP {
+			recordAnyCFTCPWin()
+		}
 		helloID := utls.HelloChrome_Auto
 		if i%2 == 1 || utlsFirefoxCached() {
 			helloID = utls.HelloFirefox_Auto
@@ -8374,6 +8696,17 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 		_ = raw.Close()
 		if ctx.Err() != nil {
 			return nil, ipStr, ctx.Err()
+		}
+		var apexFallbackErr *apexSNIFallbackError
+		if errors.As(e, &apexFallbackErr) {
+			if escalations < maxTLSEvasionEscalations && remainingDialBudget(ctx) >= 700*time.Millisecond {
+				escalations++
+				lastErr = apexFallbackErr.Err
+				i--
+				continue
+			}
+			lastErr = apexFallbackErr.Err
+			continue
 		}
 		var tlsErr *tlsHandshakeError
 		isTLSFail := errors.As(e, &tlsErr) && (tlsErr.Kind == tlsFailReset || tlsErr.Kind == tlsFailTimeout)
@@ -8430,26 +8763,36 @@ func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string
 		dialTimeout:    1200 * time.Millisecond,
 		trackEdgeIP:    true,
 		onFailure: func(e error, escalated bool) bool {
-			if !escalated && shouldPenalizeRoute(ctx, e) {
+			if e == nil {
+				return false
+			}
+			rej := routeHTTPRejection(strings.ToLower(e.Error()))
+			if !escalated && rej != routeRejectNone && shouldPenalizeRoute(ctx, e) {
 				noteRouteHTTPFailure(host, e)
 			}
 			// A rejected route will reject the next IP the same way: stop
 			// trying this host instead of burning the dial budget on it.
-			return routeHTTPRejection(strings.ToLower(e.Error())) != routeRejectNone
+			return rej != routeRejectNone
 		},
 		connectWS: func(attemptCtx context.Context, raw net.Conn, helloID utls.ClientHelloID) (*wsConn, error) {
 			return finishTelegramWS(attemptCtx, raw, host, helloID)
 		},
 	})
 	if err != nil {
-		if ctx.Err() == nil && !isLocalNetworkDownError(err) && routeHTTPRejection(strings.ToLower(err.Error())) != routeRejectServer {
-			noteDomainFailureForScope(host, isMedia)
+		if ctx.Err() == nil && !isLocalNetworkDownError(err) {
+			rej := routeHTTPRejection(strings.ToLower(err.Error()))
+			if rej == routeRejectNone && shouldPenalizeRoute(ctx, err) {
+				noteRouteHTTPFailure(host, err)
+			}
+			if rej != routeRejectServer {
+				noteDomainFailureForScope(host, isMedia)
+			}
 		}
 		return nil, err
 	}
 	clearRouteHealth(host)
 	touchTLSEvasionHost(hostKey)
-	noteDomainSuccessForScope(host, isMedia, time.Since(dialStart))
+	noteDomainDialRTTForScope(host, isMedia, time.Since(dialStart))
 	if ws.cfPoP != "" {
 		noteDomainPoP(host, ws.cfPoP)
 	}
@@ -8476,19 +8819,96 @@ func shouldSkipTLSVerify(host, sni string) bool {
 	return !strings.EqualFold(strings.TrimSpace(host), strings.TrimSpace(sni))
 }
 
+// apexSNIUnsupported remembers Cloudflare front zones whose edge certificate
+// or SaaS router rejected zone-apex SNI (e.g. missing apex SAN or 421/403).
+var apexSNIUnsupported = newFailCache(30 * time.Minute)
+
+type apexSNIFallbackError struct {
+	Err error
+}
+
+func (e *apexSNIFallbackError) Error() string { return e.Err.Error() }
+func (e *apexSNIFallbackError) Unwrap() error { return e.Err }
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// frontApexSNI strips a leading "kws<digits>[-<digits>]." label from a
+// Cloudflare front host (e.g. "kws2.pclead.co.uk" -> "pclead.co.uk") so the
+// clear-text TLS ClientHello SNI does not advertise the kws* subdomain prefix,
+// while the encrypted HTTP Upgrade Host header still carries the full host.
+func frontApexSNI(host string) string {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if !isCFFrontHost(h) {
+		return ""
+	}
+	dot := strings.IndexByte(h, '.')
+	if dot <= 3 || dot+1 >= len(h) {
+		return ""
+	}
+	sub := h[3:dot]
+	if dash := strings.IndexByte(sub, '-'); dash >= 0 {
+		if !isASCIIDigits(sub[:dash]) || !isASCIIDigits(sub[dash+1:]) {
+			return ""
+		}
+	} else if !isASCIIDigits(sub) {
+		return ""
+	}
+	base := h[dot+1:]
+	if !strings.Contains(base, ".") {
+		return ""
+	}
+	return base
+}
+
+func isCertVerificationErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var hostErr x509.HostnameError
+	var invalidErr x509.CertificateInvalidError
+	var authErr x509.UnknownAuthorityError
+	return errors.As(err, &hostErr) || errors.As(err, &invalidErr) || errors.As(err, &authErr)
+}
+
+func isApexSNIHTTPMismatch(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return containsStatusCode(msg, "421") || containsStatusCode(msg, "403")
+}
+
 // tlsHandshakeForHost returns the SNI to send on the wire and whether
 // certificate verification has to be skipped for this dial.
 //
 // The fronting-SNI override belongs to Cloudflare-fronted routes only: it is
 // what lets the daemon talk to a front while disguising the SNI. Direct dials
-// to Telegram endpoints and worker sessions have no use for it — and applying
+// to Telegram endpoints and worker sessions have no use for it -- and applying
 // it there silently disabled certificate verification for a connection that
-// needs no disguise at all.
+// needs no disguise at all. When zone_sni is enabled without an explicit
+// fronting-sni override, CF fronts present the zone apex SNI (e.g. pclead.co.uk)
+// with full CA + SAN hostname verification kept ON (skipVerify=false).
 func tlsHandshakeForHost(host string, honorFrontingSNI bool) (sni string, skipVerify bool) {
 	sni = host
 	if honorFrontingSNI {
 		if custom := configuredFrontingSNI(); custom != "" {
 			sni = custom
+			return sni, shouldSkipTLSVerify(host, sni)
+		}
+		if zoneSNICached() {
+			if apex := frontApexSNI(host); apex != "" && !apexSNIUnsupported.blockedRecently(apex) {
+				return apex, false
+			}
 		}
 	}
 	return sni, shouldSkipTLSVerify(host, sni)
@@ -8587,6 +9007,7 @@ func finishTelegramWSPath(ctx context.Context, raw net.Conn, host string, path s
 func finishTLSAndUpgrade(ctx context.Context, raw net.Conn, host, path string, honorFrontingSNI bool, helloIDs ...utls.ClientHelloID) (*wsConn, error) {
 	setConnSockOpts(raw)
 	sni, skipVerify := tlsHandshakeForHost(host, honorFrontingSNI)
+	usedApexSNI := honorFrontingSNI && !skipVerify && !strings.EqualFold(strings.TrimSpace(sni), strings.TrimSpace(host))
 	profile := tlsProfileForHost(sni)
 	uConfig := &utls.Config{
 		ServerName:                  sni,
@@ -8622,14 +9043,41 @@ func finishTLSAndUpgrade(ctx context.Context, raw net.Conn, host, path string, h
 	}
 	if err := uConn.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
+		if usedApexSNI && isCertVerificationErr(err) {
+			apexSNIUnsupported.markFail(sni)
+			return nil, &apexSNIFallbackError{Err: err}
+		}
 		if kind := classifyTLSHandshakeErr(err); kind == tlsFailReset || kind == tlsFailTimeout {
 			return nil, &tlsHandshakeError{Kind: kind, Err: err}
 		}
 		return nil, err
 	}
-	ws, err := websocketUpgradePath(uConn, host, path)
+	r := bufio.NewReaderSize(uConn, 32*1024)
+	maxAttempts := 1
+	if honorFrontingSNI {
+		maxAttempts = 1 + maxFront503KeepAliveRetries
+	}
+	var ws *wsConn
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 && remainingDialBudget(ctx) < 300*time.Millisecond {
+			break
+		}
+		var canReuse bool
+		ws, canReuse, err = websocketUpgradePathWithReader(uConn, r, host, path, honorFrontingSNI && attempt+1 < maxAttempts)
+		if err == nil {
+			break
+		}
+		if !canReuse {
+			break
+		}
+	}
 	if err != nil {
 		_ = uConn.Close()
+		if usedApexSNI && isApexSNIHTTPMismatch(err) {
+			apexSNIUnsupported.markFail(sni)
+			return nil, &apexSNIFallbackError{Err: err}
+		}
 		return nil, err
 	}
 	_ = uConn.SetDeadline(time.Time{})
@@ -8699,31 +9147,47 @@ func sanitizeLogLine(s string, maxLen int) string {
 	return res
 }
 
+const maxFront503KeepAliveRetries = 3
+
 func websocketUpgradePath(conn net.Conn, host string, path string) (*wsConn, error) {
+	r := bufio.NewReaderSize(conn, 32*1024)
+	ws, _, err := websocketUpgradePathWithReader(conn, r, host, path, false)
+	return ws, err
+}
+
+func websocketUpgradePathWithReader(conn net.Conn, r *bufio.Reader, host string, path string, allow503Reuse bool) (*wsConn, bool, error) {
 	if path == "" {
 		path = "/apiws"
 	}
 	keyBytes := make([]byte, 16)
 	if _, err := rand.Read(keyBytes); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	key := base64.StdEncoding.EncodeToString(keyBytes)
 	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nOrigin: https://web.telegram.org\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\nUser-Agent: Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36\r\n\r\n", path, host, key)
 	if _, err := io.WriteString(conn, req); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	r := bufio.NewReaderSize(conn, 32*1024)
 	resp, err := http.ReadResponse(r, &http.Request{Method: "GET"})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		const maxDrainBody = 4096
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDrainBody+1))
 		_ = resp.Body.Close()
 		msg := cleanHTTPErrorBody(body)
+		canReuse := allow503Reuse &&
+			resp.StatusCode == http.StatusServiceUnavailable &&
+			!resp.Close &&
+			readErr == nil &&
+			len(body) <= maxDrainBody &&
+			(resp.ContentLength >= 0 || len(resp.TransferEncoding) > 0) &&
+			!containsStatusCode(strings.ToLower(msg), "1015") &&
+			!containsStatusCode(strings.ToLower(msg), "1027")
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			retryAfter, hasRA := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-			return nil, &RateLimitError{
+			return nil, canReuse, &RateLimitError{
 				StatusCode:    resp.StatusCode,
 				RetryAfter:    retryAfter,
 				HasRetryAfter: hasRA,
@@ -8731,23 +9195,23 @@ func websocketUpgradePath(conn net.Conn, host string, path string) (*wsConn, err
 			}
 		}
 		if msg != "" {
-			return nil, fmt.Errorf("HTTP %s: %s", resp.Status, msg)
+			return nil, false, fmt.Errorf("HTTP %s: %s", resp.Status, msg)
 		}
-		return nil, fmt.Errorf("HTTP %s", resp.Status)
+		return nil, false, fmt.Errorf("HTTP %s", resp.Status)
 	}
 	want := base64.StdEncoding.EncodeToString(sha1Sum([]byte(key + wsGUID)))
 	if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")), want) {
-		return nil, errors.New("invalid Sec-WebSocket-Accept")
+		return nil, false, errors.New("invalid Sec-WebSocket-Accept")
 	}
 	if !headerToken(resp.Header.Get("Upgrade"), "websocket") || !headerToken(resp.Header.Get("Connection"), "upgrade") {
-		return nil, errors.New("invalid Upgrade/Connection headers")
+		return nil, false, errors.New("invalid Upgrade/Connection headers")
 	}
 	if p := resp.Header.Get("Sec-WebSocket-Protocol"); p != "" && p != "binary" {
-		return nil, fmt.Errorf("server selected unknown subprotocol %q", p)
+		return nil, false, fmt.Errorf("server selected unknown subprotocol %q", p)
 	}
 	cfRay := strings.TrimSpace(resp.Header.Get("CF-Ray"))
 	noteCFRay(cfRay, "")
-	return &wsConn{conn: conn, r: r, host: host, cfRay: cfRay, cfPoP: parseCFRayPoP(cfRay)}, nil
+	return &wsConn{conn: conn, r: r, host: host, cfRay: cfRay, cfPoP: parseCFRayPoP(cfRay)}, false, nil
 }
 
 func finishWorkerWS(ctx context.Context, raw net.Conn, host, path string, helloIDs ...utls.ClientHelloID) (*wsConn, error) {
@@ -9095,15 +9559,10 @@ func generateMTProtoRelayInit(dc int16) (init [64]byte, encStream, decStream cip
 	copy(tailPlain[6:8], init[62:64])
 	encStream.XORKeyStream(init[56:64], tailPlain[:])
 
-	var rev [48]byte
-	for i := 0; i < len(rev); i++ {
-		rev[i] = init[55-i]
-	}
-	decBlock, err := aes.NewCipher(rev[:32])
+	decStream, err = newMTProtoServerDecryptStream(init[:])
 	if err != nil {
 		return init, nil, nil, err
 	}
-	decStream = cipher.NewCTR(decBlock, rev[32:48])
 	return init, encStream, decStream, nil
 }
 
