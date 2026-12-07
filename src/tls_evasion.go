@@ -67,9 +67,11 @@ const (
 	tlsFailOther
 )
 
-// tlsHandshakeError preserves the underlying error while exposing a DPI-aware failure class.
+// tlsHandshakeError preserves the underlying error while exposing a DPI-aware
+// failure class and the wire SNI name that triggered the reset or stall.
 type tlsHandshakeError struct {
 	Kind tlsFailureKind
+	Host string
 	Err  error
 }
 
@@ -336,13 +338,17 @@ func handleTLSHandshakeFailure(ctx context.Context, hostKey string, err error) b
 	if !errors.As(err, &tlsErr) {
 		return false
 	}
-	next, escalated := escalateTLSEvasion(hostKey, tlsErr.Kind)
+	effectiveHost := strings.TrimSpace(tlsErr.Host)
+	if effectiveHost == "" {
+		effectiveHost = hostKey
+	}
+	next, escalated := escalateTLSEvasion(effectiveHost, tlsErr.Kind)
 	if escalated {
 		reason := "reset"
 		if tlsErr.Kind == tlsFailTimeout {
 			reason = "handshake timeout"
 		}
-		logf("tls-evasion: %s hit %s -> escalating to %s", hostKey, reason, next)
+		logf("tls-evasion: %s hit %s -> escalating to %s", effectiveHost, reason, next)
 	}
 	return escalated
 }
