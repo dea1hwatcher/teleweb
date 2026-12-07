@@ -10,6 +10,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -9593,5 +9594,187 @@ func TestOrderCFEdgeIPs_PrefixDeprioritizationAndDot99AndPool70s(t *testing.T) {
 	}
 	if wsPoolMaxAge != 70*time.Second {
 		t.Fatalf("wsPoolMaxAge = %v, want 70s", wsPoolMaxAge)
+	}
+}
+
+func TestDialEdgeWSAttempts_ApexSNIFallbackThenDPIEscalation(t *testing.T) {
+	const (
+		apexHost = "dpi-fallback.test"
+		fullHost = "kws2.dpi-fallback.test"
+	)
+
+	cases := []struct {
+		name        string
+		dropRecord1 func(rec []byte, recLen int) bool
+		wantProfile tlsEvasionProfile
+	}{
+		{
+			name: "MidSNIBypassesAfterApexCertFallback",
+			dropRecord1: func(rec []byte, _ int) bool {
+				return rec[0] == 0x16 && bytes.Contains(rec[5:], []byte(fullHost))
+			},
+			wantProfile: tlsSplitMidSNI,
+		},
+		{
+			name: "PreSNIPadBypassesAfterApexCertFallback",
+			dropRecord1: func(rec []byte, recLen int) bool {
+				if rec[0] != 0x16 {
+					return false
+				}
+				payload := rec[5:]
+				if bytes.Contains(payload, []byte(apexHost)) && !bytes.Contains(payload, []byte(fullHost)) {
+					return false
+				}
+				return recLen < preSNIPaddingBytes
+			},
+			wantProfile: tlsSplitPreSNIPadding,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			oldDir := getBaseDir()
+			setBaseDir(t.TempDir())
+			invalidateCfgFileCache("zone_sni")
+			apexSNIUnsupported.clear()
+			clearCFEdgeHealth()
+			isolateTLSEvasionEnv(t)
+
+			caPool, leafCert := makeTestEphemeralCAAndCert(t, fullHost)
+			testRootCAsOverride.Store(caPool)
+			defer func() {
+				testRootCAsOverride.Store(nil)
+				clearCFEdgeHealth()
+				apexSNIUnsupported.clear()
+				invalidateCfgFileCache("zone_sni")
+				setBaseDir(oldDir)
+			}()
+
+			// Backend TLS + WebSocket /apiws server trusting leafCert only for fullHost.
+			tlsLn, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
+				Certificates: []tls.Certificate{leafCert},
+				NextProtos:   []string{"http/1.1"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tlsLn.Close()
+
+			go func() {
+				for {
+					c, err := tlsLn.Accept()
+					if err != nil {
+						return
+					}
+					go func(conn net.Conn) {
+						defer conn.Close()
+						_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+						req, err := http.ReadRequest(bufio.NewReader(conn))
+						if err != nil {
+							return
+						}
+						key := req.Header.Get("Sec-WebSocket-Key")
+						acc := base64.StdEncoding.EncodeToString(sha1Sum([]byte(key + wsGUID)))
+						_, _ = io.WriteString(conn, fmt.Sprintf(
+							"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: binary\r\nCF-Ray: 8e00000000000000-FRA\r\n\r\n",
+							acc,
+						))
+					}(c)
+				}
+			}()
+
+			dpiLn, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dpiLn.Close()
+
+			go func() {
+				for {
+					cli, err := dpiLn.Accept()
+					if err != nil {
+						return
+					}
+					go func(c net.Conn) {
+						_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+						var hdr [5]byte
+						if _, err := io.ReadFull(c, hdr[:]); err != nil {
+							_ = c.Close()
+							return
+						}
+						recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+						if recLen > 16384 {
+							_ = c.Close()
+							return
+						}
+						rec := make([]byte, 5+recLen)
+						copy(rec[:5], hdr[:])
+						if _, err := io.ReadFull(c, rec[5:]); err != nil {
+							_ = c.Close()
+							return
+						}
+						_ = c.SetReadDeadline(time.Time{})
+						if tc.dropRecord1(rec, recLen) {
+							if tcpConn, ok := c.(*net.TCPConn); ok {
+								_ = tcpConn.SetLinger(0)
+							}
+							_ = c.Close()
+							return
+						}
+						backend, err := net.DialTimeout("tcp4", tlsLn.Addr().String(), 2*time.Second)
+						if err != nil {
+							_ = c.Close()
+							return
+						}
+						if _, err := backend.Write(rec); err != nil {
+							_ = c.Close()
+							_ = backend.Close()
+							return
+						}
+						go func() { _, _ = io.Copy(backend, c); _ = backend.Close() }()
+						_, _ = io.Copy(c, backend)
+						_ = c.Close()
+					}(cli)
+				}
+			}()
+
+			_, port, err := net.SplitHostPort(dpiLn.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			ws, usedIP, err := dialEdgeWSAttempts(ctx, edgeDialConfig{
+				ips:            []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+				port:           port,
+				hostKey:        tlsEvasionHostKey(fullHost, true),
+				attemptTimeout: 2 * time.Second,
+				dialTimeout:    time.Second,
+				trackEdgeIP:    true,
+				connectWS: func(attemptCtx context.Context, raw net.Conn, helloID utls.ClientHelloID) (*wsConn, error) {
+					return finishTelegramWS(attemptCtx, raw, fullHost, helloID)
+				},
+			})
+			if err != nil {
+				t.Fatalf("dialEdgeWSAttempts failed after apex SNI fallback: %v", err)
+			}
+			defer ws.Close()
+			if usedIP != "127.0.0.1" {
+				t.Fatalf("usedIP = %q, want 127.0.0.1", usedIP)
+			}
+			if ws.cfPoP != "FRA" {
+				t.Fatalf("ws.cfPoP = %q, want FRA", ws.cfPoP)
+			}
+			if !apexSNIUnsupported.blockedRecently(apexHost) {
+				t.Fatalf("expected %s to be marked unsupported after cert mismatch", apexHost)
+			}
+			if got := tlsProfileForHost(fullHost); got != tc.wantProfile {
+				t.Fatalf("tlsProfileForHost(%s) = %v, want %v", fullHost, got, tc.wantProfile)
+			}
+			if got := tlsProfileForHost(apexHost); got != tlsSplitNone {
+				t.Fatalf("apexHost %s must not inherit full-host escalation, got %v", apexHost, got)
+			}
+		})
 	}
 }

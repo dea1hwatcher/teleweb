@@ -1,3 +1,10 @@
+### Изменения в v0.2.13:
+
+- **Исправление `tls-evasion` при откате `zone_sni` (`src/tls_evasion.go`, `src/main.go`, `src/main_test.go`)**:
+  - Исправлен рассинхрон ключа эскалации DPI после отката `apexSNIFallbackError` (ошибка SAN/`421`/`403` на apex-SNI): `tlsHandshakeError.Host` сохраняет фактический wire-SNI, благодаря чему `handleTLSHandshakeFailure` эскалирует именно полный хост (`kwsN.*`), а не устаревший базовый домен, и `touchTLSEvasionHost` обновляет TTL активного `hostKey`.
+  - В `dialEdgeWSAttempts` откат apex-SNI переведён на отдельный счётчик `maxApexSNIFallbacks = 2`, чтобы он не расходовал бюджет 3-ступенчатой эскалации `maxTLSEvasionEscalations` (`mid-sni` -> `sub-header` -> `pre-sni-pad`).
+  - Добавлен регрессионный тест `TestDialEdgeWSAttempts_ApexSNIFallbackThenDPIEscalation` (`MidSNIBypassesAfterApexCertFallback` и `PreSNIPadBypassesAfterApexCertFallback`).
+
 ### Изменения в v0.2.12:
 
 - **Наблюдаемость `pipeWSTunnel`, перехват шифрованных `-444`/`-404` и устойчивость фронтов (`src/main.go`)**:
