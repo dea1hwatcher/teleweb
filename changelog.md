@@ -1,3 +1,16 @@
+### Изменения в v0.2.12:
+
+- **Наблюдаемость `pipeWSTunnel`, перехват шифрованных `-444`/`-404` и устойчивость фронтов (`src/main.go`)**:
+  - Добавлено логирование WebSocket `Close` (`op=8`), детекция тихих разрывов клиентом при отсутствии ответа (`down == 0`), расширен порог `noteEarlyRemoteClose` для нулевой/минимальной отдачи (`down <= 64`), а `frontChatResponseDelayNs` снижен с `25s` до `15s`.
+  - В `detectMTProtoTransportError` (через общий `newMTProtoServerDecryptStream`) добавлен перехват зашифрованных Obfuscated2 server-to-client ошибок `-444` (с ремапом `siblingDC`) и `-404` для Abridged/Intermediate/PaddedIntermediate.
+  - Внедрено двухфазное подтверждение здоровья фронтов: рукопожатие `HTTP 101` (`noteDomainDialRTTForScope`) обновляет RTT без обнуления `failStreak`, а полная реабилитация срабатывает после реальной доставки (`>= 32 B` для чатов, `>= 32 KiB` для медиа).
+- **HTTP/2 media bridge и маршрутизация CF-фронтов (`src/cf_h2.go`, `src/main.go`, `src/ws_pool.go`, `webroot/index.html`, `src/gui_native.go`)**:
+  - `dialH2Target` переведён на резолвинг через `resolveHostIPv4` + `orderCFEdgeIPs`, а в `tryBridgeH2Media` добавлен circuit breaker (`tryAcquireH2PreflightSlot`: пауза `60s` после 4 транспортных сбоев с half-open пробой).
+  - Добавлен флаг `zone_sni` (по умолчанию включён, настройка в API/WebUI/Windows GUI): SNI CF-фронтов отправляет корневой домен зоны с сохранением строгой проверки SAN (`InsecureSkipVerify=false`), полным `Host: kwsN...` и автоматическим откатом при ошибке сертификата/`421`/`403`.
+  - В `finishTLSAndUpgrade` добавлен повтор `HTTP 503` WebSocket Upgrade по тому же TLS-сокету (`maxFront503KeepAliveRetries = 3` для keep-alive без `1015`/`1027`), мягкая приоритизация `/16`-префиксов CF (`104.21`/`172.67`), отложенная парковка хоста при переборе IP, `149.154.167.99` в `dcSpecs[2]/[4].candidates` и снижение `wsPoolMaxAge` до `70s`.
+- **Тесты (`src/main_test.go`, `src/test_helpers_test.go`)**:
+  - Добавлены детерминированные и `-race` тесты на `op=8`, клиентские аборты, шифрованные `-444`/`-404`, H2 DoH/outage, `zone_sni`, `503` keep-alive reuse, `32 KiB` proof и `/16`-сортировку.
+
 ### Изменения в v0.2.11:
 
 - **Снятие штрафов за российские PoP Cloudflare и изоляция `chat`/`media` скоринга (`src/main.go`, `src/ws_pool.go`, `src/cf_h2.go`)**:
