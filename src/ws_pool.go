@@ -25,9 +25,9 @@ type poolEntry struct {
 }
 
 const (
-	// Idle WS lifetime: Telegram drops at ~120s, CF fronts at ~100s.
-	// Retire at 90s (worker at 45s). Pings omitted to avoid unread PONG in liveness probe.
-	wsPoolMaxAge        = 90 * time.Second
+	// Idle WS lifetime: Telegram drops at ~120s, CF fronts close ~90-110s.
+	// Retire at 70s (worker at 45s) for safe margin. Pings omitted to avoid unread PONG in liveness probe.
+	wsPoolMaxAge        = 70 * time.Second
 	wsPoolCheckInterval = 15 * time.Second
 )
 

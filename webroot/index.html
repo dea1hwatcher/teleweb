@@ -2068,6 +2068,17 @@ body.swiping .state::after {
             <input type="checkbox" class="switch" role="switch" id="swDC203" aria-label="Прямой TCP-путь для CDN203" checked>
           </span>
         </label>
+
+        <!-- Zone-Apex Front SNI -->
+        <label class="list-item clickable state">
+          <span class="li-icon"><svg class="icon s20"><use href="#i-shield"/></svg></span>
+          <span class="li-text">
+            <span class="li-primary">Скрывать префикс kws в SNI (Zone SNI)</span>
+          </span>
+          <span class="li-trail">
+            <input type="checkbox" class="switch" role="switch" id="swZoneSNI" aria-label="Скрывать префикс kws в SNI" checked>
+          </span>
+        </label>
       </div>
     </div>
 
@@ -3626,6 +3637,7 @@ function render() {
   if ($("swH2Media")) $("swH2Media").checked = !!(state && state.h2MediaEnabled);
   if ($("swForceTestDC")) $("swForceTestDC").checked = !!(state && state.forceTestDc);
   if ($("swDC203")) $("swDC203").checked = state && state.dc203DirectTcp !== undefined ? !!state.dc203DirectTcp : true;
+  if ($("swZoneSNI")) $("swZoneSNI").checked = state && state.zoneSni !== undefined ? !!state.zoneSni : true;
   if ($("meta-pop")) {
     const pop = (state && state.lastCfPoP) || "";
     $("meta-pop").textContent = pop ? pop : "—";
@@ -4182,6 +4194,8 @@ bindConfigToggle("swForceTestDC", "forceTestDc",
   "Тестовые DC Telegram форсированы", "Тестовые DC отключены");
 bindConfigToggle("swDC203", "dc203DirectTcp",
   "Прямой TCP CDN203 включен", "Прямой TCP CDN203 отключен");
+bindConfigToggle("swZoneSNI", "zoneSni",
+  "Zone SNI (скрытие kws в SNI) включен", "Zone SNI выключен");
 
 // Save Routing Settings
 $("saveConfigBtn").addEventListener("click", async () => {
@@ -4197,13 +4211,14 @@ $("saveConfigBtn").addEventListener("click", async () => {
   const h2MediaEnabled = $("swH2Media") ? $("swH2Media").checked : false;
   const forceTestDc = $("swForceTestDC") ? $("swForceTestDC").checked : false;
   const dc203DirectTcp = $("swDC203") ? $("swDC203").checked : true;
+  const zoneSni = $("swZoneSNI") ? $("swZoneSNI").checked : true;
   const poolSize = $("selectPoolSize") ? parseInt($("selectPoolSize").value, 10) : 2;
   const tlsEvasion = $("selectTLSEvasion") ? $("selectTLSEvasion").value : "auto";
 
   busy = true;
   if (saveBtn) saveBtn.disabled = true;
   try {
-    state = await api("setConfig", { customCFDomain, customCFWorker, dcOverrides, cfPriority, cfBalance, dohEnabled, h2MediaEnabled, forceTestDc, dc203DirectTcp, poolSize, tlsEvasion });
+    state = await api("setConfig", { customCFDomain, customCFWorker, dcOverrides, cfPriority, cfBalance, dohEnabled, h2MediaEnabled, forceTestDc, dc203DirectTcp, zoneSni, poolSize, tlsEvasion });
     toast("Настройки успешно сохранены");
   } catch (e) {
     toast(e.message);
@@ -4227,6 +4242,7 @@ async function applyRoutingPreset(name, cfg) {
     if ($("swDoH")) $("swDoH").checked = !!cfg.dohEnabled;
     if ($("swH2Media")) $("swH2Media").checked = !!cfg.h2MediaEnabled;
     if ($("swDC203") && cfg.dc203DirectTcp !== undefined) $("swDC203").checked = !!cfg.dc203DirectTcp;
+    if ($("swZoneSNI") && cfg.zoneSni !== undefined) $("swZoneSNI").checked = !!cfg.zoneSni;
     if ($("selectPoolSize") && cfg.poolSize) $("selectPoolSize").value = String(cfg.poolSize);
     if ($("selectTLSEvasion") && cfg.tlsEvasion) $("selectTLSEvasion").value = String(cfg.tlsEvasion);
   } catch (err) {
@@ -4245,6 +4261,7 @@ if ($("btnPresetEco")) {
       dohEnabled: true,
       h2MediaEnabled: false,
       dc203DirectTcp: true,
+      zoneSni: true,
       poolSize: 1,
       tlsEvasion: "auto"
     });
@@ -4259,6 +4276,7 @@ if ($("btnPresetTurbo")) {
       dohEnabled: true,
       h2MediaEnabled: true,
       dc203DirectTcp: true,
+      zoneSni: true,
       poolSize: 4,
       tlsEvasion: "auto"
     });
@@ -4273,6 +4291,7 @@ if ($("btnPresetBypass")) {
       dohEnabled: true,
       h2MediaEnabled: false,
       dc203DirectTcp: true,
+      zoneSni: true,
       poolSize: 2,
       tlsEvasion: "split"
     });
