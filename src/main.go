@@ -6486,8 +6486,9 @@ type wsConn struct {
 }
 
 var (
-	systemRootCAs     *x509.CertPool
-	systemRootCAsOnce sync.Once
+	systemRootCAs       *x509.CertPool
+	systemRootCAsOnce   sync.Once
+	testRootCAsOverride atomic.Pointer[x509.CertPool]
 )
 
 var defaultAndroidCADirs = []string{
@@ -6529,6 +6530,9 @@ func buildRootCertPool(extraDirs []string) (*x509.CertPool, int) {
 // getSystemRootCAs loads Android trusted system and APEX root certificates.
 // Go binaries compiled with GOOS=linux do not automatically search Android certificate paths.
 func getSystemRootCAs() *x509.CertPool {
+	if override := testRootCAsOverride.Load(); override != nil {
+		return override
+	}
 	systemRootCAsOnce.Do(func() {
 		pool, added := buildRootCertPool(defaultAndroidCADirs)
 		if added > 0 {
@@ -8612,7 +8616,10 @@ func resolveHostIPv4(ctx context.Context, resolver *net.Resolver, host string, d
 	return filterIPv4Addrs(ips), nil
 }
 
-const maxTLSEvasionEscalations = 3
+const (
+	maxTLSEvasionEscalations = 3
+	maxApexSNIFallbacks      = 2
+)
 
 type edgeDialConfig struct {
 	ips            []netip.Addr
@@ -8643,6 +8650,7 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 	var lastErr error
 	var lastIP string
 	escalations := 0
+	apexFallbacks := 0
 	escalatedDuringPass := false
 	didEscalatedSweep := false
 	limit := len(ips)
@@ -8699,8 +8707,8 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 		}
 		var apexFallbackErr *apexSNIFallbackError
 		if errors.As(e, &apexFallbackErr) {
-			if escalations < maxTLSEvasionEscalations && remainingDialBudget(ctx) >= 700*time.Millisecond {
-				escalations++
+			if apexFallbacks < maxApexSNIFallbacks && remainingDialBudget(ctx) >= 700*time.Millisecond {
+				apexFallbacks++
 				lastErr = apexFallbackErr.Err
 				i--
 				continue
@@ -8791,7 +8799,7 @@ func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string
 		return nil, err
 	}
 	clearRouteHealth(host)
-	touchTLSEvasionHost(hostKey)
+	touchTLSEvasionHost(tlsEvasionHostKey(host, true))
 	noteDomainDialRTTForScope(host, isMedia, time.Since(dialStart))
 	if ws.cfPoP != "" {
 		noteDomainPoP(host, ws.cfPoP)
@@ -9048,7 +9056,7 @@ func finishTLSAndUpgrade(ctx context.Context, raw net.Conn, host, path string, h
 			return nil, &apexSNIFallbackError{Err: err}
 		}
 		if kind := classifyTLSHandshakeErr(err); kind == tlsFailReset || kind == tlsFailTimeout {
-			return nil, &tlsHandshakeError{Kind: kind, Err: err}
+			return nil, &tlsHandshakeError{Kind: kind, Host: sni, Err: err}
 		}
 		return nil, err
 	}
@@ -9472,6 +9480,7 @@ func runCFTestProbe(rawTarget string) (map[string]any, error) {
 	cfPop := ws.cfPoP
 	cfRay := ws.cfRay
 	_ = ws.Close()
+	touchTLSEvasionHost(tlsEvasionHostKey(host, honorFrontingSNI))
 	if isWorker && host != "" {
 		clearWorkerCooldown(host)
 	}
