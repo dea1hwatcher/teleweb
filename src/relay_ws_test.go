@@ -702,7 +702,19 @@ func TestPipeTCPToTCPCutWindowProofBytes(t *testing.T) {
 	}
 }
 
-func TestPipeWSTunnel_InterceptMinus404_KeyNotFoundSuppressed(t *testing.T) {
+func TestPipeWSTunnel_ForwardMinus404_KeyNotFound(t *testing.T) {
+	testHost := "kws2.key-not-found-raw.invalid"
+	clearRouteHealth(testHost)
+	defer clearRouteHealth(testHost)
+	domainHealthMu.Lock()
+	delete(domainHealth, extractBaseDomain(testHost))
+	domainHealthMu.Unlock()
+	defer func() {
+		domainHealthMu.Lock()
+		delete(domainHealth, extractBaseDomain(testHost))
+		domainHealthMu.Unlock()
+	}()
+
 	clientConn, proxyClient := net.Pipe()
 	defer clientConn.Close()
 	defer proxyClient.Close()
@@ -724,7 +736,7 @@ func TestPipeWSTunnel_InterceptMinus404_KeyNotFoundSuppressed(t *testing.T) {
 	ws := &wsConn{
 		conn: proxyServer,
 		r:    bufio.NewReader(proxyServer),
-		host: "test-cf-front.invalid",
+		host: testHost,
 	}
 
 	init := makeObfuscatedInit(t, 2, 0xEEEEEEEE)
@@ -742,18 +754,22 @@ func TestPipeWSTunnel_InterceptMinus404_KeyNotFoundSuppressed(t *testing.T) {
 		t.Fatalf("writeFrame error: %v", err)
 	}
 
-	// Client must NOT receive the -404 frame; it should get EOF on connection close
+	// Client MUST receive the exact -404 frame so tgnet/tdesktop clears and renegotiates temp auth keys.
 	clientBuf := make([]byte, 16)
 	_ = clientConn.SetReadDeadline(time.Now().Add(1000 * time.Millisecond))
 	n, readErr := clientConn.Read(clientBuf)
-	if n != 0 {
-		t.Fatalf("expected 0 bytes to client after -404, got %d: %v", n, clientBuf[:n])
+	if readErr != nil || n != 4 || !bytes.Equal(clientBuf[:n], minus404Payload) {
+		t.Fatalf("expected raw 4-byte -404 forwarded to client, got n=%d data=%x err=%v", n, clientBuf[:n], readErr)
 	}
-	if readErr == nil {
-		t.Fatal("expected EOF on client after suppression of -404, got nil error")
-	}
+	_ = clientConn.Close()
 
 	<-done
+	if routeCoolingDown(testHost) {
+		t.Fatalf("host %s must not enter cooldown on upstream -404", testHost)
+	}
+	if domainIsDegradedForScope(testHost, false) {
+		t.Fatalf("host %s must not degrade domain health on upstream -404", testHost)
+	}
 }
 
 func TestPipeWSTunnel_MediaResponsive(t *testing.T) {
@@ -1794,7 +1810,19 @@ func TestPipeWSTunnel_EncryptedMinus444AndMinus404(t *testing.T) {
 		}
 	})
 
-	t.Run("PaddedIntermediate_EncryptedMinus404_Suppressed", func(t *testing.T) {
+	t.Run("PaddedIntermediate_EncryptedMinus404_Forwarded", func(t *testing.T) {
+		testHost := "kws2.padded-404.invalid"
+		clearRouteHealth(testHost)
+		defer clearRouteHealth(testHost)
+		domainHealthMu.Lock()
+		delete(domainHealth, extractBaseDomain(testHost))
+		domainHealthMu.Unlock()
+		defer func() {
+			domainHealthMu.Lock()
+			delete(domainHealth, extractBaseDomain(testHost))
+			domainHealthMu.Unlock()
+		}()
+
 		clientConn, proxyClient := net.Pipe()
 		defer clientConn.Close()
 		defer proxyClient.Close()
@@ -1804,7 +1832,7 @@ func TestPipeWSTunnel_EncryptedMinus444AndMinus404(t *testing.T) {
 		defer proxyServer.Close()
 
 		init := makeObfuscatedInit(t, 2, 0xDDDDDDDD)
-		ws := &wsConn{conn: proxyServer, r: bufio.NewReader(proxyServer), host: "kws2.padded-404.invalid"}
+		ws := &wsConn{conn: proxyServer, r: bufio.NewReader(proxyServer), host: testHost}
 
 		// PaddedIntermediate 10-byte frame: len=6 (4 + 2 padding), code=-404, pad=0xaa,0xbb.
 		var plainErr [10]byte
@@ -1830,17 +1858,110 @@ func TestPipeWSTunnel_EncryptedMinus444AndMinus404(t *testing.T) {
 
 		serverErr := make(chan error, 1)
 		go func() {
-			serverErr <- writeUnmaskedServerWSFrame(serverConn, 2, encFrame)
+			err := writeUnmaskedServerWSFrame(serverConn, 2, encFrame)
+			_ = serverConn.Close()
+			serverErr <- err
 		}()
 
-		var buf [16]byte
-		if n, err := clientConn.Read(buf[:]); n != 0 || err == nil {
-			t.Fatalf("encrypted -404 must be suppressed from client, got n=%d err=%v", n, err)
+		buf := make([]byte, len(encFrame))
+		_ = clientConn.SetReadDeadline(time.Now().Add(1000 * time.Millisecond))
+		if _, err := io.ReadFull(clientConn, buf); err != nil || !bytes.Equal(buf, encFrame) {
+			t.Fatalf("encrypted -404 must be forwarded verbatim to client, got %x err=%v (want %x)", buf, err, encFrame)
 		}
+		_ = clientConn.Close()
 		if err := <-serverErr; err != nil {
 			t.Fatalf("mock server write failed: %v", err)
 		}
 		<-tunnelDone
+		if routeCoolingDown(testHost) {
+			t.Fatalf("host %s must not enter cooldown on upstream -404", testHost)
+		}
+	})
+
+	t.Run("Media_Abridged_EncryptedMinus404_ForwardedWithoutRoutePenalty", func(t *testing.T) {
+		testHost := "kws2.media-404.invalid"
+		targetIP := "149.154.167.222"
+		learnedDCs.Delete(targetIP)
+		clearRouteHealth(testHost)
+		globalMediaCircuitBreaker.Reset()
+		domainHealthMu.Lock()
+		delete(domainHealth, extractBaseDomain(testHost))
+		domainHealthMu.Unlock()
+		defer func() {
+			persistLearnedDCWG.Wait()
+			learnedDCs.Delete(targetIP)
+			clearRouteHealth(testHost)
+			globalMediaCircuitBreaker.Reset()
+			domainHealthMu.Lock()
+			delete(domainHealth, extractBaseDomain(testHost))
+			domainHealthMu.Unlock()
+		}()
+
+		// Exercise 3 consecutive early-EOF sessions (noteEarlyRemoteClose triggers
+		// route cooldown on series >= 2) to prove -404 responses never quarantine CF fronts.
+		for iter := 0; iter < 3; iter++ {
+			clientConn, proxyClient := net.Pipe()
+			serverConn, proxyServer := net.Pipe()
+
+			init := makeObfuscatedInit(t, -2, 0xEFEFEFEF)
+			ws := &wsConn{conn: proxyServer, r: bufio.NewReader(proxyServer), host: testHost}
+
+			var plainErr [5]byte
+			plainErr[0] = 1
+			binary.LittleEndian.PutUint32(plainErr[1:5], uint32(^uint32(404)+1))
+			encFrame := encryptS2C(t, init, plainErr[:])
+
+			go func() {
+				buf := make([]byte, 1024)
+				for {
+					if _, err := serverConn.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+
+			tunnelDone := make(chan struct{})
+			go func() {
+				defer close(tunnelDone)
+				pipeWSTunnel(proxyClient, ws, init, int64(9200+iter), 2, true, targetIP, true)
+			}()
+
+			serverErr := make(chan error, 1)
+			go func() {
+				err := writeUnmaskedServerWSFrame(serverConn, 2, encFrame)
+				if iter == 2 {
+					// Also verify WS close frame 1002 with -404 payload doesn't penalize CF domain.
+					closePayload := []byte{0x03, 0xea, '4', '0', '4'}
+					_ = writeUnmaskedServerWSFrame(serverConn, 8, closePayload)
+				}
+				_ = serverConn.Close()
+				serverErr <- err
+			}()
+
+			buf := make([]byte, len(encFrame))
+			_ = clientConn.SetReadDeadline(time.Now().Add(1000 * time.Millisecond))
+			if _, err := io.ReadFull(clientConn, buf); err != nil || !bytes.Equal(buf, encFrame) {
+				t.Fatalf("iter %d: encrypted media -404 must reach client intact, got %x err=%v", iter, buf, err)
+			}
+			_ = clientConn.Close()
+			if err := <-serverErr; err != nil {
+				t.Fatalf("iter %d: mock server write failed: %v", iter, err)
+			}
+			<-tunnelDone
+		}
+
+		if routeCoolingDown(testHost) {
+			t.Fatalf("media host %s must not enter early-close cooldown after forwarding -404", testHost)
+		}
+		if domainIsDegradedForScope(testHost, true) {
+			t.Fatalf("media host %s must not be penalized in media domainHealth after -404", testHost)
+		}
+		if globalMediaCircuitBreaker.IsBlocked(2) {
+			t.Fatal("DC2 media circuit breaker must not open on -404 responses")
+		}
+		if _, _, ok := lookupLearnedDC(targetIP); ok {
+			t.Fatalf("-404 must not trigger learnedDC remap for %s", targetIP)
+		}
 	})
 }
 
