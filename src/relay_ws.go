@@ -791,6 +791,7 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 		lastDownNs         atomic.Int64
 		stallReported      atomic.Bool
 		earlyCloseReported atomic.Bool
+		sawKeyNotFound     atomic.Bool
 	)
 
 	var mediaPendingSince atomic.Int64
@@ -1039,7 +1040,9 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 			op, payload, bufPtr, readErr := ws.readFrame()
 			if readErr != nil {
 				if !strings.Contains(readErr.Error(), "use of closed network connection") {
-					reportEarlyClose(routeKey(dc, isMedia), ws.host, readErr, time.Since(startedAt), atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
+					if !sawKeyNotFound.Load() {
+						reportEarlyClose(routeKey(dc, isMedia), ws.host, readErr, time.Since(startedAt), atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
+					}
 					logf("conn #%d DC%d WSS->client error: %T: %v (up=%d down=%d)", id, dc, readErr, readErr, atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
 				}
 				releaseFrame(bufPtr)
@@ -1067,10 +1070,15 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 							return
 						}
 						if matched && code == -404 {
-							logf("conn #%d DC%d: upstream returned -404 (KEY_NOT_FOUND); suppressing from client to preserve session key", id, dc)
-							releaseFrame(bufPtr)
-							closeBoth()
-							return
+							// Telegram Android (tgnet with PFS) uses separate temporary auth keys for
+							// chat (HandshakeTypeTemp) and media (HandshakeTypeMediaTemp). When a temporary
+							// key expires or is evicted, Telegram replies with -404 (KEY_NOT_FOUND) and
+							// expects the client to receive -404 so it clears only that temporary key and
+							// re-handshakes cleanly. Suppressing -404 to bare EOF traps media in an
+							// infinite retry loop with the dead key. Mark the socket so its subsequent
+							// close does not falsely penalize a healthy Cloudflare front.
+							sawKeyNotFound.Store(true)
+							logf("conn #%d DC%d (media=%t): upstream returned -404 (KEY_NOT_FOUND); forwarding to client for key renegotiation", id, dc, isMedia)
 						}
 					}
 					noteDown()
@@ -1096,7 +1104,7 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 					}
 					atomic.AddInt64(&downBytes, int64(len(payload)))
 					atomic.AddInt64(&trafficDownBytes, int64(len(payload)))
-					if !frontProofRecorded && ws != nil && !ws.isWorker && isCFFrontHost(ws.host) {
+					if !frontProofRecorded && !sawKeyNotFound.Load() && ws != nil && !ws.isWorker && isCFFrontHost(ws.host) {
 						proofThreshold := int64(32)
 						if isMedia {
 							proofThreshold = directProofBytes
@@ -1120,7 +1128,9 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 				if down == 0 || (wsCode != 0 && wsCode != 1000 && wsCode != 1001) {
 					logf("conn #%d DC%d WSS closed by %s: %s (age=%s up=%d down=%d)", id, dc, ws.host, detail, age.Round(time.Millisecond), up, down)
 				}
-				reportEarlyClose(routeKey(dc, isMedia), ws.host, fmt.Errorf("%s", detail), age, up, down)
+				if !sawKeyNotFound.Load() {
+					reportEarlyClose(routeKey(dc, isMedia), ws.host, fmt.Errorf("%s", detail), age, up, down)
+				}
 				pendingBytes, _, _, _ := pendingUpSnapshot()
 				if down == 0 && pendingBytes > 0 && ws.host != "" {
 					if ws.isWorker {
@@ -1129,7 +1139,7 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 						noteDomainFailureForScope(ws.host, isMedia)
 						evictCFHostCacheEntry(routeKey(dc, isMedia), ws.host)
 					}
-				} else if ws.host != "" && !ws.isWorker && age <= 45*time.Second && down <= 64 && wsCode >= 1002 && wsCode != 1005 {
+				} else if !sawKeyNotFound.Load() && ws.host != "" && !ws.isWorker && age <= 45*time.Second && down <= 64 && wsCode >= 1002 && wsCode != 1005 {
 					noteDomainFailureForScope(ws.host, isMedia)
 				}
 				closeBoth()
