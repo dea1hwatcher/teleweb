@@ -4,8 +4,8 @@ async function testCFEndpoint(type) {
   const btn = type === 'worker' ? $('btnTestWorker') : $('btnTestDomain');
   if (!input || !resEl) return;
   const target = input.value.trim();
-  resEl.style.display = 'block';
-  resEl.innerHTML = '<span style="color:var(--md-sys-color-outline);">Проверка соединения…</span>';
+  resEl.className = "field-support show";
+  resEl.innerHTML = '<span style="color:var(--md-sys-color-on-surface-variant);">Проверка соединения…</span>';
   if (btn) btn.disabled = true;
   try {
     const d = await api('cftest', { target: target });
@@ -26,10 +26,12 @@ async function testCFEndpoint(type) {
 async function runDiagnostics() {
   const list = $('diagnosticsList');
   const btn = $('btnRunDiagnostics');
+  const prog = $('diag-progress');
   if (!list) return;
   if (btn) btn.disabled = true;
+  if (prog) prog.classList.add('active');
   list.innerHTML = `
-    <div class="list-item" style="padding:6px 0; font-size:13px;">
+    <div class="list-item diag-item">
       <span class="li-text">Выполняется комплексная диагностика…</span>
     </div>
   `;
@@ -113,31 +115,39 @@ async function runDiagnostics() {
 
     // Render diagnostic items
     list.innerHTML = items.map(item => {
-      let icon = '<span style="color:var(--status-ok, #6dd58c);font-weight:bold;margin-right:8px;">✓</span>';
-      let col = 'var(--md-sys-color-on-surface)';
+      let markCls = 'ok';
+      let markSym = '✓';
+      let itemCls = 'list-item diag-item';
+      let stateLabel = 'Успешно: ';
       if (item.ok === false) {
-        icon = '<span style="color:var(--status-bad, #ffb4ab);font-weight:bold;margin-right:8px;">✗</span>';
-        col = 'var(--status-bad, #ffb4ab)';
+        markCls = 'bad';
+        markSym = '✗';
+        itemCls = 'list-item diag-item fail';
+        stateLabel = 'Ошибка: ';
       } else if (item.warn) {
-        icon = '<span style="color:var(--status-warn, #f0c14b);font-weight:bold;margin-right:8px;">!</span>';
-        col = 'var(--md-sys-color-on-surface-variant)';
+        markCls = 'warn';
+        markSym = '!';
+        itemCls = 'list-item diag-item warn';
+        stateLabel = 'Предупреждение: ';
       }
       return `
-        <div class="list-item" style="padding:6px 0; font-size:13px; color:${col};">
-          ${icon}
+        <div class="${itemCls}">
+          <span class="diag-mark ${markCls}" aria-hidden="true">${markSym}</span>
           <span class="li-text">${escapeHTML(item.text)}</span>
+          <span class="sr-sprite">${stateLabel}</span>
         </div>
       `;
     }).join('');
 
   } catch (err) {
     list.innerHTML = `
-      <div class="list-item" style="padding:6px 0; font-size:13px; color:var(--status-bad, #ffb4ab);">
-        <span style="font-weight:bold;margin-right:8px;">✗</span>
+      <div class="list-item diag-item fail">
+        <span class="diag-mark bad" aria-hidden="true">✗</span>
         <span class="li-text">Ошибка опроса API: ${escapeHTML(err.message || String(err))}</span>
       </div>
     `;
   } finally {
+    if (prog) prog.classList.remove('active');
     if (btn) btn.disabled = false;
   }
 }

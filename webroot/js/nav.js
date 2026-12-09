@@ -89,10 +89,16 @@ function navigateTo(pageId, opt) {
 
   const navDests = document.querySelectorAll(".nav-dest");
   navDests.forEach(d => {
-    if (!isSettings && d.getAttribute("data-page") === pageId) {
+    const active = !isSettings && d.getAttribute("data-page") === pageId;
+    if (active) {
       d.setAttribute("aria-current", "page");
     } else {
       d.removeAttribute("aria-current");
+    }
+    const baseIcon = d.getAttribute("data-icon");
+    const useEl = d.querySelector(".nav-ind use");
+    if (baseIcon && useEl) {
+      useEl.setAttribute("href", "#" + baseIcon + (active ? "-fill" : ""));
     }
   });
 
@@ -266,14 +272,22 @@ let vpBase = vpHeight(), kbPendingUntil = 0;
 function updateKeyboard() {
   const h = vpHeight(), focused = isTextInput(document.activeElement);
   if (!focused) vpBase = Math.max(vpBase, h);
-  const open = focused && (vpBase - h > 120 || Date.now() < kbPendingUntil);
+  const diff = Math.max(0, Math.round(vpBase - h));
+  const open = focused && (diff > 120 || Date.now() < kbPendingUntil);
   document.body.classList.toggle("kb-open", open);
+  document.documentElement.style.setProperty("--kb-inset", (open ? diff : 0) + "px");
 }
 
 document.addEventListener("focusin", (e) => {
   if (!isTextInput(e.target)) return;
   kbPendingUntil = Date.now() + 700;
   updateKeyboard();
+  setTimeout(() => {
+    updateKeyboard();
+    if (document.activeElement === e.target && typeof e.target.scrollIntoView === "function") {
+      try { e.target.scrollIntoView({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" }); } catch (_) {}
+    }
+  }, 260);
   setTimeout(updateKeyboard, 750);
 });
 document.addEventListener("focusout", () => setTimeout(updateKeyboard, 60));

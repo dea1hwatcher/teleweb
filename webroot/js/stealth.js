@@ -38,7 +38,7 @@ function renderStealthUI() {
 
   const info = describeStealthMode(st);
   if (modeBtn && modeBtnLabel) {
-    modeBtn.className = "mode-pill state";
+    modeBtn.className = "mode-pill";
     if (st.override === "off") {
       modeBtn.classList.add("off");
     } else if (st.active) {
@@ -181,7 +181,7 @@ function renderStealthSheet() {
       <div class="stealth-ref-row ${isCurrent ? "current" : ""}">
         <div style="min-width:0;">
           <strong>Режим ${m.code}</strong> · <code>${esc(m.name)}</code>
-          <div style="opacity:.82;font-size:12px;line-height:16px;">${esc(m.desc)}</div>
+          <div class="stealth-ref-desc">${esc(m.desc)}</div>
         </div>
         ${tag ? `<span class="mode-badge">${tag}</span>` : ""}
       </div>
