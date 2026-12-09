@@ -174,12 +174,12 @@ function roles(seedHex, dark, amoled, monochrome) {
       R.background = amoled ? '#000000' : p(6, 'neutral'); R.onBackground = p(90, 'neutral');
       R.surface = amoled ? '#000000' : p(6, 'neutral'); R.onSurface = p(90, 'neutral');
       R.surfaceVariant = p(30, 'neutralVariant'); R.onSurfaceVariant = p(80, 'neutralVariant');
-      R.surfaceDim = amoled ? '#000000' : p(6, 'neutral'); R.surfaceBright = p(24, 'neutral');
+      R.surfaceDim = amoled ? '#000000' : p(4, 'neutral'); R.surfaceBright = p(24, 'neutral');
       R.surfaceContainerLowest = amoled ? '#000000' : p(4, 'neutral');
       R.surfaceContainerLow = amoled ? p(11, 'neutralVariant') : p(10, 'neutral');
-      R.surfaceContainer = amoled ? p(15, 'neutralVariant') : p(14, 'neutral');
-      R.surfaceContainerHigh = amoled ? p(20, 'neutralVariant') : p(19, 'neutral');
-      R.surfaceContainerHighest = amoled ? p(26, 'neutralVariant') : p(24, 'neutral');
+      R.surfaceContainer = amoled ? p(15, 'neutralVariant') : p(12, 'neutral');
+      R.surfaceContainerHigh = amoled ? p(20, 'neutralVariant') : p(17, 'neutral');
+      R.surfaceContainerHighest = amoled ? p(26, 'neutralVariant') : p(22, 'neutral');
       R.outline = p(60, 'neutralVariant'); R.outlineVariant = p(30, 'neutralVariant');
       R.inverseSurface = p(90, 'neutral'); R.inverseOnSurface = p(20, 'neutral');
       R.inversePrimary = p(40);
@@ -320,8 +320,8 @@ function drawThemeUI() {
     const modes = [['auto', 'Авто'], ['light', 'Светлая'], ['dark', 'Тёмная']];
     modeEl.innerHTML = modes.map(([m, label]) => {
       const on = currentMode === m;
-      return '<button class="seg state' + (on ? ' on' : '') + '" aria-pressed="' + on + '" onclick="setThemeMode(\'' + m + '\')">' +
-        '<span class="check"><svg class="icon s18"><use href="#i-check"/></svg></span>' +
+      return '<button type="button" class="seg state' + (on ? ' on' : '') + '" aria-pressed="' + on + '" onclick="setThemeMode(\'' + m + '\')">' +
+        '<span class="check"><svg class="icon s18" aria-hidden="true"><use href="#i-check"/></svg></span>' +
         '<span>' + label + '</span>' +
         '</button>';
     }).join('');
@@ -334,9 +334,9 @@ function drawThemeUI() {
       const isThisMono = p[1].toLowerCase() === '#757575';
       const r = roles(p[1], true, false, isThisMono);
       const on = isThisMono ? mono : (!mono && p[1].toLowerCase() === currentSeed.toLowerCase());
-      return '<button class="swatch-dot state' + (on ? ' on' : '') + '" aria-pressed="' + on + '" title="' + p[0] + '" aria-label="' + p[0] + '" onclick="applyMonet(\'' + p[1] + '\')"' +
+      return '<button type="button" class="swatch-dot state' + (on ? ' on' : '') + '" aria-pressed="' + on + '" title="' + p[0] + '" aria-label="' + p[0] + '" onclick="applyMonet(\'' + p[1] + '\')"' +
         ' style="--sw-a:' + r.primary + ';--sw-b:' + r.secondary + ';--sw-c:' + r.tertiary + '">' +
-        '<span class="sw-check"><svg class="icon s20"><use href="#i-check"/></svg></span></button>';
+        '<span class="sw-check"><svg class="icon s20" aria-hidden="true"><use href="#i-check"/></svg></span></button>';
     }).join('');
   }
   const tpEl = $('tp-roles');
@@ -573,9 +573,37 @@ function sheetPair(sheet) {
   return { scrim: $('theme-scrim'), close: closeThemeSheet };
 }
 
+let lastFocusedBeforeSheet = null;
+const BACKGROUND_LANDMARKS = ['app-bar', 'content', 'nav-bar'];
+
+function setBackgroundInert(isInert) {
+  for (const id of BACKGROUND_LANDMARKS) {
+    const el = $(id);
+    if (!el) continue;
+    el.inert = !!isInert;
+    if (isInert) {
+      el.setAttribute('aria-hidden', 'true');
+    } else {
+      el.removeAttribute('aria-hidden');
+    }
+  }
+}
+
+function sheetFocusables(sheetEl) {
+  if (!sheetEl) return [];
+  return Array.from(sheetEl.querySelectorAll(
+    'button:not([disabled]):not([hidden]), input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"]):not([disabled])'
+  )).filter((el) => el.offsetParent !== null || getComputedStyle(el).position === 'fixed');
+}
+
 function openSheetOverlay(sheetEl, scrimEl, onOpen) {
   haptic(10);
   if (!sheetEl || !scrimEl) return;
+  if (document.activeElement && document.activeElement !== document.body && !sheetEl.contains(document.activeElement)) {
+    lastFocusedBeforeSheet = document.activeElement;
+  }
+  setBackgroundInert(true);
+  sheetEl.inert = false;
   sheetEl.style.transform = '';
   sheetEl.style.transition = '';
   scrimEl.classList.add('show');
@@ -583,6 +611,14 @@ function openSheetOverlay(sheetEl, scrimEl, onOpen) {
   if (onOpen) onOpen();
   if (typeof updateScrollLock === 'function') updateScrollLock();
   if (typeof scheduleSync === 'function') scheduleSync();
+  requestAnimationFrame(() => {
+    const title = sheetEl.querySelector('.sheet-title');
+    const closeBtn = sheetEl.querySelector('.row-between .icon-btn');
+    const target = closeBtn || title;
+    if (target && typeof target.focus === 'function') {
+      try { target.focus({ preventScroll: true }); } catch (_) {}
+    }
+  });
 }
 
 function closeSheetOverlay(sheetEl, scrimEl) {
@@ -590,8 +626,19 @@ function closeSheetOverlay(sheetEl, scrimEl) {
   if (sheetEl) {
     sheetEl.classList.remove('open');
     sheetEl.style.transform = '';
+    sheetEl.inert = true;
   }
   if (scrimEl) scrimEl.classList.remove('show');
+  if (typeof anySheetOpen !== 'function' || !anySheetOpen()) {
+    setBackgroundInert(false);
+    const prev = lastFocusedBeforeSheet;
+    lastFocusedBeforeSheet = null;
+    if (prev && prev.isConnected && typeof prev.focus === 'function') {
+      requestAnimationFrame(() => {
+        try { prev.focus({ preventScroll: true }); } catch (_) {}
+      });
+    }
+  }
   if (typeof updateScrollLock === 'function') updateScrollLock();
   if (typeof scheduleSync === 'function') scheduleSync();
 }
@@ -767,12 +814,35 @@ function initTheme() {
     const sw = $('swDisableAnimations');
     if (sw) sw.checked = true;
   }
+  ['theme-sheet', 'stealth-sheet'].forEach((id) => {
+    const el = $(id);
+    if (el) el.inert = true;
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    const openSheet = document.querySelector('.sheet.open');
+    if (!openSheet) return;
+    const items = sheetFocusables(openSheet);
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !openSheet.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !openSheet.contains(document.activeElement))) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
   applyTheme();
   initWheel();
   initSheetDrag($('theme-sheet'));
   initSheetSwipe($('theme-sheet'));
   initSheetDrag($('stealth-sheet'));
   initSheetSwipe($('stealth-sheet'));
+  if (!store.get('m3_seed') && hasBridge()) {
+    setTimeout(() => { detectSystemMonet(false); }, 180);
+  }
   if (window.matchMedia) {
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
       if (currentMode === 'auto') applyTheme();

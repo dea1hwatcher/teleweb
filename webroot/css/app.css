@@ -62,7 +62,7 @@
   font-size: var(--ts-body-medium);
   line-height: var(--lh-body-medium);
   letter-spacing: var(--tracking-body-medium);
-  opacity: .85;
+  opacity: .92;
   word-break: break-word;
 }
 .hero-stats {
@@ -87,7 +87,7 @@
   line-height: var(--lh-label-small);
   letter-spacing: var(--tracking-label-small);
   font-weight: var(--w-medium);
-  opacity: .75;
+  opacity: .88;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -98,7 +98,7 @@
   font-size: var(--ts-title-medium);
   line-height: var(--lh-title-medium);
   letter-spacing: var(--tracking-title-medium);
-  font-weight: var(--w-bold);
+  font-weight: var(--w-emph);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
@@ -112,11 +112,11 @@
 .hero-actions #hero-toggle {
   flex: 1 1 auto;
   min-width: 0;
-  padding: 0 24px;
-  height: 48px;
+  padding: 10px 24px;
+  min-height: 48px;
   font-size: var(--ts-title-small);
   line-height: var(--lh-title-small);
-  font-weight: var(--w-bold);
+  font-weight: var(--w-emph);
   letter-spacing: var(--tracking-title-small);
   border-radius: var(--shape-full);
   justify-content: center;
@@ -131,41 +131,134 @@
 }
 
 /* ==========================================================================
-   DC Matrix Grid (Visual DC1-DC5)
+   Presets, Diagnostics & RTT Cards (Zero Inline Hacks)
    ========================================================================== */
-.dc-grid {
+.preset-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.preset-btn {
+  min-height: 56px;
+  padding: 10px 8px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--shape-medium);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: var(--ts-body-medium);
+  line-height: var(--lh-body-medium);
+  white-space: normal;
+}
+.preset-sub {
+  font-size: var(--ts-label-small);
+  line-height: var(--lh-label-small);
+  font-weight: var(--w-regular);
+  color: var(--md-sys-color-on-surface-variant);
+}
+.diag-item {
+  padding: 8px 0;
+  font-size: var(--ts-body-medium);
+  line-height: var(--lh-body-medium);
+  min-height: 40px;
+}
+.diag-item.fail { color: var(--status-bad); }
+.diag-item.warn { color: var(--md-sys-color-on-surface-variant); }
+.diag-mark { font-weight: var(--w-emph); margin-right: 8px; flex: none; }
+.diag-mark.ok { color: var(--status-ok); }
+.diag-mark.warn { color: var(--status-warn); }
+.diag-mark.bad { color: var(--status-bad); }
+.latency-list {
+  font-size: var(--ts-body-small);
+  line-height: var(--lh-body-small);
+  color: var(--md-sys-color-on-surface-variant);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.latency-empty {
+  text-align: center;
+  padding: 6px 0;
+}
+.latency-running {
+  text-align: center;
+  padding: 8px 0;
+  color: var(--md-sys-color-primary);
+  font-weight: var(--w-medium);
+}
+.latency-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
   padding: 4px 0;
 }
-.dc-card {
-  background: transparent;
-  border: none;
-  border-radius: 0;
-  min-height: auto;
+.latency-host {
+  min-width: 0;
+  word-break: break-all;
+  color: var(--md-sys-color-on-surface);
+}
+.latency-badge {
+  padding: 2px 10px;
+  border-radius: var(--shape-small);
+  font-weight: var(--w-emph);
+  font-size: var(--ts-label-small);
+  line-height: var(--lh-label-small);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.full-width { width: 100%; }
+.sr-sprite { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
+.select-chevron { pointer-events: none; }
+.picker-monet-btn { flex: 1; }
+.full-flex { flex: 1 1 auto; }
+.helper-sheet { padding: 0 4px; }
+
+/* ==========================================================================
+   DC Matrix Grid (DC1-DC5 + CDN203, responsive 3x2 mobile / 6x1 wide)
+   ========================================================================== */
+.dc-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
   padding: 4px 0;
+}
+@media (min-width: 440px) {
+  .dc-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+.dc-card {
+  background: var(--md-sys-color-surface-container);
+  border: none;
+  border-radius: var(--shape-medium);
+  min-height: 64px;
+  padding: 8px 4px;
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: center;
   gap: 2px;
-  transition: opacity var(--dur-short) ease;
+  transition: background-color var(--dur-short) var(--ease-effects);
 }
 .dc-card b {
   display: block;
-  font-size: 14px;
-  font-weight: var(--w-bold);
+  font-size: var(--ts-title-small);
+  font-weight: var(--w-emph);
   color: var(--md-sys-color-on-surface);
-  line-height: 18px;
+  line-height: var(--lh-title-small);
 }
 .dc-card span {
   display: block;
-  font-size: 12px;
+  font-size: var(--ts-label-small);
   font-weight: var(--w-medium);
   color: var(--md-sys-color-on-surface-variant);
-  line-height: 16px;
+  line-height: var(--lh-label-small);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -174,24 +267,20 @@
 .dc-card em {
   display: block;
   font-style: normal;
-  font-size: 16px;
-  line-height: 22px;
-  font-weight: var(--w-bold);
+  font-size: var(--ts-title-medium);
+  line-height: var(--lh-title-medium);
+  font-weight: var(--w-emph);
   font-variant-numeric: tabular-nums;
-  color: var(--md-sys-color-outline);
+  color: var(--md-sys-color-on-surface-variant);
   margin-top: 2px;
 }
 .dc-card.live {
-  background: transparent;
+  background: var(--md-sys-color-primary-container);
 }
-.dc-card.live b {
-  color: var(--md-sys-color-primary);
-}
-.dc-card.live em {
-  color: var(--md-sys-color-primary);
-}
+.dc-card.live b,
+.dc-card.live em,
 .dc-card.live span {
-  color: var(--md-sys-color-on-surface);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .meta-row {
@@ -243,9 +332,9 @@
 }
 .stat-num {
   font-variant-numeric: tabular-nums;
-  font-size: 20px;
-  font-weight: var(--w-bold);
-  line-height: 26px;
+  font-size: 1.25rem;
+  font-weight: var(--w-emph);
+  line-height: 1.625rem;
   color: var(--md-sys-color-primary);
   margin-top: 4px;
   letter-spacing: -0.02em;
@@ -344,7 +433,7 @@
 }
 .app-ico-wrap.monet {
   background: var(--md-sys-color-primary-container);
-  color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary-container);
 }
 .app-ico-img {
   width: 40px;
@@ -512,8 +601,9 @@
   margin: -12px 0 0 -12px;
   border-radius: 50%;
   pointer-events: none;
-  border: 3px solid #fff;
-  box-shadow: 0 1px 4px rgba(0,0,0,.45), 0 0 0 1px rgba(0,0,0,.15);
+  border: 3px solid var(--md-sys-color-surface);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--md-sys-color-shadow) 45%, transparent),
+              0 0 0 1px color-mix(in srgb, var(--md-sys-color-shadow) 16%, transparent);
   transition: width var(--dur-short) var(--spring), height var(--dur-short) var(--spring), margin var(--dur-short) var(--spring);
 }
 .wheel.drag .wheel-thumb {
@@ -539,41 +629,60 @@
   font-weight: var(--w-medium);
   color: var(--md-sys-color-on-surface-variant);
 }
-.preset-btn {
-  height: auto;
-  white-space: normal;
-}
-
+/* M3E Slider: 48dp native touch target wrapping a 16dp track and tall handle */
 .slider {
   appearance: none;
   -webkit-appearance: none;
   width: 100%;
+  height: 48px;
+  padding: 16px 0;
+  background: transparent;
+  cursor: pointer;
+}
+.slider::-webkit-slider-runnable-track {
   height: 16px;
-  background: linear-gradient(90deg, #000, var(--md-sys-color-primary), #fff);
   border-radius: var(--shape-full);
+  background: linear-gradient(90deg, #000, var(--md-sys-color-primary), #fff);
+}
+.slider::-moz-range-track {
+  height: 16px;
+  border-radius: var(--shape-full);
+  background: linear-gradient(90deg, #000, var(--md-sys-color-primary), #fff);
 }
 .slider:focus-visible {
   outline: 3px solid var(--md-sys-color-primary);
   outline-offset: 2px;
+  border-radius: var(--shape-medium);
 }
 .slider::-webkit-slider-thumb {
   -webkit-appearance: none;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
+  width: 6px;
+  height: 28px;
+  margin-top: -6px;
+  border-radius: var(--shape-full);
   background: var(--md-sys-color-primary);
-  border: 2px solid #fff;
+  border: none;
   cursor: pointer;
-  box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+  box-shadow: 0 0 0 3px var(--md-sys-color-surface);
+}
+.slider::-moz-range-thumb {
+  width: 6px;
+  height: 28px;
+  border: none;
+  border-radius: var(--shape-full);
+  background: var(--md-sys-color-primary);
+  cursor: pointer;
+  box-shadow: 0 0 0 3px var(--md-sys-color-surface);
 }
 .hex-group {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 40px;
-  padding: 0 10px;
+  min-height: 48px;
+  padding: 0 12px;
   border-radius: var(--shape-medium);
-  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--md-sys-color-outline);
+  background: var(--md-sys-color-surface-container-low);
 }
 .hex-group:has(.hex:focus-visible) {
   outline: 3px solid var(--md-sys-color-primary);
@@ -615,46 +724,55 @@
 }
 
 /* ==========================================================================
-   Stealth / Hiding Mode Pill & Bottom Sheet (bindhosts M3 pattern)
+   Stealth / Hiding Mode Pill (48dp touch hit target around 36dp M3 Assist Chip)
    ========================================================================== */
 .mode-pill {
   appearance: none;
   border: none;
+  min-height: 48px;
+  padding: 0;
+  background: transparent;
+  border-radius: var(--shape-full);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: inherit;
+  cursor: pointer;
+}
+.mode-pill-body {
   height: 36px;
   padding: 0 12px;
   border-radius: var(--shape-full);
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-family: inherit;
   font-size: var(--ts-label-medium);
-  font-weight: var(--w-bold);
+  font-weight: var(--w-emph);
   letter-spacing: var(--tracking-label-medium);
   line-height: 1;
   white-space: nowrap;
-  cursor: pointer;
   position: relative;
   overflow: hidden;
   background: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface-variant);
-  transition: background-color var(--dur-short) var(--standard),
-              color var(--dur-short) var(--standard),
+  transition: background-color var(--dur-short) var(--ease-effects),
+              color var(--dur-short) var(--ease-effects),
               transform var(--dur-short) var(--spring);
 }
 [hidden] { display: none !important; }
-.mode-pill.on {
+.mode-pill.on .mode-pill-body {
   background: var(--md-sys-color-primary-container);
   color: var(--md-sys-color-on-primary-container);
 }
-.mode-pill.detected {
+.mode-pill.detected .mode-pill-body {
   background: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
 }
-.mode-pill.off {
+.mode-pill.off .mode-pill-body {
   background: var(--md-sys-color-error-container);
   color: var(--md-sys-color-on-error-container);
 }
-.mode-pill:active { transform: scale(0.96); }
+.mode-pill:active .mode-pill-body { transform: scale(0.96); }
 
 .stealth-banner {
   display: flex;
@@ -689,7 +807,7 @@
 .stealth-banner-title {
   font-size: var(--ts-title-medium);
   line-height: var(--lh-title-medium);
-  font-weight: var(--w-bold);
+  font-weight: var(--w-emph);
 }
 .stealth-banner-sub {
   font-size: var(--ts-body-small);
@@ -723,7 +841,7 @@
 .stealth-fact-v {
   font-size: var(--ts-body-medium);
   color: var(--md-sys-color-on-surface);
-  font-weight: var(--w-bold);
+  font-weight: var(--w-emph);
   word-break: break-word;
 }
 
@@ -808,14 +926,41 @@
 }
 .stealth-ref-row code {
   font-family: var(--md-font-code);
-  font-size: 12px;
+  font-size: var(--ts-label-small);
   opacity: .9;
 }
+.stealth-ref-desc {
+  opacity: .88;
+  font-size: var(--ts-body-small);
+  line-height: var(--lh-body-small);
+}
 
-/* Motion Accessibility */
+/* ==========================================================================
+   Expanded Bento Layout (>= 720px) & Motion Accessibility
+   ========================================================================== */
+@media (min-width: 720px) {
+  #page-control.active {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+  #page-control .hero,
+  #page-control .diag-card {
+    grid-column: 1 / -1;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+  }
+  .m3e-wave {
+    -webkit-mask: none;
+    mask: none;
+    height: 4px;
+    width: 100%;
+    border-radius: var(--shape-full);
+    animation: none;
   }
 }

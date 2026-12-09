@@ -21,7 +21,8 @@ const DCS = [
   ["2", "Амстердам"],
   ["3", "Майами"],
   ["4", "Амстердам"],
-  ["5", "Сингапур"]
+  ["5", "Сингапур"],
+  ["203", "CDN203"]
 ];
 
 const dcGrid = $("dcGrid");
@@ -55,10 +56,11 @@ function formatBytes(val) {
 
 function toast(msg) {
   const t = $("toast");
+  if (!t) return;
   t.textContent = msg;
-  t.style.display = "flex";
+  t.classList.add("show");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => { t.style.display = "none"; }, 2800);
+  toast._t = setTimeout(() => { t.classList.remove("show"); }, 2800);
 }
 
 function b64(s) {
