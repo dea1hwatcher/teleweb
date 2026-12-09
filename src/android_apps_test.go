@@ -3,6 +3,8 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -409,5 +411,108 @@ func TestRejectedLiveUIDs_BoundsAndConcurrency(t *testing.T) {
 
 	if sz > 256 {
 		t.Fatalf("expected rejectedLiveUIDs to be capped <= 256, got %d", sz)
+	}
+}
+
+func buildTestAXML(stringsPool [][]byte, isUTF8 bool, corruptFirstOffset bool) []byte {
+	strCount := uint32(len(stringsPool))
+	const spHeaderSize = uint16(28)
+	var dataBuf bytes.Buffer
+	offsets := make([]uint32, strCount)
+	for i, s := range stringsPool {
+		if i == 0 && corruptFirstOffset {
+			offsets[i] = 0xffffffff
+			continue
+		}
+		offsets[i] = uint32(dataBuf.Len())
+		if isUTF8 {
+			// u16len
+			if len(s) >= 0x80 {
+				dataBuf.WriteByte(byte(0x80 | (len(s) >> 8)))
+				dataBuf.WriteByte(byte(len(s) & 0xff))
+				dataBuf.WriteByte(byte(0x80 | (len(s) >> 8)))
+				dataBuf.WriteByte(byte(len(s) & 0xff))
+			} else {
+				dataBuf.WriteByte(byte(len(s)))
+				dataBuf.WriteByte(byte(len(s)))
+			}
+			dataBuf.Write(s)
+			dataBuf.WriteByte(0)
+		}
+	}
+	for dataBuf.Len()%4 != 0 {
+		dataBuf.WriteByte(0)
+	}
+	strStart := uint32(spHeaderSize) + strCount*4
+	poolChunkSize := strStart + uint32(dataBuf.Len())
+	var buf bytes.Buffer
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0x0003)) // AXML type
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(8))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(8+poolChunkSize))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0x0001)) // StringPool type
+	_ = binary.Write(&buf, binary.LittleEndian, spHeaderSize)
+	_ = binary.Write(&buf, binary.LittleEndian, poolChunkSize)
+	_ = binary.Write(&buf, binary.LittleEndian, strCount)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0)) // styleCount
+	var flags uint32
+	if isUTF8 {
+		flags = 0x100
+	}
+	_ = binary.Write(&buf, binary.LittleEndian, flags)
+	_ = binary.Write(&buf, binary.LittleEndian, strStart)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0)) // stylesStart
+	for _, off := range offsets {
+		_ = binary.Write(&buf, binary.LittleEndian, off)
+	}
+	buf.Write(dataBuf.Bytes())
+	return buf.Bytes()
+}
+
+func TestExtractPathFromAXML_BoundsAndUTF8LongString(t *testing.T) {
+	longPath := "M10,10" + strings.Repeat("L20,20", 40) + "z" // > 240 bytes
+	axml := buildTestAXML([][]byte{[]byte("ignored"), []byte(longPath)}, true, true)
+	got := extractPathFromAXML(axml)
+	if got != longPath {
+		t.Fatalf("extractPathFromAXML truncated or failed on 2-byte UTF-8 length + negative offset: got len=%d want len=%d (%q)", len(got), len(longPath), got)
+	}
+}
+
+func TestExtractAPKIcons_EscapesSVGPathQuotes(t *testing.T) {
+	payloadPath := `M0,0L10,10z" onload="alert(1)`
+	axml := buildTestAXML([][]byte{[]byte(payloadPath)}, true, false)
+
+	apkPath := filepath.Join(t.TempDir(), "test.apk")
+	f, err := os.Create(apkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, err := zw.Create("res/drawable/ic_launcher_monochrome.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(axml); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	_, monetB64 := extractAPKIcons(apkPath)
+	const prefix = "data:image/svg+xml;base64,"
+	if !strings.HasPrefix(monetB64, prefix) {
+		t.Fatalf("expected svg data URI, got %q", monetB64)
+	}
+	rawSVG, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(monetB64, prefix))
+	if err != nil {
+		t.Fatalf("decode base64 svg: %v", err)
+	}
+	svg := string(rawSVG)
+	if strings.Contains(svg, `" onload="`) {
+		t.Fatalf("SVG path injection not escaped: %s", svg)
+	}
+	if !strings.Contains(svg, "&#34;") {
+		t.Fatalf("expected HTML attribute escaping &#34; in SVG: %s", svg)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"html"
 	"io"
 	"net/netip"
 	"os"
@@ -18,6 +19,16 @@ import (
 	"sync"
 	"time"
 )
+
+func runCmdOutputTimeout(timeout time.Duration, bin string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, bin, args...)
+	c.Stdin = nil
+	c.WaitDelay = 500 * time.Millisecond
+	setCmdNoWindow(c)
+	return c.CombinedOutput()
+}
 
 var packageNames = []struct{ Pkg, Name string }{
 	{"com.exteragram.messenger", "exteraGram"},
@@ -238,13 +249,7 @@ func resolveUIDToPackage(uid int) string {
 	}
 	// 3. Fallback to pm / cmd
 	for _, cmd := range [][]string{{"cmd", "package", "list", "packages", "-U"}, {"pm", "list", "packages", "-U"}} {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		c := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
-		c.Stdin = nil
-		c.WaitDelay = 500 * time.Millisecond
-		setCmdNoWindow(c)
-		out, err := c.CombinedOutput()
-		cancel()
+		out, err := runCmdOutputTimeout(2*time.Second, cmd[0], cmd[1:]...)
 		if err == nil {
 			if pkg := packageFromPMListing(string(out), uid); pkg != "" {
 				return pkg
@@ -379,12 +384,7 @@ func packageUID(pkg string) int {
 	}
 	// 2. Subprocess fallback with bounded timeout and leak protection
 	for _, cmd := range [][]string{{"cmd", "package", "list", "packages", "-U", pkg}, {"pm", "list", "packages", "-U", pkg}} {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		c := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
-		c.WaitDelay = 500 * time.Millisecond
-		setCmdNoWindow(c)
-		out, err := c.CombinedOutput()
-		cancel()
+		out, err := runCmdOutputTimeout(2*time.Second, cmd[0], cmd[1:]...)
 		if err == nil {
 			m := pmUIDRe.FindSubmatch(out)
 			if len(m) > 1 {
@@ -395,12 +395,7 @@ func packageUID(pkg string) int {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	c := exec.CommandContext(ctx, "dumpsys", "package", pkg)
-	c.WaitDelay = 500 * time.Millisecond
-	setCmdNoWindow(c)
-	out, _ := c.CombinedOutput()
-	cancel()
+	out, _ := runCmdOutputTimeout(2*time.Second, "dumpsys", "package", pkg)
 	for _, re := range []*regexp.Regexp{dumpsysUserIdRe, dumpsysAppIdRe} {
 		m := re.FindSubmatch(out)
 		if len(m) > 1 {
@@ -432,12 +427,7 @@ func findPackageAPK(pkg string) string {
 	}
 	// 2. Fallback to cmd/pm with bounded timeout and pipe leak guard
 	for _, cmd := range [][]string{{"cmd", "package", "path", pkg}, {"pm", "path", pkg}} {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		c := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
-		c.WaitDelay = 500 * time.Millisecond
-		setCmdNoWindow(c)
-		out, err := c.CombinedOutput()
-		cancel()
+		out, err := runCmdOutputTimeout(2*time.Second, cmd[0], cmd[1:]...)
 		if err == nil {
 			for _, line := range strings.Split(string(out), "\n") {
 				line = strings.TrimSpace(line)
@@ -500,15 +490,15 @@ func extractPathFromAXML(data []byte) string {
 
 	for i := 0; i < int(strCount); i++ {
 		off := int(binary.LittleEndian.Uint32(data[offsetsStart+i*4 : offsetsStart+i*4+4]))
+		if off < 0 || off > len(data)-stringsBase {
+			continue
+		}
 		pos := stringsBase + off
-		if pos >= len(data) {
+		if pos < 0 || pos >= len(data) {
 			continue
 		}
 		var str string
 		if isUTF8 {
-			if pos >= len(data) {
-				continue
-			}
 			u16len := int(data[pos])
 			pos++
 			if (u16len & 0x80) != 0 {
@@ -520,9 +510,13 @@ func extractPathFromAXML(data []byte) string {
 			u8len := int(data[pos])
 			pos++
 			if (u8len & 0x80) != 0 {
+				if pos >= len(data) {
+					continue
+				}
+				u8len = ((u8len & 0x7f) << 8) | int(data[pos])
 				pos++
 			}
-			if pos+u8len <= len(data) {
+			if u8len >= 0 && u8len <= len(data)-pos {
 				str = string(data[pos : pos+u8len])
 			}
 		} else {
@@ -532,10 +526,14 @@ func extractPathFromAXML(data []byte) string {
 			u16len := int(binary.LittleEndian.Uint16(data[pos : pos+2]))
 			pos += 2
 			if (u16len & 0x8000) != 0 {
+				if pos+2 > len(data) {
+					continue
+				}
+				u16len = ((u16len & 0x7fff) << 16) | int(binary.LittleEndian.Uint16(data[pos:pos+2]))
 				pos += 2
 			}
-			byteLen := u16len * 2
-			if pos+byteLen <= len(data) {
+			if u16len >= 0 && u16len <= (len(data)-pos)/2 {
+				byteLen := u16len * 2
 				runes := make([]rune, 0, u16len)
 				for j := 0; j < byteLen; j += 2 {
 					runes = append(runes, rune(binary.LittleEndian.Uint16(data[pos+j:pos+j+2])))
@@ -641,7 +639,7 @@ func extractAPKIcons(apkPath string) (normalB64 string, monetB64 string) {
 			if err == nil && len(data) > 8 {
 				svgPath := extractPathFromAXML(data)
 				if svgPath != "" {
-					svgMarkup := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108"><path fill="currentColor" d="` + svgPath + `"/></svg>`
+					svgMarkup := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108"><path fill="currentColor" d="` + html.EscapeString(svgPath) + `"/></svg>`
 					monetB64 = "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(svgMarkup))
 				}
 			}
@@ -761,12 +759,7 @@ func discoverApps() ([]App, []int) {
 		{"cmd", "package", "list", "packages", "-U"},
 		{"pm", "list", "packages", "-U"},
 	} {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		c := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
-		c.WaitDelay = 500 * time.Millisecond
-		setCmdNoWindow(c)
-		out, err := c.CombinedOutput()
-		cancel()
+		out, err := runCmdOutputTimeout(2*time.Second, cmd[0], cmd[1:]...)
 		if err != nil {
 			continue
 		}
@@ -883,15 +876,32 @@ func installedApps() ([]App, []int) {
 			saveCachedApps(apps)
 		}
 	} else {
-		// Trigger asynchronous verification to keep app cache up to date
+		// Trigger asynchronous verification serialized by discoverMu, preserving any
+		// live-discovered clients added concurrently before saving the cache.
 		go func() {
+			discoverMu.Lock()
+			defer discoverMu.Unlock()
 			freshApps, freshUIDs := discoverApps()
-			if len(freshApps) > 0 {
-				appCacheMu.Lock()
-				appCache, uidCache = freshApps, freshUIDs
-				appCacheMu.Unlock()
-				saveCachedApps(freshApps)
+			if len(freshApps) == 0 {
+				return
 			}
+			appCacheMu.Lock()
+			existing := make(map[int]bool, len(freshUIDs))
+			mergedApps := append([]App(nil), freshApps...)
+			mergedUIDs := append([]int(nil), freshUIDs...)
+			for _, u := range freshUIDs {
+				existing[u] = true
+			}
+			for _, a := range appCache {
+				if a.UID > 0 && !existing[a.UID] {
+					mergedApps = append(mergedApps, a)
+					mergedUIDs = append(mergedUIDs, a.UID)
+					existing[a.UID] = true
+				}
+			}
+			appCache, uidCache = mergedApps, mergedUIDs
+			appCacheMu.Unlock()
+			saveCachedApps(mergedApps)
 		}()
 	}
 

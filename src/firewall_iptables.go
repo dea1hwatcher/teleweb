@@ -79,13 +79,16 @@ func findBin(name string) string {
 }
 
 // deleteChainJumps removes the jumps an earlier run installed on OUTPUT: the
-// global one, the root-excluding one and the per-UID ones. Each loop repeats
-// until iptables reports nothing left to delete, which clears rules from every
-// version this project has shipped before a new mode is installed.
+// global one, the root-excluding one, the helper chain one and the per-UID ones.
+// Each loop repeats until iptables reports nothing left to delete, which clears
+// rules from every version this project has shipped before a new mode is installed.
 func deleteChainJumps(bin string, uids []int, chain string) {
-	for i := 0; i < 16; i++ {
-		if runCmd(bin, "-t", "nat", "-D", "OUTPUT", "-j", chain) != nil {
-			break
+	outChain := chain + "_OUT"
+	for _, target := range []string{chain, outChain} {
+		for i := 0; i < 16; i++ {
+			if runCmd(bin, "-t", "nat", "-D", "OUTPUT", "-j", target) != nil {
+				break
+			}
 		}
 	}
 	for i := 0; i < 16; i++ {
@@ -119,48 +122,82 @@ func iptSetup(bin string, uids []int, cidrs []string, chain string, family strin
 	// Remove both previous global, root-excluding and UID-scoped jumps before
 	// selecting a mode.
 	deleteChainJumps(bin, uids, chain)
+	outChain := chain + "_OUT"
+	_ = runCmd(bin, "-t", "nat", "-F", outChain)
+	_ = runCmd(bin, "-t", "nat", "-X", outChain)
 	_ = runCmd(bin, "-t", "nat", "-F", chain)
 	if err := runCmd(bin, "-t", "nat", "-N", chain); err != nil { // likely already exists
 		if e := runCmd(bin, "-t", "nat", "-F", chain); e != nil {
 			return fmt.Errorf("failed to create chain %s: %w", chain, err)
 		}
 	}
-	// 1. Root exclusion inside chain: the daemon's own WSS and direct dials to Telegram
-	// must never be looped back into its listener.
-	uid0SkipErr := runCmd(bin, "-t", "nat", "-A", chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN")
 
-	// 2. Telegram destination redirects
+	// 1. Telegram destination redirects inside shared chain. Keep xt_owner match
+	// OUT of this chain: Linux rejects PREROUTING -> chain with -EINVAL if the
+	// chain contains -m owner rules.
+	installed := 0
 	for _, cidr := range cidrs {
 		if e := runCmd(bin, "-t", "nat", "-A", chain, "-p", "tcp", "-d", cidr, "-j", "REDIRECT", "--to-ports", strconv.Itoa(defaultPort)); e != nil {
 			logf("rule %s skipped: %v", cidr, e)
-		}
-	}
-	// 3. Universal non-root redirection: every local TCP flow to a Telegram DC
-	// aggregate is redirected. This ensures 100% compatibility with all Telegram
-	// clients, mods, and clones regardless of package name.
-	var outputErr error
-	if err := runCmd(bin, "-t", "nat", "-I", "OUTPUT", "1", "-m", "owner", "!", "--uid-owner", "0", "-j", chain); err != nil {
-		if uid0SkipErr != nil {
-			outputErr = fmt.Errorf("%s owner module unavailable (%w); refusing root-looping OUTPUT jump", family, err)
 		} else {
-			outputErr = runCmd(bin, "-t", "nat", "-I", "OUTPUT", "1", "-j", chain)
+			installed++
+		}
+	}
+	if installed == 0 {
+		return fmt.Errorf("%s: all %d REDIRECT rules failed for chain %s", family, len(cidrs), chain)
+	}
+
+	// 2. Universal non-root OUTPUT redirection: try negated owner match first, and
+	// fall back to a dedicated OUTPUT-only helper chain with non-negated --uid-owner 0
+	// if the kernel lacks xt_owner inversion.
+	if err := runCmd(bin, "-t", "nat", "-I", "OUTPUT", "1", "-m", "owner", "!", "--uid-owner", "0", "-j", chain); err != nil {
+		if nerr := runCmd(bin, "-t", "nat", "-N", outChain); nerr != nil {
+			_ = runCmd(bin, "-t", "nat", "-F", outChain)
+		}
+		if uid0Err := runCmd(bin, "-t", "nat", "-A", outChain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"); uid0Err != nil {
+			_ = runCmd(bin, "-t", "nat", "-F", outChain)
+			_ = runCmd(bin, "-t", "nat", "-X", outChain)
+			return fmt.Errorf("%s owner module unavailable (%w); refusing root-looping OUTPUT jump", family, err)
+		}
+		if jerr := runCmd(bin, "-t", "nat", "-A", outChain, "-j", chain); jerr != nil {
+			_ = runCmd(bin, "-t", "nat", "-F", outChain)
+			_ = runCmd(bin, "-t", "nat", "-X", outChain)
+			return fmt.Errorf("%s OUTPUT helper jump failed: %w", family, jerr)
+		}
+		if oerr := runCmd(bin, "-t", "nat", "-I", "OUTPUT", "1", "-j", outChain); oerr != nil {
+			_ = runCmd(bin, "-t", "nat", "-F", outChain)
+			_ = runCmd(bin, "-t", "nat", "-X", outChain)
+			return fmt.Errorf("%s OUTPUT jump failed: %w", family, oerr)
 		}
 	}
 
-	// 4. Hotspot / Tethering redirection: forwarded inbound TCP flows from
+	// 3. Hotspot / Tethering redirection: forwarded inbound TCP flows from
 	// Wi-Fi hotspot / USB tethering traverse PREROUTING (not OUTPUT).
-	_ = runCmd(bin, "-t", "nat", "-I", "PREROUTING", "1", "-p", "tcp", "-j", chain)
-
-	return outputErr
+	prOK := false
+	if pErr := runCmd(bin, "-t", "nat", "-I", "PREROUTING", "1", "-p", "tcp", "-j", chain); pErr != nil {
+		logf("redirect: %s PREROUTING jump failed (hotspot/tethering bypassed): %v", family, pErr)
+	} else {
+		prOK = true
+	}
+	if family == "IPv4" {
+		ensureDir()
+		if prOK {
+			_ = os.WriteFile(path("ip4-prerouting-active"), []byte("1\n"), 0600)
+		} else {
+			_ = os.Remove(path("ip4-prerouting-active"))
+		}
+	}
+	return nil
 }
 
 func iptCleanup(bin string, uids []int, chain string) {
 	if bin == "" {
 		return
 	}
-	// Remove the previous v1.2 global jump as well as this version's UID-scoped
-	// and desktop (root-excluding) jumps.
 	deleteChainJumps(bin, uids, chain)
+	outChain := chain + "_OUT"
+	_ = runCmd(bin, "-t", "nat", "-F", outChain)
+	_ = runCmd(bin, "-t", "nat", "-X", outChain)
 	_ = runCmd(bin, "-t", "nat", "-F", chain)
 	_ = runCmd(bin, "-t", "nat", "-X", chain)
 }
@@ -179,8 +216,9 @@ func setupCallsBypass(bin string) {
 		if runCmd(bin, check...) == nil {
 			continue
 		}
-		insert := append([]string{"-t", "mangle", "-I", chain, "1"}, callsBypassBody...)
-		_ = runCmd(bin, insert...)
+		// Append rather than inserting at rule #1 so netd fwmark/routing rules run first.
+		appendRule := append([]string{"-t", "mangle", "-A", chain}, callsBypassBody...)
+		_ = runCmd(bin, appendRule...)
 	}
 }
 
@@ -226,20 +264,34 @@ func cleanupTetherMSS(bin string) {
 	}
 }
 
-// setupIPv6FilterBlock rejects direct Telegram IPv6 traffic with a TCP reset when the
-// kernel lacks IPv6 NAT support. This forces clients to immediately fall back to IPv4
-// (intercepted by WSS) rather than hanging on ISP/TSPU DPI timeouts or leaking direct.
+// setupIPv6FilterBlock rejects non-root direct Telegram IPv6 traffic with a TCP
+// reset when the kernel lacks IPv6 NAT support. Root (uid 0) stays excluded on
+// OUTPUT so the daemon's own sockets are never blocked from fallback probes.
 func setupIPv6FilterBlock(bin string, cidrs []string) {
 	if bin == "" {
 		return
 	}
-	for _, ch := range []string{"OUTPUT", "FORWARD"} {
-		for _, cidr := range cidrs {
-			if runCmd(bin, "-t", "filter", "-C", ch, "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
-				if runCmd(bin, "-t", "filter", "-I", ch, "1", "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
-					if runCmd(bin, "-t", "filter", "-C", ch, "-p", "tcp", "-d", cidr, "-j", "DROP") != nil {
-						_ = runCmd(bin, "-t", "filter", "-I", ch, "1", "-p", "tcp", "-d", cidr, "-j", "DROP")
-					}
+	for _, cidr := range cidrs {
+		// OUTPUT: prefer root-excluding filter rule, falling back if xt_owner is absent.
+		outSpecs := [][]string{
+			{"-p", "tcp", "-d", cidr, "-m", "owner", "!", "--uid-owner", "0", "-j", "REJECT", "--reject-with", "tcp-reset"},
+			{"-p", "tcp", "-d", cidr, "-m", "owner", "!", "--uid-owner", "0", "-j", "DROP"},
+			{"-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset"},
+			{"-p", "tcp", "-d", cidr, "-j", "DROP"},
+		}
+		for _, spec := range outSpecs {
+			if runCmd(bin, append([]string{"-t", "filter", "-C", "OUTPUT"}, spec...)...) == nil {
+				break
+			}
+			if runCmd(bin, append([]string{"-t", "filter", "-I", "OUTPUT", "1"}, spec...)...) == nil {
+				break
+			}
+		}
+		// FORWARD: tethered clients have no uid; reset or drop direct Telegram IPv6.
+		if runCmd(bin, "-t", "filter", "-C", "FORWARD", "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
+			if runCmd(bin, "-t", "filter", "-I", "FORWARD", "1", "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
+				if runCmd(bin, "-t", "filter", "-C", "FORWARD", "-p", "tcp", "-d", cidr, "-j", "DROP") != nil {
+					_ = runCmd(bin, "-t", "filter", "-I", "FORWARD", "1", "-p", "tcp", "-d", cidr, "-j", "DROP")
 				}
 			}
 		}
@@ -250,20 +302,71 @@ func cleanupIPv6FilterBlock(bin string, cidrs []string) {
 	if bin == "" {
 		return
 	}
-	for _, ch := range []string{"OUTPUT", "FORWARD"} {
-		for _, cidr := range cidrs {
+	for _, cidr := range cidrs {
+		outSpecs := [][]string{
+			{"-p", "tcp", "-d", cidr, "-m", "owner", "!", "--uid-owner", "0", "-j", "REJECT", "--reject-with", "tcp-reset"},
+			{"-p", "tcp", "-d", cidr, "-m", "owner", "!", "--uid-owner", "0", "-j", "DROP"},
+			{"-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset"},
+			{"-p", "tcp", "-d", cidr, "-j", "DROP"},
+		}
+		for _, spec := range outSpecs {
 			for i := 0; i < 4; i++ {
-				if runCmd(bin, "-t", "filter", "-D", ch, "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
-					break
-				}
-			}
-			for i := 0; i < 4; i++ {
-				if runCmd(bin, "-t", "filter", "-D", ch, "-p", "tcp", "-d", cidr, "-j", "DROP") != nil {
+				if runCmd(bin, append([]string{"-t", "filter", "-D", "OUTPUT"}, spec...)...) != nil {
 					break
 				}
 			}
 		}
+		for i := 0; i < 4; i++ {
+			if runCmd(bin, "-t", "filter", "-D", "FORWARD", "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
+				break
+			}
+		}
+		for i := 0; i < 4; i++ {
+			if runCmd(bin, "-t", "filter", "-D", "FORWARD", "-p", "tcp", "-d", cidr, "-j", "DROP") != nil {
+				break
+			}
+		}
 	}
+}
+
+func recordIPv6RuleState(installed, failed bool) {
+	ip6RulesInstalled.Store(installed)
+	ip6RulesFailed.Store(failed)
+	ensureDir()
+	if installed {
+		_ = os.WriteFile(path("ip6-nat-active"), []byte("1\n"), 0600)
+	} else {
+		_ = os.Remove(path("ip6-nat-active"))
+	}
+	if failed {
+		_ = os.WriteFile(path("ip6-nat-failed"), []byte("1\n"), 0600)
+	} else {
+		_ = os.Remove(path("ip6-nat-failed"))
+	}
+}
+
+func clearIPv6RuleState() {
+	ip6RulesInstalled.Store(false)
+	ip6RulesFailed.Store(false)
+	_ = os.Remove(path("ip6-nat-active"))
+	_ = os.Remove(path("ip6-nat-failed"))
+	_ = os.Remove(path("ip4-prerouting-active"))
+}
+
+func readIPv6RuleState() (installed, failed bool) {
+	installed = ip6RulesInstalled.Load()
+	if !installed {
+		if _, err := os.Stat(path("ip6-nat-active")); err == nil {
+			installed = true
+		}
+	}
+	failed = ip6RulesFailed.Load()
+	if !failed {
+		if _, err := os.Stat(path("ip6-nat-failed")); err == nil {
+			failed = true
+		}
+	}
+	return installed, failed
 }
 
 func setupRules() error {
@@ -281,13 +384,10 @@ func setupRules() error {
 	}
 	if ip6tables := findBin("ip6tables"); ip6tables != "" {
 		if err := iptSetup(ip6tables, uids, telegramV6, "TELEWEB", "IPv6"); err != nil {
-			// Not fatal: some kernels ship without usable ip6tables NAT; IPv6
-			// Telegram traffic (2001:b28::/32, 2a0a:f280::/32) then bypasses the WSS
-			// transport undiagnosed. rulesHealthy deliberately ignores the
-			// IPv6 family so the watchdog does not flap on such devices,
-			// so block direct IPv6 to force an immediate fallback to IPv4 WSS.
-			ip6RulesInstalled.Store(false)
-			ip6RulesFailed.Store(true)
+			// Not fatal: some kernels ship without usable ip6tables NAT; block
+			// direct Telegram IPv6 to force immediate fallback to IPv4 WSS and
+			// persist failure state so cross-process watchdog retries later.
+			recordIPv6RuleState(false, true)
 			setupIPv6FilterBlock(ip6tables, telegramV6)
 			if strings.Contains(err.Error(), "Table does not exist") || strings.Contains(err.Error(), "can't initialize") {
 				logf("redirect: kernel lacks IPv6 NAT table; blocking direct Telegram IPv6 to force instant IPv4 fallback")
@@ -296,12 +396,10 @@ func setupRules() error {
 			}
 		} else {
 			cleanupIPv6FilterBlock(ip6tables, telegramV6)
-			ip6RulesInstalled.Store(true)
-			ip6RulesFailed.Store(false)
+			recordIPv6RuleState(true, false)
 		}
 	} else {
-		ip6RulesInstalled.Store(false)
-		ip6RulesFailed.Store(false)
+		recordIPv6RuleState(false, false)
 	}
 	setupCallsBypass(findBin("iptables"))
 	setupCallsBypass(findBin("ip6tables"))
@@ -327,10 +425,9 @@ func cleanupRules() {
 	if redirectorSupported() || runtime.GOOS == "windows" {
 		return
 	}
-	ip6RulesInstalled.Store(false)
-	ip6RulesFailed.Store(false)
+	clearIPv6RuleState()
 	cleanupIPv6FilterBlock(findBin("ip6tables"), telegramV6)
-	_, uids := installedApps()
+	_, uids := loadCachedApps()
 	iptCleanup(findBin("iptables"), uids, "TELEWEB")
 	// Remove the previous release's IPv6 chain as well: setupRules installs
 	// TELEWEB into ip6tables whenever ip6tables exists, so cleanup must not
@@ -351,8 +448,21 @@ func familyRulesHealthy(bin string, cidrs []string) bool {
 			return false
 		}
 	}
-	return runCmd(bin, "-t", "nat", "-C", "OUTPUT", "-m", "owner", "!", "--uid-owner", "0", "-j", "TELEWEB") == nil ||
+	outputOK := runCmd(bin, "-t", "nat", "-C", "OUTPUT", "-m", "owner", "!", "--uid-owner", "0", "-j", "TELEWEB") == nil ||
+		(runCmd(bin, "-t", "nat", "-C", "OUTPUT", "-j", "TELEWEB_OUT") == nil && runCmd(bin, "-t", "nat", "-C", "TELEWEB_OUT", "-j", "TELEWEB") == nil) ||
 		runCmd(bin, "-t", "nat", "-C", "OUTPUT", "-j", "TELEWEB") == nil
+	if !outputOK {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(bin))
+	if !strings.Contains(base, "ip6") {
+		if _, err := os.Stat(path("ip4-prerouting-active")); err == nil {
+			if runCmd(bin, "-t", "nat", "-C", "PREROUTING", "-p", "tcp", "-j", "TELEWEB") != nil {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func rulesHealthy() bool {
@@ -383,7 +493,8 @@ const ip6RetryInterval = 5 * time.Minute
 // subprocesses on every watchdog tick; the flag stays set until a retry
 // succeeds.
 func retryFailedIPv6Rules() {
-	if !ip6RulesFailed.Load() {
+	_, failed := readIPv6RuleState()
+	if !failed {
 		return
 	}
 	now := time.Now().Unix()
@@ -399,7 +510,7 @@ func retryFailedIPv6Rules() {
 	}
 	_, uids := installedApps()
 	if err := iptSetup(bin, uids, telegramV6, "TELEWEB", "IPv6"); err != nil {
-		ip6RulesInstalled.Store(false)
+		recordIPv6RuleState(false, true)
 		setupIPv6FilterBlock(bin, telegramV6)
 		if !strings.Contains(err.Error(), "Table does not exist") && !strings.Contains(err.Error(), "can't initialize") {
 			logf("redirect: IPv6 rules retry failed: %v", err)
@@ -409,7 +520,6 @@ func retryFailedIPv6Rules() {
 	cleanupIPv6FilterBlock(bin, telegramV6)
 	setupCallsBypass(bin)
 	setupTetherMSS(bin)
-	ip6RulesInstalled.Store(true)
-	ip6RulesFailed.Store(false)
+	recordIPv6RuleState(true, false)
 	logf("redirect: IPv6 rules restored on retry; Telegram IPv6 is back on the WSS transport")
 }
