@@ -234,6 +234,19 @@ func TestWebUI_DesignAndA11yInvariants(t *testing.T) {
 	if strings.Contains(html, `class="sheet-drag" onclick=`) {
 		t.Fatal("index.html .sheet-drag must not bind duplicate inline onclick")
 	}
+	if strings.Contains(strings.ToLower(html), ` style="`) {
+		t.Fatal("index.html must not contain inline style attributes; use css classes")
+	}
+	for _, sym := range []string{`id="i-status-fill"`, `id="i-tune-fill"`, `id="i-logs-fill"`} {
+		if !strings.Contains(html, sym) {
+			t.Fatalf("index.html missing filled navigation symbol %s", sym)
+		}
+	}
+	for _, fid := range []string{"inputCustomDomain", "inputCustomWorker", "inputDCOverrides", "selectPoolSize", "selectTLSEvasion"} {
+		if !strings.Contains(html, `for="`+fid+`"`) {
+			t.Fatalf("index.html missing persistent <label for=%q>", fid)
+		}
+	}
 
 	baseCSS, err := os.ReadFile(filepath.Join(webroot, "css", "base.css"))
 	if err != nil {
@@ -242,16 +255,30 @@ func TestWebUI_DesignAndA11yInvariants(t *testing.T) {
 	if !strings.Contains(string(baseCSS), "font-size: 16px") && !strings.Contains(string(baseCSS), "font-size: 15px") {
 		t.Fatal("css/base.css must declare >= 15px root font-size on html, body")
 	}
+	globalResetRe := regexp.MustCompile(`\*\s*,\s*\*::before\s*,\s*\*::after\s*\{[^}]*margin\s*:\s*0`)
+	if globalResetRe.Match(baseCSS) {
+		t.Fatal("css/base.css must not reset margin/padding via universal * selector")
+	}
 
 	appCSS, err := os.ReadFile(filepath.Join(webroot, "css", "app.css"))
 	if err != nil {
 		t.Fatalf("read css/app.css: %v", err)
 	}
 	combinedCSS := string(baseCSS) + "\n" + string(appCSS)
-	for _, token := range []string{"--status-ok", "--status-warn", "--status-bad", ".slider:focus-visible", ".hex:focus-visible"} {
+	for _, token := range []string{
+		"--status-ok", "--status-warn", "--status-bad",
+		"--ease-effects", "--md-sys-color-scrim",
+		"@media (min-width: 600px)", ".m3e-progress",
+		"visibility: hidden", "visibility: visible",
+		".slider:focus-visible", ".hex:focus-visible",
+	} {
 		if !strings.Contains(combinedCSS, token) {
-			t.Fatalf("webroot CSS missing required token/selector %q", token)
+			t.Fatalf("webroot CSS missing required M3/M3E token/selector %q", token)
 		}
+	}
+	outlineTextRe := regexp.MustCompile(`color\s*:\s*var\(--md-sys-color-outline\)`)
+	if outlineTextRe.MatchString(html) || outlineTextRe.MatchString(combinedCSS) {
+		t.Fatal("index.html/CSS must not use --md-sys-color-outline as text foreground color (<4.5:1 in light theme)")
 	}
 
 	jsFiles, err := filepath.Glob(filepath.Join(webroot, "js", "*.js"))
@@ -263,11 +290,21 @@ func TestWebUI_DesignAndA11yInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", p, err)
 		}
-		lower := strings.ToLower(string(b))
+		src := string(b)
+		lower := strings.ToLower(src)
 		for _, badHex := range []string{"#4caf50", "#ff9800", "#f44336"} {
 			if strings.Contains(lower, badHex) {
 				t.Errorf("%s contains hardcoded status color %s instead of CSS token", filepath.Base(p), badHex)
 			}
+		}
+		if outlineTextRe.MatchString(src) {
+			t.Errorf("%s uses --md-sys-color-outline as text foreground color", filepath.Base(p))
+		}
+		if filepath.Base(p) == "theme.js" && !strings.Contains(src, "setBackgroundInert") {
+			t.Error("theme.js must enforce inert backdrop locking when modal bottom sheets open")
+		}
+		if filepath.Base(p) == "core.js" && !strings.Contains(src, `"203"`) {
+			t.Error("core.js DCS matrix must include CDN203")
 		}
 	}
 }

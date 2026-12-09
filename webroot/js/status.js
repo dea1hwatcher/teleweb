@@ -41,7 +41,7 @@ function render() {
     heroToggleLabel.textContent = "Запустить";
   } else if ((state.ws || 0) > 0) {
     heroState.textContent = "WebSocket активен";
-    heroSub.textContent = "DC1–DC5 в эфире" + appLabel;
+    heroSub.textContent = "DC1–DC5 · CDN203 в эфире" + appLabel;
     heroCard.classList.add("running");
     heroToggleLabel.textContent = "Остановить";
   } else if ((state.fail || 0) > 0) {
