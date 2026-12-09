@@ -11,13 +11,13 @@ async function testCFEndpoint(type) {
     const d = await api('cftest', { target: target });
     if (d && (d.reachable || d.ok)) {
       const popInfo = d.pop ? ` · PoP: ${escapeHTML(d.pop)}` : '';
-      resEl.innerHTML = `<span style="color:#4caf50;font-weight:500;">✓ Доступен (${d.latency_ms} мс${popInfo})</span>`;
+      resEl.innerHTML = `<span style="color:var(--status-ok, #6dd58c);font-weight:500;">✓ Доступен (${d.latency_ms} мс${popInfo})</span>`;
     } else {
       const err = (d && d.error) ? d.error : 'соединение не удалось';
-      resEl.innerHTML = `<span style="color:#f44336;font-weight:500;">✗ Недоступен (${escapeHTML(err)})</span>`;
+      resEl.innerHTML = `<span style="color:var(--status-bad, #ffb4ab);font-weight:500;">✗ Недоступен (${escapeHTML(err)})</span>`;
     }
   } catch (e) {
-    resEl.innerHTML = `<span style="color:#f44336;font-weight:500;">✗ Ошибка: ${escapeHTML(e.message || String(e))}</span>`;
+    resEl.innerHTML = `<span style="color:var(--status-bad, #ffb4ab);font-weight:500;">✗ Ошибка: ${escapeHTML(e.message || String(e))}</span>`;
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -113,14 +113,14 @@ async function runDiagnostics() {
 
     // Render diagnostic items
     list.innerHTML = items.map(item => {
-      let icon = '<span style="color:#4caf50;font-weight:bold;margin-right:8px;">✓</span>';
+      let icon = '<span style="color:var(--status-ok, #6dd58c);font-weight:bold;margin-right:8px;">✓</span>';
       let col = 'var(--md-sys-color-on-surface)';
       if (item.ok === false) {
-        icon = '<span style="color:#f44336;font-weight:bold;margin-right:8px;">✗</span>';
-        col = '#f44336';
+        icon = '<span style="color:var(--status-bad, #ffb4ab);font-weight:bold;margin-right:8px;">✗</span>';
+        col = 'var(--status-bad, #ffb4ab)';
       } else if (item.warn) {
-        icon = '<span style="color:#ff9800;font-weight:bold;margin-right:8px;">!</span>';
-        col = 'var(--md-sys-color-outline)';
+        icon = '<span style="color:var(--status-warn, #f0c14b);font-weight:bold;margin-right:8px;">!</span>';
+        col = 'var(--md-sys-color-on-surface-variant)';
       }
       return `
         <div class="list-item" style="padding:6px 0; font-size:13px; color:${col};">
@@ -132,7 +132,7 @@ async function runDiagnostics() {
 
   } catch (err) {
     list.innerHTML = `
-      <div class="list-item" style="padding:6px 0; font-size:13px; color:#f44336;">
+      <div class="list-item" style="padding:6px 0; font-size:13px; color:var(--status-bad, #ffb4ab);">
         <span style="font-weight:bold;margin-right:8px;">✗</span>
         <span class="li-text">Ошибка опроса API: ${escapeHTML(err.message || String(err))}</span>
       </div>

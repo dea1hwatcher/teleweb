@@ -3,13 +3,13 @@ let state = null;
 let busy = false;
 let refreshing = false;
 let appsListSignature = "";
+let lastLogRendered = null;
 
 // UI Rendering
 function render() {
   const heroCard = $("hero-card");
   const heroState = $("hero-state");
   const heroSub = $("hero-sub");
-  const heroToggle = $("hero-toggle");
   const heroToggleLabel = $("hero-toggle-label");
 
   const on = !!(state && state.enabled);
@@ -74,9 +74,11 @@ function render() {
   $("meta-ws").textContent = String((state && state.ws) || 0);
 
   // Telegram Apps List — rebuilt only when the app set actually changes:
-  // it carries heavy base64 icons and runs every poll tick.
+  // avoid JSON-serializing large base64 icons on every 3s poll tick.
   const appsList = $("appsList");
-  const appsSignature = JSON.stringify((state && state.apps) || []);
+  const appsSignature = ((state && state.apps) || []).map(a =>
+    `${a.uid || 0}:${a.pkg || ""}:${a.name || ""}:${a.iconMonet ? a.iconMonet.length : 0}:${a.iconNormal ? a.iconNormal.length : 0}`
+  ).join("|");
   if (appsList && appsSignature !== appsListSignature) {
     appsListSignature = appsSignature;
     appsList.innerHTML = "";
@@ -156,13 +158,17 @@ function render() {
     $("btnNetRenew").hidden = !!(state && state.isAndroid === false);
   }
 
-  // Log View with Smart Auto-Scroll
+  // Log View with Smart Auto-Scroll (only touch DOM when log text actually changes)
   const logView = $("logView");
   if (logView && state) {
-    const atBottom = logView.scrollHeight - logView.scrollTop <= logView.clientHeight + 48;
-    logView.textContent = state.log || "Журнал пуст";
-    if (atBottom) {
-      logView.scrollTop = logView.scrollHeight;
+    const nextLog = state.log || "Журнал пуст";
+    if (nextLog !== lastLogRendered) {
+      const atBottom = logView.scrollHeight - logView.scrollTop <= logView.clientHeight + 48;
+      logView.textContent = nextLog;
+      lastLogRendered = nextLog;
+      if (atBottom) {
+        logView.scrollTop = logView.scrollHeight;
+      }
     }
   }
   // Repeated lines are folded into "[last message repeated N times]" summaries;
@@ -211,16 +217,14 @@ $("hero-toggle").addEventListener("click", async () => {
   render();
 });
 
-// Hero Restart
+// Hero Restart (atomic single API call)
 $("hero-restart").addEventListener("click", async () => {
   if (busy) return;
   haptic(20);
   busy = true;
   toast("Перезапуск перехватчика…");
   try {
-    await api("set", { enabled: false });
-    await new Promise(r => setTimeout(r, 600));
-    state = await api("set", { enabled: true });
+    state = await api("restart");
     toast("Перехватчик успешно перезапущен");
   } catch (e) {
     toast(e.message);

@@ -518,7 +518,7 @@ function onHexInput(val) {
 
 function resetTheme() {
   haptic(12);
-  ['m3_seed', 'm3_mode', 'm3_amoled', 'm3_monochrome', 'm3_last_color_seed', 'm3_is_monet'].forEach(k => store.del(k));
+  ['m3_seed', 'm3_mode', 'm3_amoled', 'm3_monochrome', 'm3_last_color_seed'].forEach(k => store.del(k));
   currentMode = 'auto';
   currentSeed = systemSeed();
   applyTheme();
@@ -561,7 +561,6 @@ async function detectSystemMonet(showToastNotice) {
     } catch (_) {}
   }
   if (!hex) hex = systemSeed();
-  store.set('m3_is_monet', 'true');
   applyMonet(hex);
   if (typeof render === 'function') render();
   if (showToastNotice) toast('Цвет обоев: ' + hex.toUpperCase());
@@ -637,31 +636,34 @@ function initSheetDrag(sheet) {
   if (!sheet) return;
   const zone = sheet.querySelector('.sheet-drag') || sheet;
   const closeFn = sheetPair(sheet).close;
-  let y0 = null, dy = 0, dragged = false;
+  let y0 = null, dy = 0, dragged = false, pointerId = null;
 
-  // Mouse/pen only: on touch devices initSheetSwipe owns the gesture (velocity
-  // physics + scroll interplay); running both double-drags the sheet.
+  // Handle drags on the pill (.sheet-drag) support mouse, pen, and touch;
+  // sheet body touch swipes are managed by initSheetSwipe with scroll interplay.
   zone.addEventListener('pointerdown', (e) => {
-    if (e.pointerType !== 'mouse') return;
+    const onHandle = !!e.target.closest('.sheet-drag');
+    if (e.pointerType !== 'mouse' && !onHandle) return;
     if (e.target.closest('input, button:not(.sheet-drag), .wheel, .swatch-dot')) return;
     y0 = e.clientY;
     dy = 0;
     dragged = false;
+    pointerId = e.pointerId;
     sheet.style.transition = 'none';
     try { zone.setPointerCapture(e.pointerId); } catch (_) {}
   });
 
   zone.addEventListener('pointermove', (e) => {
-    if (y0 === null || e.pointerType !== 'mouse') return;
+    if (y0 === null || e.pointerId !== pointerId) return;
     dy = Math.max(0, e.clientY - y0);
     if (dy > 4) dragged = true;
     sheet.style.transform = 'translateY(' + dy + 'px)';
     sheetScrimFollow(sheet, dy);
   });
 
-  const end = () => {
-    if (y0 === null) return;
+  const end = (e) => {
+    if (y0 === null || e.pointerId !== pointerId) return;
     y0 = null;
+    pointerId = null;
     sheet.style.transition = '';
     sheetScrimRelease(sheet);
     if (dy > Math.min(120, sheet.offsetHeight * 0.25)) {

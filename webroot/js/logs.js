@@ -46,8 +46,31 @@ async function exportLogs() {
     }
   }
 
-  // Web Browser Fallback
-  const text = $("logView").textContent || "";
+  // Web Browser Fallback: request redacted diagnostics bundle with status + log tail
+  let text = "";
+  try {
+    const diag = await api("exportDiagnostics");
+    if (diag) {
+      const header = [
+        "==========================================",
+        "TeleWEB Diagnostics Export",
+        "Date: " + new Date().toISOString(),
+        "Platform: " + (diag.platform || "unknown") + " (" + (diag.version || "unknown") + ")",
+        "Uptime: " + (diag.uptime || "0s"),
+        "==========================================",
+        "",
+        "--- STATUS ---",
+        JSON.stringify(diag.status || {}, null, 2),
+        "",
+        "--- LOG TAIL (REDACTED) ---",
+        diag.log || ""
+      ].join("\n");
+      text = header;
+    }
+  } catch (_) {}
+  if (!text) {
+    text = $("logView").textContent || "";
+  }
   if (!text || text === "Loading logs…" || text === "Log is empty" || text === "Загрузка журнала…" || text === "Журнал пуст") {
     toast("Журнал пуст");
     return;
@@ -98,18 +121,21 @@ async function exportLogs() {
 }
 $("btn-export-logs").addEventListener("click", exportLogs);
 
-// Log Action: Clear
+// Log Action: Clear (uses unified backend clearlogs so logFile handle is closed safely)
 async function clearLogs() {
+  if (busy) return;
   haptic(15);
-  if (hasBridge() || hasDesktopBridge()) {
-    try {
-      await kexec(`> /data/adb/teleweb/daemon.log 2>/dev/null; > /data/adb/teleweb/tgws.log 2>/dev/null; > /data/adb/teleweb/supervisor.log 2>/dev/null; > /data/adb/teleweb/watchdog.log 2>/dev/null`);
-    } catch (_) {}
-  } else {
-    try { await api("clearlogs"); } catch (_) {}
+  busy = true;
+  try {
+    await api("clearlogs");
+    if (state) state.log = "";
+    lastLogRendered = "Журнал пуст";
+    $("logView").textContent = "Журнал пуст";
+    toast("Журналы очищены");
+  } catch (e) {
+    toast("Ошибка очистки: " + (e.message || e));
+  } finally {
+    busy = false;
   }
-  if (state) state.log = "";
-  $("logView").textContent = "Журнал пуст";
-  toast("Журналы очищены");
 }
 $("btn-clear-logs").addEventListener("click", clearLogs);
