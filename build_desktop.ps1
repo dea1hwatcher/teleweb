@@ -40,7 +40,7 @@ foreach ($arch in @("amd64", "arm64")) {
 Add-Type -AssemblyName System.IO.Compression
 $tarExe = if ($env:SystemRoot) { Join-Path $env:SystemRoot "System32\tar.exe" } else { "tar" }
 $hasTar = [bool](Get-Command $tarExe -ErrorAction SilentlyContinue)
-foreach ($dir in Get-ChildItem $DistDir -Directory) {
+foreach ($dir in Get-ChildItem $DistDir -Directory -Filter "teleweb-linux-*") {
     if (-not $env:SystemRoot) {
         # Shell scripts must stay executable inside the Linux packages.
         Get-ChildItem $dir.FullName -Filter "*.sh" | ForEach-Object { chmod +x $_.FullName }
@@ -58,16 +58,16 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
     for root, _, files in os.walk(src):
         for fname in sorted(files):
             full = os.path.join(root, fname)
-            rel = os.path.relpath(full, src).replace("\\", "/")
+            rel = os.path.relpath(full, src).replace(os.sep, "/")
             zi = zipfile.ZipInfo(rel)
             zi.create_system = 3
             zi.compress_type = zipfile.ZIP_DEFLATED
-            is_exec = rel.endswith(".sh") or fname in ("tgws",)
+            is_exec = rel.endswith(".sh") or fname == "tgws"
             zi.external_attr = (0o100755 if is_exec else 0o100644) << 16
             with open(full, "rb") as fp:
                 zf.writestr(zi, fp.read())
 '@
-        & $pyCmd.Source -c $pyScript $dir.FullName $zip
+        $pyScript | & $pyCmd.Source - $dir.FullName $zip
         if ($LASTEXITCODE -eq 0) { $packedWithPy = $true }
     }
     if (-not $packedWithPy) {
