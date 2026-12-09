@@ -1,0 +1,96 @@
+name: check
+
+on:
+  push:
+    branches: [dev, android, win, linux, master]
+  pull_request:
+    branches: [dev, android, win, linux, master]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reject unresolved merge conflict markers
+        run: |
+          if git grep -nE '^(<<<<<<< |=======$|>>>>>>> )' -- ':!*.md'; then
+            echo "::error::Unresolved merge conflict marker found"
+            exit 1
+          fi
+
+      - name: Reject forced GOMEMLIMIT in shell scripts
+        run: |
+          if git grep -nE '^[[:space:]]*export[[:space:]]+GOMEMLIMIT' -- '*.sh'; then
+            echo "::error::Launch scripts must never export GOMEMLIMIT"
+            exit 1
+          fi
+
+      - name: Validate shell scripts
+        run: |
+          shopt -s nullglob
+          scripts=(*.sh desktop/linux/*.sh desktop/linux/docker-e2e/*.sh)
+          for s in "${scripts[@]}"; do
+            echo "Checking syntax: $s"
+            sh -n "$s"
+          done
+
+      - name: Validate WebUI static modules and JS syntax
+        if: hashFiles('webroot/index.html') != ''
+        run: |
+          if [ -d webroot/js ]; then
+            for js in webroot/js/*.js; do
+              echo "Syntax check: $js"
+              node --check "$js"
+            done
+          fi
+          if [ -f tests/webui/test_static.js ]; then
+            node tests/webui/test_static.js
+          fi
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+          cache-dependency-path: src/go.sum
+
+      - name: Check Go formatting
+        run: |
+          cd src
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet and unit tests (Linux/cross-branch core)
+        run: |
+          cd src
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Run go vet (Windows nativegui)
+        if: hashFiles('src/redirect_windows.go') != ''
+        run: |
+          cd src
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -tags nativegui ./...
+
+      - name: Verify cross-compilation targets
+        run: |
+          cd src
+          for spec in "linux amd64" "linux arm64" "linux 386"; do
+            set -- $spec
+            echo "Building $1/$2..."
+            GOOS=$1 GOARCH=$2 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /dev/null .
+          done
+          echo "Building linux/arm (GOARM=7)..."
+          GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /dev/null .
+          if [ -f redirect_windows.go ]; then
+            for arch in amd64 386 arm64; do
+              echo "Building windows/$arch (nativegui)..."
+              GOOS=windows GOARCH=$arch CGO_ENABLED=0 go build -tags nativegui -trimpath -ldflags "-s -w -H=windowsgui" -o /dev/null .
+            done
+          fi
