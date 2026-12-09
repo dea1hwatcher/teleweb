@@ -64,7 +64,7 @@ func loadRemoteCFDomainsCache() {
 	seen := map[string]bool{}
 	for _, line := range strings.Split(string(b), "\n") {
 		d := strings.ToLower(strings.TrimSpace(line))
-		if d == "" || strings.HasPrefix(d, "#") || !domainPattern.MatchString(d) || seen[d] {
+		if d == "" || strings.HasPrefix(d, "#") || !domainPattern.MatchString(d) || d == "web.telegram.org" || strings.HasSuffix(d, ".web.telegram.org") || seen[d] {
 			continue
 		}
 		seen[d] = true
@@ -74,6 +74,7 @@ func loadRemoteCFDomainsCache() {
 		dynamicCFMu.Lock()
 		dynamicCFDomains = domains
 		dynamicCFMu.Unlock()
+		invalidateCfgFileCache("cf-domains")
 		logf("cf-domains: loaded cached pool from cf-domains.remote (%d domains)", len(domains))
 	}
 }
@@ -169,6 +170,7 @@ func refreshCFDomains(ctx context.Context) error {
 	dynamicCFMu.Lock()
 	dynamicCFDomains = domains
 	dynamicCFMu.Unlock()
+	invalidateCfgFileCache("cf-domains")
 	saveRemoteCFDomainsCache(domains)
 	logf("cf-domains: successfully updated Cloudflare domains pool from network (%d domains)", len(domains))
 	return nil

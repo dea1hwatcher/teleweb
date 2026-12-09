@@ -329,3 +329,22 @@ func TestShouldWarnFDPressure(t *testing.T) {
 		t.Fatal("unlimited max uint64 must not warn")
 	}
 }
+
+func TestRedactSensitive_IPv6AndQueryTokens(t *testing.T) {
+	in := "2026-12-09 12:34:56 dst=2a0a:f280:1::42 local=::1 unspec=:: peer=fe80::1ff:fe23:4567:890a ipv4=192.168.1.55 loop=127.0.0.1 worker=https://w.workers.dev/ws?token=supersecret&key=abc123"
+	got := redactSensitive(in)
+
+	for _, leaked := range []string{"2a0a:f280:1::42", "fe80::1ff:fe23:4567:890a", "192.168.1.55", "supersecret", "abc123"} {
+		if strings.Contains(got, leaked) {
+			t.Errorf("redactSensitive leaked %q in %q", leaked, got)
+		}
+	}
+	for _, kept := range []string{"12:34:56", "local=::1", "unspec=::", "loop=127.0.0.1", "192.168.***.***"} {
+		if !strings.Contains(got, kept) {
+			t.Errorf("redactSensitive altered allowed token %q in %q", kept, got)
+		}
+	}
+	if gotW := redactWorkerTarget("https://w.workers.dev/ws?token=mysecret&auth=foo"); strings.Contains(gotW, "mysecret") || strings.Contains(gotW, "foo") {
+		t.Fatalf("redactWorkerTarget leaked secret query params: %q", gotW)
+	}
+}

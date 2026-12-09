@@ -62,7 +62,6 @@ var (
 	routeCacheDisk     = map[string]persistedRoute{}
 	routeHealthMu      sync.RWMutex
 	routeHealth        = map[string]routeHealthState{} // host -> repeated early remote-close state
-	cfBalanceSeq       uint64
 	cfFrontSeq         uint64
 	dcDomainAffinityMu sync.RWMutex
 	dcDomainAffinity   = map[int]string{} // dc -> preferred working front domain
@@ -78,7 +77,7 @@ var (
 	}
 	frameBufPool = sync.Pool{
 		New: func() any {
-			b := make([]byte, 64*1024)
+			b := make([]byte, 64*1024+14)
 			return &b
 		},
 	}
@@ -251,32 +250,16 @@ func startSignalLogger() {
 	go func() {
 		for sig := range ch {
 			logf("process: received signal %s; shutting down gracefully", sig)
+			flushLogDedupe()
 			runShutdownHooks()
+			flushLogDedupe()
 			os.Exit(0)
 		}
 	}()
 }
 
 func processMemoryBytes() (current, peak int64) {
-	// Linux /proc reports resident set size and its high-water mark in kB.
-	// Reading our own status file is cheap and avoids spawning `ps` on Android.
-	b, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		return 0, 0
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		var value int64
-		if strings.HasPrefix(line, "VmRSS:") {
-			if _, err := fmt.Sscanf(strings.TrimPrefix(line, "VmRSS:"), "%d", &value); err == nil {
-				current = value * 1024
-			}
-		} else if strings.HasPrefix(line, "VmHWM:") {
-			if _, err := fmt.Sscanf(strings.TrimPrefix(line, "VmHWM:"), "%d", &value); err == nil {
-				peak = value * 1024
-			}
-		}
-	}
-	return current, peak
+	return osProcessMemoryBytes()
 }
 
 // fillGCStats overlays this process's GC telemetry on the snapshot. During the
@@ -343,11 +326,19 @@ func fillGCStats(s *Status) {
 // a CLI process reports on a running daemon. A new status field is added
 // here exactly once.
 func buildStatus(apps []App) Status {
+	return buildStatusBase(apps, true)
+}
+
+func buildStatusBase(apps []App, includeLog bool) Status {
+	logTail := ""
+	if includeLog {
+		logTail = tailLog(60)
+	}
 	s := Status{
 		Enabled:        readEnabled(),
 		Port:           defaultPort,
 		Apps:           apps,
-		Log:            tailLog(60),
+		Log:            logTail,
 		CFPriority:     readCFPriority(),
 		CFBalance:      readCFBalance(),
 		CustomCFDomain: readCustomCFDomain(),
@@ -409,11 +400,7 @@ func liveMetrics(s *Status) {
 // live counters, without the app list and the log tail, which status() rebuilds
 // from apps.json and the log file for the API answer.
 func statusMetrics() Status {
-	s := buildStatus(nil)
-	// The persisted snapshot is rewritten every five seconds and its log tail
-	// is never read back: status() rebuilds it from the log file for the API
-	// answer. buildStatus fills Log for that answer, so drop it here.
-	s.Log = ""
+	s := buildStatusBase(nil, false)
 	liveMetrics(&s)
 	return s
 }
@@ -433,16 +420,23 @@ func status() Status {
 		}
 	}
 	apps, _ := installedApps()
+	running := pidAlive()
 	if b, e := os.ReadFile(path("status.json")); e == nil {
 		var file Status
 		if json.Unmarshal(b, &file) == nil {
 			s := buildStatus(apps)
-			s.Running = pidAlive()
+			s.Running = running
 			// Live metrics come from the daemon's persisted snapshot: this
 			// process may be a CLI invocation whose own counters are empty.
-			s.Uptime = file.Uptime
-			s.Active = file.Active
-			s.WS = file.WS
+			if running {
+				s.Uptime = file.Uptime
+				s.Active = file.Active
+				s.WS = file.WS
+				// The redirector state belongs to the live daemon, not this process.
+				s.Redirector = file.Redirector
+			} else {
+				s.Redirector = false
+			}
 			s.Fail = file.Fail
 			s.NonMTProto = file.NonMTProto
 			s.DC = file.DC
@@ -456,11 +450,9 @@ func status() Status {
 			s.GCPauseAvgMs = file.GCPauseAvgMs
 			s.HeapLiveBytes = file.HeapLiveBytes
 			s.LogSuppressed = file.LogSuppressed
-			if globalWsPool == nil {
+			if globalWsPool == nil && running {
 				s.PoolHits, s.PoolMisses, s.PoolIdle = file.PoolHits, file.PoolMisses, file.PoolIdle
 			}
-			// The redirector state belongs to the daemon, not this process.
-			s.Redirector = file.Redirector
 			// Telemetry captured by this process (if any) is fresher than
 			// the file; otherwise fall back to the persisted values.
 			if s.LastCFPoP == "" {
@@ -473,12 +465,10 @@ func status() Status {
 		}
 	}
 	s := buildStatus(apps)
-	s.Running = pidAlive()
-	s.Uptime = int64(time.Since(startAt).Seconds())
-	s.Active = atomic.LoadInt64(&active)
-	s.WS = atomic.LoadInt64(&wsCount)
-	s.Fail = atomic.LoadInt64(&failCnt)
-	s.NonMTProto = atomic.LoadInt64(&nonMTProtoCnt)
+	s.Running = running
+	if !running {
+		s.Redirector = false
+	}
 	s.DC = map[string]int{}
 	return s
 }
@@ -512,39 +502,50 @@ func executeAPICommand(q apiRequest) (any, error) {
 		logf("WebUI resume: redirection rules reapplied without restarting live daemon")
 		return status(), nil
 	case "restart":
-		stopWatchdog()
-		stopServer()
-		if err := writeEnabled(true); err != nil {
-			return nil, err
-		}
-		if err := startRuntime(6*time.Second, 1); err != nil {
+		if err := withRuntimeLock(func() error {
+			stopWatchdogUnlocked()
+			stopServerUnlocked()
+			if err := writeEnabled(true); err != nil {
+				return err
+			}
+			return startRuntimeUnlocked(6*time.Second, 1)
+		}); err != nil {
 			return nil, err
 		}
 		logf("API restart: daemon restarted and redirection rules reapplied")
 		return status(), nil
 	case "set", "setConfig":
-		if q.Enabled != nil {
-			if err := writeEnabled(*q.Enabled); err != nil {
-				return nil, err
-			}
-			if *q.Enabled {
-				if err := startRuntime(4*time.Second, 1); err != nil {
-					_ = writeEnabled(false)
-					updateModuleDescription("status: failed ⚠️")
-					return nil, err
-				}
-				updateModuleDescription(currentStatusDesc())
-			} else {
-				stopWatchdog()
-				stopServer()
-				updateModuleDescription("status: disabled ❌")
+		// Pre-validate all constrained string parameters before mutating any files or
+		// toggling the running daemon so invalid input never leaves partial config.
+		if q.CustomCFDomain != nil {
+			d := strings.ToLower(strings.TrimSpace(*q.CustomCFDomain))
+			if d != "" && (!domainPattern.MatchString(d) || strings.HasSuffix(d, ".web.telegram.org") || d == "web.telegram.org") {
+				return nil, fmt.Errorf("invalid domain: %s", d)
 			}
 		}
+		if q.CustomCFWorker != nil {
+			if _, err := validateWorkerAddress(*q.CustomCFWorker); err != nil {
+				return nil, err
+			}
+		}
+		if q.DCOverrides != nil {
+			if _, err := validateDCOverrides(*q.DCOverrides); err != nil {
+				return nil, err
+			}
+		}
+		if q.TLSEvasion != nil {
+			if _, ok := normalizeTLSEvasionMode(*q.TLSEvasion); !ok {
+				return nil, fmt.Errorf("invalid tls_evasion mode: %q", *q.TLSEvasion)
+			}
+		}
+
 		if q.CFPriority != nil {
 			if err := writeCFPriority(*q.CFPriority); err != nil {
 				return nil, err
 			}
-			updateModuleDescription(currentStatusDesc())
+			if q.Enabled == nil {
+				updateModuleDescription(currentStatusDesc())
+			}
 		}
 		if q.CFBalance != nil {
 			if err := writeCFBalance(*q.CFBalance); err != nil {
@@ -608,16 +609,48 @@ func executeAPICommand(q apiRequest) (any, error) {
 			resetDoHIdleConnections()
 			resetH2IdleConnections()
 		}
+		if q.Enabled != nil {
+			if err := withRuntimeLock(func() error {
+				if err := writeEnabled(*q.Enabled); err != nil {
+					return err
+				}
+				if *q.Enabled {
+					if err := startRuntimeUnlocked(4*time.Second, 1); err != nil {
+						_ = writeEnabled(false)
+						updateModuleDescription("status: failed ⚠️")
+						return err
+					}
+					updateModuleDescription(currentStatusDesc())
+				} else {
+					stopWatchdogUnlocked()
+					stopServerUnlocked()
+					updateModuleDescription("status: disabled ❌")
+				}
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		}
 		return status(), nil
 	case "clearlogs":
 		flushLogDedupe()
+		rotateMu.Lock()
+		logMu.Lock()
+		if logFile != nil {
+			_ = logFile.Close()
+			logFile = nil
+		}
 		for _, name := range []string{"tgws.log", "daemon.log", "supervisor.log", "watchdog.log"} {
 			_ = os.Truncate(path(name), 0)
 		}
+		logMu.Unlock()
+		rotateMu.Unlock()
 		return map[string]any{"cleared": true}, nil
 	case "exportDiagnostics", "export_diagnostics":
+		st := status()
+		st.CustomCFWorker = redactWorkerTarget(st.CustomCFWorker)
 		diag := map[string]any{
-			"status":   status(),
+			"status":   st,
 			"version":  runtimeVersion(),
 			"platform": runtime.GOOS + "/" + runtime.GOARCH,
 			"uptime":   time.Since(startAt).Round(time.Second).String(),
@@ -679,11 +712,7 @@ func executeAPICommand(q apiRequest) (any, error) {
 // spawning a child for every click.
 var apiDispatch = executeAPICommand
 
-func executeAPIPayload(arg string) ([]byte, error) {
-	b, err := apiPayload([]byte(arg))
-	if err != nil {
-		return json.Marshal(map[string]any{"ok": false, "error": err.Error()})
-	}
+func executeAPIJSON(b []byte) ([]byte, error) {
 	var q apiRequest
 	if err := json.Unmarshal(b, &q); err != nil {
 		return json.Marshal(map[string]any{"ok": false, "error": err.Error()})
@@ -693,6 +722,14 @@ func executeAPIPayload(arg string) ([]byte, error) {
 		return json.Marshal(map[string]any{"ok": false, "error": err.Error()})
 	}
 	return json.Marshal(map[string]any{"ok": true, "data": res})
+}
+
+func executeAPIPayload(arg string) ([]byte, error) {
+	b, err := apiPayload([]byte(arg))
+	if err != nil {
+		return json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+	}
+	return executeAPIJSON(b)
 }
 
 func apiMain(arg string) {
@@ -808,28 +845,32 @@ func main() {
 			}
 			return
 		case "boot":
-			// Clean up stale instances from prior boot or upgrade
-			stopWatchdog()
-			stopServer()
-			if !readEnabled() {
-				updateModuleDescription("status: disabled ❌")
-				fmt.Println("TeleWEB disabled")
-				return
-			}
-			// Start the listener before installing REDIRECT rules: rules that
-			// point at a not-yet-listening port blackhole Telegram traffic.
-			if e := startRuntime(4*time.Second, 5); e != nil {
+			if e := withRuntimeLock(func() error {
+				// Clean up stale instances from prior boot or upgrade
+				stopWatchdogUnlocked()
+				stopServerUnlocked()
+				if !readEnabled() {
+					updateModuleDescription("status: disabled ❌")
+					fmt.Println("TeleWEB disabled")
+					return nil
+				}
+				// Start the listener before installing REDIRECT rules: rules that
+				// point at a not-yet-listening port blackhole Telegram traffic.
+				if e := startRuntimeUnlocked(4*time.Second, 5); e != nil {
+					return e
+				}
+				updateModuleDescription(currentStatusDesc())
+				fmt.Println("TeleWEB transport started")
+				return nil
+			}); e != nil {
 				logf("boot: failed to start runtime: %v", e)
 				fmt.Fprintln(os.Stderr, e)
 				updateModuleDescription("status: failed ⚠️")
 				os.Exit(1)
 			}
-			updateModuleDescription(currentStatusDesc())
-			fmt.Println("TeleWEB transport started")
 			return
 		case "stop":
-			stopWatchdog()
-			stopServer()
+			stopAllRuntime()
 			updateModuleDescription("status: disabled ❌")
 			fmt.Println("TeleWEB stopped")
 			return
@@ -973,6 +1014,7 @@ func serveOnPort(port int) {
 		globalWsPool.Warmup([]int{1, 2, 4})
 	}
 	registerShutdownHook(func() {
+		flushLogDedupe()
 		_ = ln.Close()
 		if globalWsPool != nil {
 			globalWsPool.Close()
@@ -983,6 +1025,7 @@ func serveOnPort(port int) {
 		}
 		cleanupRules()
 		_ = os.Remove(path("tgws.pid"))
+		flushLogDedupe()
 	})
 	go func() {
 		t := time.NewTicker(time.Hour)
@@ -1091,9 +1134,21 @@ func serveOnPort(port int) {
 }
 
 var (
-	reIPv4 = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b`)
-	reIPv6 = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b`)
+	reIPv4          = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b`)
+	reIPv6Candidate = regexp.MustCompile(`(?i)[0-9a-f]*:[0-9a-f:]*:[0-9a-f]*`)
+	reSecretParam   = regexp.MustCompile(`(?i)([?&](?:token|key|secret|auth|password)=)[^&\s"'<>]+`)
 )
+
+func redactWorkerTarget(w string) string {
+	w = strings.TrimSpace(w)
+	if w == "" {
+		return ""
+	}
+	if q := strings.IndexByte(w, '?'); q != -1 {
+		w = w[:q] + "?[redacted]"
+	}
+	return w
+}
 
 func redactSensitive(s string) string {
 	s = reIPv4.ReplaceAllStringFunc(s, func(ip string) string {
@@ -1106,12 +1161,17 @@ func redactSensitive(s string) string {
 		}
 		return "[ip-redacted]"
 	})
-	s = reIPv6.ReplaceAllStringFunc(s, func(ip string) string {
-		if ip == "::1" || ip == "::" {
-			return ip
+	s = reIPv6Candidate.ReplaceAllStringFunc(s, func(cand string) string {
+		addr, err := netip.ParseAddr(cand)
+		if err != nil || !addr.Is6() {
+			return cand
+		}
+		if addr == netip.IPv6Loopback() || addr.IsUnspecified() {
+			return cand
 		}
 		return "[ipv6-redacted]"
 	})
+	s = reSecretParam.ReplaceAllString(s, `${1}[redacted]`)
 	return s
 }
 

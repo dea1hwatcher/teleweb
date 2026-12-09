@@ -198,3 +198,76 @@ func TestWebUIStaticAssetsAndFileServer(t *testing.T) {
 		}
 	}
 }
+
+func TestWebUIHandler_RejectsOversizePayloadAndNonLoopback(t *testing.T) {
+	handler := newWebUIHandler(http.NotFoundHandler())
+	oversized := strings.Repeat("A", (1<<20)+128)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17842/api", strings.NewReader(oversized))
+	req.Host = "127.0.0.1:17842"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized /api body status = %d, want %d (413)", rec.Code, http.StatusRequestEntityTooLarge)
+	}
+
+	if loopbackName("0.0.0.0:17842") {
+		t.Fatal("0.0.0.0:17842 must not be considered loopback")
+	}
+	if !loopbackName("[::1]:17842") {
+		t.Fatal("[::1]:17842 should be allowed as loopback")
+	}
+}
+
+func TestWebUI_DesignAndA11yInvariants(t *testing.T) {
+	webroot := filepath.Join("..", "webroot")
+	if _, err := os.Stat(filepath.Join(webroot, "index.html")); err != nil {
+		if os.IsNotExist(err) {
+			t.Skip("webroot/index.html not present on this branch")
+		}
+		t.Fatalf("stat webroot/index.html: %v", err)
+	}
+	htmlBytes, err := os.ReadFile(filepath.Join(webroot, "index.html"))
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	html := string(htmlBytes)
+	if strings.Contains(html, `class="sheet-drag" onclick=`) {
+		t.Fatal("index.html .sheet-drag must not bind duplicate inline onclick")
+	}
+
+	baseCSS, err := os.ReadFile(filepath.Join(webroot, "css", "base.css"))
+	if err != nil {
+		t.Fatalf("read css/base.css: %v", err)
+	}
+	if !strings.Contains(string(baseCSS), "font-size: 16px") && !strings.Contains(string(baseCSS), "font-size: 15px") {
+		t.Fatal("css/base.css must declare >= 15px root font-size on html, body")
+	}
+
+	appCSS, err := os.ReadFile(filepath.Join(webroot, "css", "app.css"))
+	if err != nil {
+		t.Fatalf("read css/app.css: %v", err)
+	}
+	combinedCSS := string(baseCSS) + "\n" + string(appCSS)
+	for _, token := range []string{"--status-ok", "--status-warn", "--status-bad", ".slider:focus-visible", ".hex:focus-visible"} {
+		if !strings.Contains(combinedCSS, token) {
+			t.Fatalf("webroot CSS missing required token/selector %q", token)
+		}
+	}
+
+	jsFiles, err := filepath.Glob(filepath.Join(webroot, "js", "*.js"))
+	if err != nil || len(jsFiles) == 0 {
+		t.Fatalf("glob webroot/js/*.js: %v (%d)", err, len(jsFiles))
+	}
+	for _, p := range jsFiles {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		lower := strings.ToLower(string(b))
+		for _, badHex := range []string{"#4caf50", "#ff9800", "#f44336"} {
+			if strings.Contains(lower, badHex) {
+				t.Errorf("%s contains hardcoded status color %s instead of CSS token", filepath.Base(p), badHex)
+			}
+		}
+	}
+}

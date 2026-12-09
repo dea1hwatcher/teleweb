@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,10 @@ func cmdWebUI(addr string) {
 	if addr == "" {
 		addr = "127.0.0.1:17842"
 	}
+	if !loopbackName(addr) {
+		fmt.Fprintf(os.Stderr, "webui: refusing non-loopback bind address %q\n", addr)
+		os.Exit(1)
+	}
 	root := findWebroot()
 	var static http.Handler
 	source := root
@@ -31,7 +36,14 @@ func cmdWebUI(addr string) {
 	}
 	logf("WebUI listening on http://%s (root: %s)", addr, source)
 	fmt.Printf("TeleWEB WebUI: http://%s\n", addr)
-	srv := &http.Server{Addr: addr, Handler: newWebUIHandler(static), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           newWebUIHandler(static),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	if err := srv.ListenAndServe(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -50,8 +62,14 @@ func newWebUIHandler(static http.Handler) http.Handler {
 			http.Error(w, "POST only", http.StatusMethodNotAllowed)
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		body, err := io.ReadAll(r.Body)
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -60,10 +78,11 @@ func newWebUIHandler(static http.Handler) http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		out, err := executeAPIPayload(string(payload))
+		out, err := executeAPIJSON(payload)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil && len(out) == 0 {
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":false,"error":%q}`, err.Error())))
+			errJSON, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+			_, _ = w.Write(errJSON)
 			return
 		}
 		_, _ = w.Write(out)
