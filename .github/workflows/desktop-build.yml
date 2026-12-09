@@ -1,42 +1,152 @@
 name: desktop-build
 
-# Builds Windows/Linux desktop packages as downloadable CI artifacts on every
-# change to the engine, WebUI or packaging inputs. Tag releases attach the
-# same packages via release.yml.
+# Builds Windows/Linux desktop packages with inline Go compilation steps on
+# every change to the engine, WebUI, or desktop packaging inputs.
 on:
   workflow_dispatch:
   push:
-    branches: [master]
+    branches: [master, win, linux]
     paths:
       - "src/**"
       - "webroot/**"
       - "desktop/**"
-      - "build_desktop.ps1"
+      - "icon.png"
       - ".github/workflows/desktop-build.yml"
 
 jobs:
-  packages:
+  windows:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
+      - name: Detect Windows target
+        id: check
+        run: |
+          if [ -f src/redirect_windows.go ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-go@v5
+        if: steps.check.outputs.enabled == 'true'
         with:
           go-version: "1.24"
-          cache: false
+          cache: true
+          cache-dependency-path: src/go.sum
 
-      - name: Build desktop packages
-        shell: pwsh
-        run: ./build_desktop.ps1
+      - name: Inline build and package Windows binaries
+        if: steps.check.outputs.enabled == 'true'
+        run: |
+          set -eu
+          [ -f icon.png ] && cp -f icon.png src/app_icon.png
+          mkdir -p dist
+          for spec in "amd64:1" "386:1" "arm64:0"; do
+            arch=${spec%%:*}
+            drv=${spec##*:}
+            pkg="teleweb-windows-$arch"
+            dir="dist/$pkg"
+            rm -rf "$dir"
+            mkdir -p "$dir"
+            (cd src && CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -ldflags "-s -w -H=windowsgui" -tags nativegui -o "../$dir/tgws.exe" .)
+            if [ "$drv" = "1" ]; then
+              cp -f src/drivers/"$arch"/* "$dir"/
+              cp -f src/drivers/LICENSE "$dir"/WinDivert-LICENSE.txt
+            fi
+            cp -f desktop/windows/install.ps1 "$dir"/
+            cp -f "$dir/tgws.exe" "dist/tgws-windows-$arch.exe"
+            python3 - "$dir" "dist/$pkg.zip" <<'PY'
+          import os, sys, zipfile
+          src, out = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for root, _, files in os.walk(src):
+                  for fname in sorted(files):
+                      full = os.path.join(root, fname)
+                      rel = os.path.relpath(full, src).replace(os.sep, "/")
+                      zi = zipfile.ZipInfo(rel)
+                      zi.create_system = 3
+                      zi.compress_type = zipfile.ZIP_DEFLATED
+                      zi.external_attr = 0o100644 << 16
+                      with open(full, "rb") as fp:
+                          zf.writestr(zi, fp.read())
+          PY
+            tar -czf "dist/$pkg.tar.gz" -C dist "$pkg"
+          done
+          ls -lh dist/
 
       - name: Upload Windows packages
+        if: steps.check.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: teleweb-windows
           path: |
             dist/tgws-windows-*.exe
-            dist/teleweb-windows-amd64.zip
-            dist/teleweb-windows-386.zip
-            dist/teleweb-windows-arm64.zip
+            dist/teleweb-windows-*.zip
+            dist/teleweb-windows-*.tar.gz
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect Linux target
+        id: check
+        run: |
+          if [ -f desktop/linux/install.sh ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-go@v5
+        if: steps.check.outputs.enabled == 'true'
+        with:
+          go-version: "1.24"
+          cache: true
+          cache-dependency-path: src/go.sum
+
+      - name: Inline build and package Linux binaries
+        if: steps.check.outputs.enabled == 'true'
+        run: |
+          set -eu
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            pkg="teleweb-linux-$arch"
+            dir="dist/$pkg"
+            rm -rf "$dir"
+            mkdir -p "$dir"
+            (cd src && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags "-s -w" -o "../$dir/tgws" .)
+            cp -f desktop/linux/install.sh desktop/linux/uninstall.sh "$dir"/
+            chmod 0755 "$dir/tgws" "$dir/install.sh" "$dir/uninstall.sh"
+            python3 - "$dir" "dist/$pkg.zip" <<'PY'
+          import os, sys, zipfile
+          src, out = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for root, _, files in os.walk(src):
+                  for fname in sorted(files):
+                      full = os.path.join(root, fname)
+                      rel = os.path.relpath(full, src).replace(os.sep, "/")
+                      zi = zipfile.ZipInfo(rel)
+                      zi.create_system = 3
+                      zi.compress_type = zipfile.ZIP_DEFLATED
+                      is_exec = rel.endswith(".sh") or fname == "tgws"
+                      zi.external_attr = (0o100755 if is_exec else 0o100644) << 16
+                      with open(full, "rb") as fp:
+                          zf.writestr(zi, fp.read())
+          PY
+            tar -czf "dist/$pkg.tar.gz" -C dist "$pkg"
+          done
+          ls -lh dist/
+
+      - name: Upload Linux packages
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: teleweb-linux
+          path: |
+            dist/teleweb-linux-*.zip
+            dist/teleweb-linux-*.tar.gz
           if-no-files-found: error

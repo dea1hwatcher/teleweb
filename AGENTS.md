@@ -180,16 +180,28 @@ The following invariants prevent critical outages, memory death spirals, and sec
 
 | Path / File | Subsystem & Architecture Responsibilities |
 | :--- | :--- |
-| `src/main.go` | Core daemon: packet redirection, MTProto obfuscation, DC dispatcher, WSS relay, route balancer, iptables management, watchdog, stealth engine, HTTP REST API. |
+| `src/main.go` | Entry point, CLI flags, runtime status metrics, HTTP REST API dispatch, `serveOnPort`. |
+| `src/config.go` | Flag/domain/worker/DC-override persistence, `cfgFileCache`, built-in Cloudflare domain & worker registries. |
+| `src/logging.go` | Deduplicated rotating logger, `readLogTailBytes`, `CF-Ray` PoP parser, stack/proc diagnostics. |
+| `src/stealth.go` | Bindhosts/SuSFS detection, hiding rules, stealth mode switcher, live `module.prop` description updater. |
+| `src/android_apps.go` | Android package catalog, `/proc/net/tcp` live UID scanner, APK icon AXML extractor, `pm` discovery. |
+| `src/firewall_iptables.go` | Android `iptables`/`ip6tables` ruleset management, tether MSS clamping, lock retry, rule health watchdog. |
+| `src/service_runtime.go` | Daemon supervision, watchdog loop, cgroup protection helpers, `pidAlive` & single-instance lock. |
+| `src/mtproto.go` | Telegram DC/CDN203 IP ranges, Obfuscated2 decryptor, MTProto packet framer, non-MTProto rejection, req_pq check. |
+| `src/route_health.go` | Route/domain/worker cooldowns & backoff, chat/media health isolation, media circuit breaker, wake detector. |
+| `src/relay_ws.go` | Transparent ingress acceptor, CDN203 dispatch, 64-bit vectorized WS frame relay, buffer pooling, watchdog. |
+| `src/dial_cf.go` | System CA verifier, uTLS ClientHello/SNI evasion, DoH race caller, Cloudflare fronting & worker dialers. |
 | `src/cf_h2.go` | Cloudflare HTTP/2 media stream bridge (POST multiplexing for heavy media downloads). |
 | `src/ws_pool.go` | Pre-warmed WebSocket connection pool and keep-alive health manager. |
-| `src/doh.go` | Resilient DNS-over-HTTPS client with multi-provider fallback and fast-fail backoff. |
+| `src/doh.go` | Resilient DNS-over-HTTPS client with multi-provider fallback, bogon filtering, and fast-fail backoff. |
 | `src/cf_update.go` | Dynamic Cloudflare edge IP/domain list updater with outbound proxy support. |
 | `src/redirect_windows.go` | Windows transparent redirection engine using WinDivert (IPv4/IPv6 NAT table). |
 | `src/gui_native.go` | Native Windows GUI layer (`-tags nativegui`): tray icon, notifications, status window. |
 | `src/win32_gui_windows.go` | Win32 API window bindings, DPI-aware message pump, and single-instance mutex. |
 | `src/webui.go` | Embedded HTTP server serving WebUI assets and handling JSON API calls. |
-| `webroot/index.html` | Single-file responsive WebUI (Vanilla JS/CSS, tab navigation, diagnostics, stealth sheet). |
+| `webroot/` | Modular M3 WebUI (`index.html`, `css/base.css`, `css/app.css`, ordered `js/*.js` ending with `js/init.js`). |
+| `tests/webui/test_static.js` | Static WebUI integrity test (CSS/JS links, syntax/bundle check, SVG symbols, DOM IDs). |
+| `.github/workflows/` | CI/release automation (`check.yml`, `ci.yml`, `desktop-build.yml`, `release.yml`) with inlined Go builds. |
 | `worker/cloudflare-worker.js` | Custom Cloudflare Worker script with strict destination DC allowlist. |
 | `lib.sh` | Core Android shell library: iptables/nftables setup, UID resolution, stealth detection. |
 | `service.sh`, `action.sh` | Android daemon startup, supervision, and quick-action menu scripts. |
@@ -207,7 +219,7 @@ Releases are published as a unified multi-platform GitHub Release containing **1
 
 1. **Verify branch parity**:
    ```sh
-   git diff android dev -- src/main.go src/ws_pool.go src/cf_h2.go src/webui.go
+   git diff android dev -- src/config.go src/dial_cf.go src/main.go src/mtproto.go src/relay_ws.go src/route_health.go src/ws_pool.go src/cf_h2.go src/webui.go webroot/
    ```
    Output must be completely empty.
 2. **Update metadata on `android`**:
