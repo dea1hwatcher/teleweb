@@ -1,4 +1,4 @@
-# TeleWEB Windows build script.
+﻿# TeleWEB Windows build script.
 # Windows: amd64/386/arm64 — standalone tgws.exe (WinUI 3 GUI + embedded WinDivert driver).
 # Produces packages under dist/.
 $ErrorActionPreference = "Stop"
@@ -64,7 +64,7 @@ foreach ($t in $winTargets) {
 Add-Type -AssemblyName System.IO.Compression
 $tarExe = if ($env:SystemRoot) { Join-Path $env:SystemRoot "System32\tar.exe" } else { "tar" }
 $hasTar = [bool](Get-Command $tarExe -ErrorAction SilentlyContinue)
-foreach ($dir in Get-ChildItem $DistDir -Directory) {
+foreach ($dir in Get-ChildItem $DistDir -Directory -Filter "teleweb-windows-*") {
     if (-not $env:SystemRoot) {
         # Shell scripts must stay executable inside the Linux packages.
         Get-ChildItem $dir.FullName -Filter "*.sh" | ForEach-Object { chmod +x $_.FullName }
