@@ -189,6 +189,7 @@ def make_zip():
                 data = "".join(clean_lines).encode("utf-8")
 
             zinfo = zipfile.ZipInfo(arcname)
+            zinfo.create_system = 3
             zinfo.compress_type = zipfile.ZIP_DEFLATED
 
             # Permissions: 0755 for executables/scripts, 0644 for configs/docs

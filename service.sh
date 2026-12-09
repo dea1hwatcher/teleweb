@@ -17,7 +17,12 @@ esac
 
 . "$MODDIR/lib.sh"
 
+stop_module_runtime() {
+  [ -x "$MODDIR/bin/tgws" ] && "$MODDIR/bin/tgws" stop >>"$SUPERVISOR_LOG" 2>&1 || true
+}
+
 if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+  stop_module_runtime
   update_description stopped
   exit 0
 fi
@@ -33,9 +38,8 @@ export TELEWEB_MOD="$MODDIR"
 
 chmod 0755 "$MODDIR/bin/tgws" 2>/dev/null
 
-# 1. Reset stale boot state if kernel rebooted and restore any interrupted RAT profile
+# 1. Reset stale boot state if kernel rebooted
 reset_stale_boot_state
-restore_rat_from_backup >/dev/null 2>&1 || true
 
 # 2. Acquire atomic supervisor lock
 if ! acquire_supervisor_lock; then
@@ -50,24 +54,37 @@ apply_susfs_hiding "$MODDIR"
 # 3. Wait for Android boot completion and Package Manager availability
 wait_for_boot
 
+# Restore interrupted RAT profile once telephony services are up
+restore_rat_from_backup >/dev/null 2>&1 || true
+
 # Check again for disable/remove after boot wait
 if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+  stop_module_runtime
   update_description stopped
   release_supervisor_lock
   exit 0
 fi
 
 # 4. Boot TeleWEB service (iptables redirection + daemon + watchdog)
-apply_network_tweaks
-bpf_tether_offload_detach
-targeted_conntrack_flush
 log_msg "INFO" "Первичный запуск службы TeleWEB (boot)..."
-if "$MODDIR/bin/tgws" boot >>"$SUPERVISOR_LOG" 2>&1; then
-  update_description running
-  notify_user "TeleWEB" "Служба активна: WSS · DC1-DC5"
+if is_module_enabled; then
+  apply_network_tweaks
+  bpf_tether_offload_detach
+  targeted_conntrack_flush
+  if "$MODDIR/bin/tgws" boot >>"$SUPERVISOR_LOG" 2>&1; then
+    if is_module_enabled; then
+      update_description running
+      notify_user "TeleWEB" "Служба активна: WSS · DC1-DC5"
+    else
+      update_description stopped
+    fi
+  else
+    update_description error
+    notify_user "TeleWEB" "Ошибка запуска службы! Проверьте логи."
+  fi
 else
-  update_description error
-  notify_user "TeleWEB" "Ошибка запуска службы! Проверьте логи."
+  stop_module_runtime
+  update_description stopped
 fi
 apply_susfs_hiding "$MODDIR"
 
@@ -81,13 +98,17 @@ while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
   [ -f "$MODDIR/remove" ] && break
 
   if "$MODDIR/bin/tgws" ensure >>"$SUPERVISOR_LOG" 2>&1; then
-    bpf_tether_offload_detach
-    rotate_all_logs
-    if [ "$FAILS" -gt 0 ]; then
-      log_msg "INFO" "Служба TeleWEB восстановилась после сбоев. Возврат к стандартному интервалу проверок (60c)."
-      notify_user "TeleWEB" "Служба успешно восстановилась после сбоев"
-      update_description running
+    if is_module_enabled; then
+      bpf_tether_offload_detach
+      if [ "$FAILS" -gt 0 ]; then
+        log_msg "INFO" "Служба TeleWEB восстановилась после сбоев. Возврат к стандартному интервалу проверок (60c)."
+        notify_user "TeleWEB" "Служба успешно восстановилась после сбоев"
+        update_description running
+      fi
+    else
+      update_description stopped
     fi
+    rotate_all_logs
     FAILS=0
     INTERVAL=60
   else
@@ -107,5 +128,6 @@ while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
   fi
 done
 
+stop_module_runtime
 update_description stopped
 release_supervisor_lock

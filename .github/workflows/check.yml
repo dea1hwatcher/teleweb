@@ -34,7 +34,11 @@ jobs:
           scripts=(*.sh desktop/linux/*.sh desktop/linux/docker-e2e/*.sh)
           for s in "${scripts[@]}"; do
             echo "Checking syntax: $s"
-            sh -n "$s"
+            if head -n 1 "$s" | grep -q "bash"; then
+              bash -n "$s"
+            else
+              sh -n "$s"
+            fi
           done
 
       - name: Validate WebUI static modules and JS syntax

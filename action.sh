@@ -41,7 +41,7 @@ case "$CMD" in
     exit 0
     ;;
   toggle|--toggle)
-    if (timeout 4 "$MODDIR/bin/tgws" status 2>/dev/null || "$MODDIR/bin/tgws" status 2>/dev/null) | grep -q '"running":true'; then
+    if run_with_timeout 4 "$MODDIR/bin/tgws" status 2>/dev/null | grep -q '"running":true'; then
       echo "Остановка TeleWEB..."
       mkdir -p "$TELEWEB_DIR" 2>/dev/null || true
       echo "0" > "$TELEWEB_DIR/enabled"
@@ -82,7 +82,7 @@ case "$CMD" in
     exit $?
     ;;
   status_json)
-    timeout 4 "$MODDIR/bin/tgws" status 2>/dev/null || "$MODDIR/bin/tgws" status 2>/dev/null
+    run_with_timeout 4 "$MODDIR/bin/tgws" status 2>/dev/null
     exit 0
     ;;
   ping|rtt|latency)
@@ -93,7 +93,7 @@ case "$CMD" in
   net-renew|renew-ip|rat-renew)
     echo "=== Перезапрос IP мобильного оператора (RAT Switch) ==="
     mobile_net_renew
-    exit 0
+    exit $?
     ;;
   dns)
     case "$2" in
@@ -132,10 +132,11 @@ case "$CMD" in
     exit 0
     ;;
   stealth|hide)
+    mkdir -p "$TELEWEB_DIR" 2>/dev/null || true
     if is_stealth_enabled; then
       rm -f "$TELEWEB_DIR/stealth"
       touch "$TELEWEB_DIR/no_stealth"
-      if (timeout 4 "$MODDIR/bin/tgws" status 2>/dev/null || "$MODDIR/bin/tgws" status 2>/dev/null) | grep -q '"running":true'; then
+      if run_with_timeout 4 "$MODDIR/bin/tgws" status 2>/dev/null | grep -q '"running":true'; then
         update_description running
       else
         update_description stopped
@@ -161,7 +162,7 @@ VER=$(grep -E '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2 || ech
 echo " Версия модуля:    $VER"
 echo " Архитектура ABI:  $(getprop ro.product.cpu.abi 2>/dev/null)"
 
-STATUS_JSON=$(timeout 4 "$MODDIR/bin/tgws" status 2>/dev/null || "$MODDIR/bin/tgws" status 2>/dev/null)
+STATUS_JSON=$(run_with_timeout 4 "$MODDIR/bin/tgws" status 2>/dev/null)
 RUNNING=0
 if echo "$STATUS_JSON" | grep -q '"running":true'; then
   RUNNING=1
