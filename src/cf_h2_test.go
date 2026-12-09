@@ -865,3 +865,95 @@ func TestDialH2Target_UsesDoHAndOrdersEdgeIPs(t *testing.T) {
 		t.Fatal("dialH2Target should clear 127.0.0.1 cooldown via cfEdgeIPMarkReachable")
 	}
 }
+
+func TestCreateClientEncryptorMatchesServerDecryptStream(t *testing.T) {
+	init := make([]byte, 64)
+	for i := range init {
+		init[i] = byte(i + 17)
+	}
+	enc, err := createClientEncryptor(init)
+	if err != nil {
+		t.Fatalf("createClientEncryptor: %v", err)
+	}
+	dec, err := newMTProtoServerDecryptStream(init)
+	if err != nil {
+		t.Fatalf("newMTProtoServerDecryptStream: %v", err)
+	}
+
+	plain := []byte("0123456789abcdef0123456789abcdef")
+	cipherBuf := append([]byte(nil), plain...)
+	enc.XORKeyStream(cipherBuf, cipherBuf)
+	dec.XORKeyStream(cipherBuf, cipherBuf)
+	for i := range plain {
+		if cipherBuf[i] != plain[i] {
+			t.Fatalf("byte %d mismatch: dec(enc(plain))=%x want %x (stream offset out of sync)", i, cipherBuf[i], plain[i])
+		}
+	}
+}
+
+type h2MockRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f h2MockRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestH2PostPacket_TextHTMLMarksFailAndEmpty200ReturnsNonNil(t *testing.T) {
+	h2FailsMu.Lock()
+	origH2 := h2Fails
+	h2Fails = make(map[string]time.Time)
+	h2FailsMu.Unlock()
+	t.Cleanup(func() {
+		h2FailsMu.Lock()
+		h2Fails = origH2
+		h2FailsMu.Unlock()
+	})
+
+	h2SuccessMu.Lock()
+	origSucc := h2Success
+	h2Success = map[string]time.Time{"html-host.invalid": time.Now(), "ok-host.invalid": time.Now()}
+	h2SuccessMu.Unlock()
+	t.Cleanup(func() {
+		h2SuccessMu.Lock()
+		h2Success = origSucc
+		h2SuccessMu.Unlock()
+	})
+
+	htmlClient := &http.Client{
+		Transport: h2MockRoundTrip(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+				Body:       http.NoBody,
+			}, nil
+		}),
+	}
+	if res := h2PostPacket(context.Background(), htmlClient, "https://html-host.invalid/api", "html-host.invalid", []byte("1234")); res != nil {
+		t.Fatalf("expected nil on 200 text/html block page, got %x", res)
+	}
+	h2FailsMu.RLock()
+	_, markedFail := h2Fails["html-host.invalid"]
+	h2FailsMu.RUnlock()
+	if !markedFail {
+		t.Fatal("expected text/html 200 response to mark host failed")
+	}
+
+	okClient := &http.Client{
+		Transport: h2MockRoundTrip(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": {"application/octet-stream"}},
+				Body:       http.NoBody,
+			}, nil
+		}),
+	}
+	res := h2PostPacket(context.Background(), okClient, "https://ok-host.invalid/api", "ok-host.invalid", []byte("1234"))
+	if res == nil || len(res) != 0 {
+		t.Fatalf("expected non-nil empty slice on clean HTTP 200 ack, got %#v", res)
+	}
+	h2FailsMu.RLock()
+	_, okFailed := h2Fails["ok-host.invalid"]
+	h2FailsMu.RUnlock()
+	if okFailed {
+		t.Fatal("clean empty 200 ack must not mark host failed")
+	}
+}

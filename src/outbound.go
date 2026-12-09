@@ -176,9 +176,16 @@ func dialHTTPConnect(ctx context.Context, proxyAddr, targetAddr, user, pass stri
 		deadline = time.Now().Add(10 * time.Second)
 	}
 	_ = conn.SetDeadline(deadline)
+	cancelDone := make(chan struct{})
 	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
 		_ = conn.SetDeadline(time.Now())
 	})
+	clearCancel := func() {
+		if !stopCancel() {
+			<-cancelDone
+		}
+	}
 
 	req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", targetAddr, targetAddr)
 	if user != "" || pass != "" {
@@ -188,7 +195,7 @@ func dialHTTPConnect(ctx context.Context, proxyAddr, targetAddr, user, pass stri
 	req += "User-Agent: TeleWEB/2.1\r\n\r\n"
 
 	if _, err := io.WriteString(conn, req); err != nil {
-		stopCancel()
+		clearCancel()
 		_ = conn.Close()
 		return nil, fmt.Errorf("http proxy write failed: %w", err)
 	}
@@ -196,18 +203,18 @@ func dialHTTPConnect(ctx context.Context, proxyAddr, targetAddr, user, pass stri
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
-		stopCancel()
+		clearCancel()
 		_ = conn.Close()
 		return nil, fmt.Errorf("http proxy response failed: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		stopCancel()
+		clearCancel()
 		_ = resp.Body.Close()
 		_ = conn.Close()
 		return nil, fmt.Errorf("http proxy rejected CONNECT: status %d %s", resp.StatusCode, resp.Status)
 	}
 
-	stopCancel()
+	clearCancel()
 	_ = conn.SetDeadline(time.Time{})
 
 	if br.Buffered() > 0 {
@@ -270,12 +277,18 @@ func dialViaOutboundProxy(ctx context.Context, network, addr string, timeout tim
 		}
 		if ctxDialer, ok := s5Dialer.(proxy.ContextDialer); ok {
 			conn, err := ctxDialer.DialContext(ctx, network, addr)
+			if err == nil && conn != nil {
+				clearDialLinger(conn)
+			}
 			return conn, true, err
 		}
 		return nil, true, errors.New("socks5 dialer does not support context dialing")
 
 	case "http":
 		conn, err := dialHTTPConnect(ctx, proxyHostPort, addr, user, pass, forwardDialer)
+		if err == nil && conn != nil {
+			clearDialLinger(conn)
+		}
 		return conn, true, err
 
 	default:

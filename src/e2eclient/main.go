@@ -57,11 +57,12 @@ func runDirectClient(target string) {
 	_ = c.SetDeadline(time.Now().Add(12 * time.Second))
 	_, _ = c.Write(init)
 
-	// Keep the tunnel busy: send a small padded-transport style frame (4-byte
-	// LE length + payload) so Telegram has something to parse and possibly
-	// reply to. Payload is a deliberately invalid unencrypted MTProto message.
-	msg := make([]byte, 40)
-	binary.LittleEndian.PutUint32(msg[0:4], uint32(len(msg)-4))
+	// Keep the tunnel busy: send a valid Abridged-transport frame (1-byte word
+	// count + words*4 payload) matching the 0xEFEFEFEF tag in init, so Telegram
+	// parses the frame immediately without waiting for 145 bytes.
+	const payloadWords = 9 // 36 bytes
+	msg := make([]byte, 1+payloadWords*4)
+	msg[0] = payloadWords
 	enc := make([]byte, len(msg))
 	stream.XORKeyStream(enc, msg)
 	_, _ = c.Write(enc)

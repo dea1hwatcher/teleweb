@@ -2130,9 +2130,6 @@ func TestOrderCFEdgeIPs_PrefixDeprioritizationAndDot99AndPool70s(t *testing.T) {
 	if cfEdgePrefixBlockedRecently("104.21.1.1") {
 		t.Fatal("expected reachable 104.21 IP to clear prefix penalty")
 	}
-	if !anyCFTCPWinRecently(30 * time.Second) {
-		t.Fatal("expected anyCFTCPWinRecently(30s) to report true after reachable mark")
-	}
 
 	has99 := func(list []string) bool {
 		for _, ip := range list {

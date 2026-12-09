@@ -124,17 +124,19 @@ func isPoolConnAlive(c net.Conn) bool {
 	if c == nil {
 		return false
 	}
-	_ = c.SetReadDeadline(time.Now().Add(1 * time.Millisecond))
+	// An already-expired deadline probes socket EOF/reset non-blockingly without
+	// stalling 1-15ms per WsPool.Get hit on Windows timer ticks.
+	_ = c.SetReadDeadline(time.Now())
 	var one [1]byte
 	n, err := c.Read(one[:])
 	_ = c.SetReadDeadline(time.Time{})
 	if err != nil {
 		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-			return true // timeout means socket is still open and waiting for data
+			return true
 		}
 		return false // EOF, reset, or broken pipe
 	}
-	// If we read unexpected data before MTProto handshake, socket is out of sync
+	// Unexpected unread data before MTProto handshake means socket is out of sync.
 	return n == 0
 }
 
@@ -329,39 +331,48 @@ func (p *WsPool) rotate() {
 		slot := key.(poolSlot)
 		q := value.(chan *poolEntry)
 
-		var retained []*poolEntry
-		for {
-			select {
-			case entry := <-q:
-				if entry == nil || entry.ws == nil {
-					continue
-				}
-				// Discard if older than maxAge (45s for worker sockets, 90s for standard)
-				maxAge := wsPoolMaxAge
-				if entry.ws.isWorker {
-					maxAge = 45 * time.Second
-				}
-				if now.Sub(entry.createdAt) > maxAge {
-					_ = entry.ws.Close()
-					continue
-				}
-				retained = append(retained, entry)
-			default:
-				goto Drained
-			}
-		}
-
-	Drained:
 		sz := int(p.size.Load())
 		if sz <= 0 {
 			// Pool disabled: release every queued socket instead of leaking
 			// file descriptors for connections nobody will ever hand out.
-			for _, entry := range retained {
-				_ = entry.ws.Close()
+			for {
+				select {
+				case entry := <-q:
+					if entry != nil && entry.ws != nil {
+						_ = entry.ws.Close()
+					}
+				default:
+					return true
+				}
 			}
-			return true
 		}
-		for _, entry := range retained {
+
+		// Rotate entries in-place instead of draining q completely first, so
+		// concurrent Get() calls do not observe a spurious empty queue.
+		n := len(q)
+		for i := 0; i < n; i++ {
+			var entry *poolEntry
+			select {
+			case entry = <-q:
+			default:
+				break
+			}
+			if entry == nil || entry.ws == nil {
+				continue
+			}
+			maxAge := wsPoolMaxAge
+			if entry.ws.isWorker {
+				maxAge = 45 * time.Second
+			}
+			staleOrCool := now.Sub(entry.createdAt) > maxAge ||
+				(entry.ws.host != "" && routeCoolingDown(entry.ws.host)) ||
+				(!entry.ws.isWorker && entry.domain != "" &&
+					(domainIsDegradedForScope(entry.domain, slot.isMedia) ||
+						(entry.rankGen != domainRankGenPtr(slot.isMedia).Load() && hasHealthyTierAExcludingForScope(entry.domain, slot.isMedia))))
+			if staleOrCool {
+				_ = entry.ws.Close()
+				continue
+			}
 			select {
 			case q <- entry:
 			default:
