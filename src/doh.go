@@ -276,7 +276,11 @@ func parseDoHWireResponse(body []byte) (ips []netip.Addr, minTTL int, err error)
 			if err != nil {
 				return nil, 0, err
 			}
-			ips = append(ips, netip.AddrFrom4(res.A))
+			addr := netip.AddrFrom4(res.A)
+			if !isUsablePublicIPv4(addr) {
+				continue
+			}
+			ips = append(ips, addr)
 			if ttl := int(ah.TTL); ttl > 0 && ttl < minTTL {
 				minTTL = ttl
 			}
@@ -300,10 +304,13 @@ func parseDoHJSONResponse(body []byte) (ips []netip.Addr, minTTL int, err error)
 	minTTL = 300
 	for _, ans := range dResp.Answer {
 		if ans.Type == 1 {
-			if addr, err := netip.ParseAddr(strings.TrimSpace(ans.Data)); err == nil && addr.Is4() {
-				ips = append(ips, addr)
-				if ans.TTL > 0 && ans.TTL < minTTL {
-					minTTL = ans.TTL
+			if addr, err := netip.ParseAddr(strings.TrimSpace(ans.Data)); err == nil {
+				addr = addr.Unmap()
+				if isUsablePublicIPv4(addr) {
+					ips = append(ips, addr)
+					if ans.TTL > 0 && ans.TTL < minTTL {
+						minTTL = ans.TTL
+					}
 				}
 			}
 		}
@@ -319,22 +326,23 @@ func resolveDoHRace(ctx context.Context, host string) ([]netip.Addr, error) {
 		return nil, errors.New("DoH is disabled")
 	}
 
-	if isDoHInCooldown() {
-		return nil, errDoHOutageCooldown
-	}
-
 	host = strings.TrimSpace(strings.ToLower(host))
 	if host == "" {
 		return nil, errors.New("empty host")
 	}
 
-	// 1. Check in-memory DoH cache
+	// 1. Check in-memory DoH cache before cooldown so valid cached entries still
+	// serve requests while network DoH probes are cooling down.
 	if val, ok := dohCache.Load(host); ok {
 		entry := val.(dohCacheEntry)
 		if time.Now().Before(entry.expires) && len(entry.ips) > 0 {
 			return append([]netip.Addr(nil), entry.ips...), nil
 		}
 		dohCache.Delete(host)
+	}
+
+	if isDoHInCooldown() {
+		return nil, errDoHOutageCooldown
 	}
 
 	wireQuery, err := buildDoHWireQuery(host)
