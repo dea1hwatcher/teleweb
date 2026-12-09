@@ -99,6 +99,7 @@ type guiState struct {
 
 	// Routing & Settings
 	settingsInitialized bool
+	pendingSettings     *Status
 	pendingEdits        [3]string // domain, worker, DC overrides; applied on the UI thread
 	swCFPriority        widget.Bool
 	swCFBalance         widget.Bool
@@ -150,7 +151,9 @@ func cmdGui(_ string) {
 		func() {
 			st := status()
 			target := !st.Running
-			_, _ = apiDispatch(apiRequest{Cmd: "set", Enabled: &target})
+			if _, err := apiDispatch(apiRequest{Cmd: "set", Enabled: &target}); err != nil {
+				logf("tray: toggle failed: %v", err)
+			}
 		},
 		func() {
 			runShutdownHooks()
@@ -161,8 +164,7 @@ func cmdGui(_ string) {
 	var teardownOnce sync.Once
 	teardown := func() {
 		teardownOnce.Do(func() {
-			stopWatchdog()
-			stopServer()
+			stopAllRuntime()
 			trayCleanup()
 			cleanup()
 		})
@@ -285,6 +287,21 @@ func (st *guiState) refresh() {
 
 	if !st.settingsInitialized {
 		st.settingsInitialized = true
+		snap := s
+		st.pendingSettings = &snap
+		// widget.Editor / widget.Bool are not thread-safe: apply initial values
+		// exclusively on the UI frame thread inside handleGuiEvents.
+		st.pendingEdits = [3]string{s.CustomCFDomain, s.CustomCFWorker, s.DCOverrides}
+	}
+}
+
+func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	// Apply initial settings and editor text on the UI thread only (see refresh above).
+	if st.pendingSettings != nil {
+		s := *st.pendingSettings
+		st.pendingSettings = nil
 		st.swCFPriority.Value = s.CFPriority
 		st.swCFBalance.Value = s.CFBalance
 		st.swDoH.Value = s.DoHEnabled
@@ -292,11 +309,6 @@ func (st *guiState) refresh() {
 		st.swForceTestDC.Value = s.ForceTestDC
 		st.swDC203.Value = s.DC203DirectTCP
 		st.swZoneSNI.Value = s.ZoneSNI
-		// widget.Editor is not thread-safe: the poll goroutine must never
-		// call SetText while the UI thread is in Layout. Queue the strings
-		// and apply them in handleGuiEvents, which holds st.mu on the UI
-		// thread.
-		st.pendingEdits = [3]string{s.CustomCFDomain, s.CustomCFWorker, s.DCOverrides}
 		st.poolSize = s.PoolSize
 		if s.TLSEvasion != "" {
 			st.tlsEvasionMode = s.TLSEvasion
@@ -304,12 +316,6 @@ func (st *guiState) refresh() {
 			st.tlsEvasionMode = tlsEvasionModeAuto
 		}
 	}
-}
-
-func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	// Apply editor text on the UI thread only (see refresh above).
 	if st.pendingEdits != [3]string{} {
 		st.edCustomDomain.SetText(st.pendingEdits[0])
 		st.edCustomWorker.SetText(st.pendingEdits[1])
@@ -346,11 +352,18 @@ func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
 		st.busy = true
 		w.Invalidate()
 		go func() {
-			_, _ = apiDispatch(apiRequest{Cmd: "set", Enabled: &target})
+			_, err := apiDispatch(apiRequest{Cmd: "set", Enabled: &target})
+			if err != nil {
+				logf("gui: toggle failed: %v", err)
+			}
 			time.Sleep(300 * time.Millisecond)
 			st.refresh()
 			st.mu.Lock()
 			st.busy = false
+			if err != nil {
+				st.saveMsg = "Ошибка: " + err.Error()
+				st.saveMsgTime = time.Now()
+			}
 			st.mu.Unlock()
 			w.Invalidate()
 		}()
@@ -361,10 +374,17 @@ func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
 		st.busy = true
 		w.Invalidate()
 		go func() {
-			_, _ = apiDispatch(apiRequest{Cmd: "restart"})
+			_, err := apiDispatch(apiRequest{Cmd: "restart"})
+			if err != nil {
+				logf("gui: restart failed: %v", err)
+			}
 			st.refresh()
 			st.mu.Lock()
 			st.busy = false
+			if err != nil {
+				st.saveMsg = "Ошибка перезапуска: " + err.Error()
+				st.saveMsgTime = time.Now()
+			}
 			st.mu.Unlock()
 			w.Invalidate()
 		}()
@@ -878,6 +898,8 @@ func renderStatusPage(st *guiState, gtx layout.Context, th *material.Theme) layo
 	st.mu.Lock()
 	s := st.st
 	busy := st.busy
+	saveMsg := st.saveMsg
+	saveMsgTime := st.saveMsgTime
 	st.mu.Unlock()
 
 	return layout.Inset{Top: unit.Dp(20), Bottom: unit.Dp(20), Left: unit.Dp(24), Right: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -891,6 +913,22 @@ func renderStatusPage(st *guiState, gtx layout.Context, th *material.Theme) layo
 			// UAC Elevation Warning InfoBar (WinUI 3 InfoBar)
 			func(gtx layout.Context) layout.Dimensions {
 				return renderElevationInfoBar(st, gtx, th)
+			},
+			// Action Feedback / Error Banner
+			func(gtx layout.Context) layout.Dimensions {
+				if saveMsg == "" || time.Since(saveMsgTime) >= 6*time.Second || !strings.HasPrefix(saveMsg, "Ошибка") {
+					return layout.Dimensions{}
+				}
+				return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return fluentCard(gtx, colErrorContainer, colErrorStroke, 8, func(gtx layout.Context) layout.Dimensions {
+						return layout.UniformInset(unit.Dp(10)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Body2(th, saveMsg)
+							lbl.Color = colError
+							lbl.Font.Typeface = fontSegoe
+							return lbl.Layout(gtx)
+						})
+					})
+				})
 			},
 			// Hero Card
 			func(gtx layout.Context) layout.Dimensions {
@@ -908,7 +946,7 @@ func renderStatusPage(st *guiState, gtx layout.Context, th *material.Theme) layo
 			},
 			// Service Endpoints Card
 			func(gtx layout.Context) layout.Dimensions {
-				return renderServiceInfoCard(st, gtx, th, s)
+				return renderServiceInfoCard(gtx, th, s)
 			},
 		}
 
@@ -1059,7 +1097,11 @@ func renderHeroCard(st *guiState, gtx layout.Context, th *material.Theme, s Stat
 						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 						// Restart / Reapply Button
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return renderStandardButton(gtx, th, &st.heroRestartBtn, "Перезапустить")
+							restartText := "Перезапустить"
+							if busy {
+								restartText = "Секунду…"
+							}
+							return renderStandardButton(gtx, th, &st.heroRestartBtn, restartText)
 						}),
 					)
 				}),
@@ -1138,11 +1180,12 @@ func renderHeroCard(st *guiState, gtx layout.Context, th *material.Theme, s Stat
 
 func renderDCMatrixCard(gtx layout.Context, th *material.Theme, s Status) layout.Dimensions {
 	cities := map[string]string{
-		"1": "Майами (США)",
-		"2": "Амстердам (EU)",
-		"3": "Майами (США)",
-		"4": "Амстердам (EU)",
-		"5": "Сингапур (Азия)",
+		"1":   "Майами (США)",
+		"2":   "Амстердам (EU)",
+		"3":   "Майами (США)",
+		"4":   "Амстердам (EU)",
+		"5":   "Сингапур (Азия)",
+		"203": "Медиа CDN",
 	}
 
 	return fluentCard(gtx, colCardBg, colCardStroke, 12, func(gtx layout.Context) layout.Dimensions {
@@ -1157,18 +1200,22 @@ func renderDCMatrixCard(gtx layout.Context, th *material.Theme, s Status) layout
 				}),
 				layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					dcKeys := []string{"1", "2", "3", "4", "5"}
-					children := make([]layout.FlexChild, 0, 5)
+					dcKeys := []string{"1", "2", "3", "4", "5", "203"}
+					children := make([]layout.FlexChild, 0, len(dcKeys))
 
 					for _, dc := range dcKeys {
 						dcNum := dc
 						count := s.DC[dcNum]
 						city := cities[dcNum]
+						title := "DC" + dcNum
+						if dcNum == "203" {
+							title = "CDN203"
+						}
 
 						children = append(children, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									lbl := material.H6(th, "DC"+dcNum)
+									lbl := material.H6(th, title)
 									lbl.Color = colAccent
 									lbl.Font.Weight = font.Bold
 									lbl.Font.Typeface = fontSegoe
@@ -1238,7 +1285,7 @@ func renderMetaChip(gtx layout.Context, th *material.Theme, label, val string) l
 	)
 }
 
-func renderServiceInfoCard(st *guiState, gtx layout.Context, th *material.Theme, s Status) layout.Dimensions {
+func renderServiceInfoCard(gtx layout.Context, th *material.Theme, s Status) layout.Dimensions {
 	return fluentCard(gtx, colCardBg, colCardStroke, 12, func(gtx layout.Context) layout.Dimensions {
 		return layout.UniformInset(unit.Dp(18)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -1585,16 +1632,19 @@ func renderLogsPage(st *guiState, gtx layout.Context, th *material.Theme) layout
 	logText := st.st.Log
 	st.mu.Unlock()
 
-	lines := strings.Split(strings.TrimRight(logText, "\r\n"), "\n")
-	if len(lines) == 1 && lines[0] == "" {
+	trimmed := strings.TrimRight(logText, "\r\n")
+	lines := strings.Split(trimmed, "\n")
+	lineCount := len(lines)
+	if trimmed == "" {
 		lines = []string{"Журнал пуст (служба не записывала событий)"}
+		lineCount = 0
 	}
 
 	return layout.Inset{Top: unit.Dp(20), Bottom: unit.Dp(20), Left: unit.Dp(24), Right: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			// Header
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return renderPageHeader(gtx, th, "Журнал событий", fmt.Sprintf("События службы и WinDivert в реальном времени (%d строк)", len(lines)), func(gtx layout.Context) layout.Dimensions {
+				return renderPageHeader(gtx, th, "Журнал событий", fmt.Sprintf("События службы и WinDivert в реальном времени (%d строк)", lineCount), func(gtx layout.Context) layout.Dimensions {
 					return renderDangerButton(gtx, th, &st.clearLogsBtn, "Очистить журнал")
 				})
 			}),

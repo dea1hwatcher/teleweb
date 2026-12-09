@@ -35,8 +35,10 @@ var (
 
 	procFindWindow               = user32.NewProc("FindWindowW")
 	procShowWindow               = user32.NewProc("ShowWindow")
+	procShowWindowAsync          = user32.NewProc("ShowWindowAsync")
 	procSetFgWindow              = user32.NewProc("SetForegroundWindow")
 	procLoadIcon                 = user32.NewProc("LoadIconW")
+	procDestroyIcon              = user32.NewProc("DestroyIcon")
 	procCreateIconFromResourceEx = user32.NewProc("CreateIconFromResourceEx")
 	procDefWindowProc            = user32.NewProc("DefWindowProcW")
 	procRegisterClassEx          = user32.NewProc("RegisterClassExW")
@@ -130,7 +132,7 @@ var enumWindowsCallback = syscall.NewCallback(func(hwnd, lParam uintptr) uintptr
 			var buf [128]uint16
 			if n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf))); n > 0 {
 				if windows.UTF16ToString(buf[:n]) == "TeleWEB" {
-					setMainWindow(hwnd)
+					setMainHwnd(hwnd)
 					return 0 // stop enumeration
 				}
 			}
@@ -138,8 +140,6 @@ var enumWindowsCallback = syscall.NewCallback(func(hwnd, lParam uintptr) uintptr
 	}
 	return 1 // continue
 })
-
-func setMainWindow(hwnd uintptr) { setMainHwnd(hwnd) }
 
 func findMainWindow() uintptr {
 	mainHwndMu.Lock()
@@ -189,6 +189,19 @@ func getAppIcon(size int) uintptr {
 		iconCache32 = loadAppIcon(32)
 	}
 	return iconCache32
+}
+
+func destroyCachedIcons() {
+	iconMu.Lock()
+	if iconCache16 != 0 {
+		procDestroyIcon.Call(iconCache16)
+		iconCache16 = 0
+	}
+	if iconCache32 != 0 {
+		procDestroyIcon.Call(iconCache32)
+		iconCache32 = 0
+	}
+	iconMu.Unlock()
 }
 
 func loadAppIcon(size int) uintptr {
@@ -286,10 +299,8 @@ func showMainWindow(restore bool) {
 	if restore {
 		cmd = uintptr(SW_RESTORE)
 	}
-	go func(h, c uintptr) {
-		procShowWindow.Call(h, c)
-		procSetFgWindow.Call(h)
-	}(hwnd, cmd)
+	procShowWindowAsync.Call(hwnd, cmd)
+	procSetFgWindow.Call(hwnd)
 }
 
 func bringExistingWindowToFront() {
@@ -298,7 +309,7 @@ func bringExistingWindowToFront() {
 		return
 	}
 	const SW_RESTORE = 9
-	procShowWindow.Call(hwnd, uintptr(SW_RESTORE))
+	procShowWindowAsync.Call(hwnd, uintptr(SW_RESTORE))
 	procSetFgWindow.Call(hwnd)
 }
 
@@ -308,7 +319,7 @@ func hideMainWindow() {
 		return
 	}
 	const SW_HIDE = 0
-	go procShowWindow.Call(hwnd, uintptr(SW_HIDE))
+	procShowWindowAsync.Call(hwnd, uintptr(SW_HIDE))
 }
 
 func restartElevated() error {
@@ -548,6 +559,7 @@ func setupSystemTray(title string, onToggle func(), onQuit func()) func() {
 			trayHwnd = 0
 		}
 		trayMu.Unlock()
+		destroyCachedIcons()
 	}
 }
 

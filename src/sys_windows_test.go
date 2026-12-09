@@ -35,3 +35,21 @@ func TestVerifyTGWSProcessPID(t *testing.T) {
 		t.Fatal("expected invalid PID verification to fail cleanly")
 	}
 }
+
+func TestLocalProxyPointsAtOurPort_MultiProtoPrefix(t *testing.T) {
+	cases := []struct {
+		server string
+		want   bool
+	}{
+		{"http=127.0.0.1:8080;https=127.0.0.1:17841", true},
+		{"socks=localhost:17841", true},
+		{"https://127.0.0.1:17841", true},
+		{"socks5://[::1]:17841", true},
+		{"http=127.0.0.1:9090;https=127.0.0.1:8443", false},
+	}
+	for _, tc := range cases {
+		if got := localProxyPointsAtOurPort(tc.server); got != tc.want {
+			t.Errorf("localProxyPointsAtOurPort(%q) = %t, want %t", tc.server, got, tc.want)
+		}
+	}
+}
