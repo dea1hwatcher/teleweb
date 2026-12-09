@@ -32,7 +32,7 @@ FILES_TO_PACK = [
     "README.md",
     "icon.png",
     
-    # Webroot UI
+    # Webroot UI (static metadata checked explicitly; css/js modules collected dynamically)
     "webroot/index.html",
     "webroot/config.json",
     "webroot/module_icon.png",
@@ -153,8 +153,20 @@ def make_zip():
     output_zip = os.path.join(ROOT_DIR, zip_filename)
 
     print(f"Target archive: {output_zip}")
+    pack_list = list(FILES_TO_PACK)
+    seen = set(pack_list)
+    webroot_dir = os.path.join(ROOT_DIR, "webroot")
+    for walk_root, _, filenames in os.walk(webroot_dir):
+        for fname in sorted(filenames):
+            if fname in (".DS_Store", "Thumbs.db"):
+                continue
+            rel_path = os.path.relpath(os.path.join(walk_root, fname), ROOT_DIR).replace("\\", "/")
+            if rel_path not in seen:
+                seen.add(rel_path)
+                pack_list.append(rel_path)
+
     with zipfile.ZipFile(output_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for rel_path in FILES_TO_PACK:
+        for rel_path in pack_list:
             full_path = os.path.join(ROOT_DIR, rel_path.replace("/", os.sep))
             if not os.path.exists(full_path):
                 raise FileNotFoundError(f"Missing required file: {full_path}")

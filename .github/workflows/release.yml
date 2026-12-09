@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release version, as in module.prop (for example v0.1.14)
+        description: Release version, as in module.prop (for example v0.2.13)
         required: true
 
 env:
@@ -16,8 +16,9 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build-android:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout Android module (current tag or android branch)
         uses: actions/checkout@v4
@@ -32,93 +33,227 @@ jobs:
             git checkout "refs/tags/${{ github.event.inputs.tag }}"
           fi
 
-      - name: Validate module.prop version matches tag
+      - name: Validate module.prop, changelog, and invariants
         run: |
           ver=$(sed -n 's/^version=//p' module.prop | tr -d '\r')
           [ "$ver" = "$TAG" ] || { echo "::error::module.prop: version=$ver, tag is $TAG"; exit 1; }
-
-      - name: Reject a forced GOMEMLIMIT in daemon launch scripts
-        run: |
-          # Match only an active export: a comment mentioning the variable is
-          # fine. The runtime honours GOMEMLIMIT from the environment even
-          # though the Go code no longer sets it, so an export here silently
-          # re-enables the heap clamp (the v0.1.7-v0.1.9 GC death spiral).
           if git grep -nE '^[[:space:]]*export[[:space:]]+GOMEMLIMIT' -- '*.sh'; then
             echo "::error::a launch script exports GOMEMLIMIT; the Go fix does not take effect while it is set"
             exit 1
           fi
+          for s in *.sh; do
+            sh -n "$s"
+          done
+          if [ -f tests/webui/test_static.js ]; then
+            node tests/webui/test_static.js
+          fi
+          python3 - "$TAG" <<'PY'
+          import re, sys
+          tag = sys.argv[1]
+          text = open("changelog.md", encoding="utf-8").read()
+          m = re.search(r"### [^\n]*" + re.escape(tag) + r":\s*([\s\S]*?)(?=### |\Z)", text)
+          assert m and m.group(1).strip(), f"changelog.md has no non-empty section for {tag}"
+          PY
 
-      - name: Checkout Windows branch
-        uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+          cache-dependency-path: src/go.sum
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Inline build Android multi-arch binaries
+        run: |
+          cd src
+          mkdir -p ../bin/arm64 ../bin/arm ../bin/x86 ../bin/x86_64
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o ../bin/arm64/tgws .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "-s -w" -o ../bin/arm/tgws .
+          CGO_ENABLED=0 GOOS=linux GOARCH=386 go build -trimpath -ldflags "-s -w" -o ../bin/x86/tgws .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o ../bin/x86_64/tgws .
+
+      - name: Package and verify Android module archive
+        run: |
+          python3 package_zip.py --skip-build
+          zip_file=$(ls -1 teleweb-*.zip | head -n 1)
+          [ -n "$zip_file" ] || { echo "::error::Missing Android zip"; exit 1; }
+          unzip -l "$zip_file"
+          for req in \
+            "bin/arm64/tgws" \
+            "bin/arm/tgws" \
+            "bin/x86/tgws" \
+            "bin/x86_64/tgws" \
+            "webroot/index.html" \
+            "webroot/css/base.css" \
+            "webroot/css/app.css" \
+            "webroot/js/core.js" \
+            "webroot/js/init.js"; do
+            unzip -l "$zip_file" | grep -qE "[[:space:]]${req}$" || { echo "::error::Missing $req in $zip_file"; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: teleweb-*.zip
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
         with:
           ref: win
-          path: build-win
-          fetch-depth: 0
 
-      - name: Checkout Linux branch
-        uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+          cache-dependency-path: src/go.sum
+
+      - name: Inline build and package Windows assets (9 assets)
+        run: |
+          set -eu
+          [ -f icon.png ] && cp -f icon.png src/app_icon.png
+          mkdir -p dist-win
+          for spec in "amd64:1" "386:1" "arm64:0"; do
+            arch=${spec%%:*}
+            drv=${spec##*:}
+            pkg="teleweb-windows-$arch"
+            dir="dist-win/$pkg"
+            mkdir -p "$dir"
+            (cd src && CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -ldflags "-s -w -H=windowsgui" -tags nativegui -o "../$dir/tgws.exe" .)
+            if [ "$drv" = "1" ]; then
+              cp -f src/drivers/"$arch"/* "$dir"/
+              cp -f src/drivers/LICENSE "$dir"/WinDivert-LICENSE.txt
+            fi
+            cp -f desktop/windows/install.ps1 "$dir"/
+            cp -f "$dir/tgws.exe" "dist-win/tgws-windows-$arch.exe"
+            python3 - "$dir" "dist-win/$pkg.zip" <<'PY'
+          import os, sys, zipfile
+          src, out = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for root, _, files in os.walk(src):
+                  for fname in sorted(files):
+                      full = os.path.join(root, fname)
+                      rel = os.path.relpath(full, src).replace(os.sep, "/")
+                      zi = zipfile.ZipInfo(rel)
+                      zi.create_system = 3
+                      zi.compress_type = zipfile.ZIP_DEFLATED
+                      zi.external_attr = 0o100644 << 16
+                      with open(full, "rb") as fp:
+                          zf.writestr(zi, fp.read())
+          PY
+            tar -czf "dist-win/$pkg.tar.gz" -C dist-win "$pkg"
+            rm -rf "$dir"
+          done
+          ls -lh dist-win/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist-win/*
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
         with:
           ref: linux
-          path: build-linux
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+          cache-dependency-path: src/go.sum
+
+      - name: Inline build and package Linux assets (4 assets)
+        run: |
+          set -eu
+          mkdir -p dist-linux
+          for arch in amd64 arm64; do
+            pkg="teleweb-linux-$arch"
+            dir="dist-linux/$pkg"
+            mkdir -p "$dir"
+            (cd src && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags "-s -w" -o "../$dir/tgws" .)
+            cp -f desktop/linux/install.sh desktop/linux/uninstall.sh "$dir"/
+            chmod 0755 "$dir/tgws" "$dir/install.sh" "$dir/uninstall.sh"
+            python3 - "$dir" "dist-linux/$pkg.zip" <<'PY'
+          import os, sys, zipfile
+          src, out = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for root, _, files in os.walk(src):
+                  for fname in sorted(files):
+                      full = os.path.join(root, fname)
+                      rel = os.path.relpath(full, src).replace(os.sep, "/")
+                      zi = zipfile.ZipInfo(rel)
+                      zi.create_system = 3
+                      zi.compress_type = zipfile.ZIP_DEFLATED
+                      is_exec = rel.endswith(".sh") or fname == "tgws"
+                      zi.external_attr = (0o100755 if is_exec else 0o100644) << 16
+                      with open(full, "rb") as fp:
+                          zf.writestr(zi, fp.read())
+          PY
+            tar -czf "dist-linux/$pkg.tar.gz" -C dist-linux "$pkg"
+            rm -rf "$dir"
+          done
+          ls -lh dist-linux/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist-linux/*
+          if-no-files-found: error
+
+  release:
+    needs: [build-android, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout tag / android metadata
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_type == 'tag' && github.ref || 'android' }}
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Switch to tag if dispatching for an existing tag
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ] && git rev-parse -q --verify "refs/tags/${{ github.event.inputs.tag }}" >/dev/null; then
+            git checkout "refs/tags/${{ github.event.inputs.tag }}"
+          fi
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
         with:
-          go-version: '1.24'
-          cache: false
+          path: dist-release
+          merge-multiple: true
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
-
-      - name: Build Android multi-arch module
+      - name: Verify all 14 release assets
         run: |
-          python3 package_zip.py
-          ls -lh teleweb-*.zip
-
-      - name: Build Windows desktop packages
-        shell: pwsh
-        run: |
-          cd build-win
-          ./build_desktop.ps1
-
-      - name: Build Linux desktop packages
-        shell: pwsh
-        run: |
-          cd build-linux
-          ./build_desktop.ps1
-
-      - name: Collect and verify all release assets
-        run: |
-          mkdir -p dist-release
-          cp teleweb-*.zip dist-release/
-          find build-win/dist -maxdepth 1 -type f \( -name "*.zip" -o -name "*.tar.gz" -o -name "*.exe" \) -exec cp {} dist-release/ \;
-          find build-linux/dist -maxdepth 1 -type f \( -name "*.zip" -o -name "*.tar.gz" -o -name "*.exe" \) -exec cp {} dist-release/ \;
-
           echo "=== Collected 14 Release Assets ==="
           ls -lh dist-release/
-
           count=$(ls -1 dist-release/ | wc -l)
           echo "Total assets count: $count"
-          if [ "$count" -ne 14 ]; then
-            echo "::error::Expected 14 assets, found $count"
-            exit 1
-          fi
+          [ "$count" -eq 14 ] || { echo "::error::Expected 14 assets, found $count"; exit 1; }
 
       - name: Prepare release notes from changelog
         env:
           PYTHONIOENCODING: utf-8
           LC_ALL: C.UTF-8
         run: |
-          python3 -c "
-          import sys, re
-          text = open('changelog.md', encoding='utf-8').read()
-          m = re.search(r'### [^\n]*' + re.escape(sys.argv[1]) + r':\s*([\s\S]*?)(?=### |\Z)', text)
-          notes = m.group(1).strip() if m else text
-          open('release-notes.md', 'w', encoding='utf-8').write(notes + '\n')
-          " "$TAG"
+          python3 - "$TAG" <<'PY'
+          import re, sys
+          tag = sys.argv[1]
+          text = open("changelog.md", encoding="utf-8").read()
+          m = re.search(r"### [^\n]*" + re.escape(tag) + r":\s*([\s\S]*?)(?=### |\Z)", text)
+          notes = m.group(1).strip() if m and m.group(1).strip() else ""
+          assert notes, f"Missing release notes for {tag}"
+          open("release-notes.md", "w", encoding="utf-8").write(notes + "\n")
+          PY
 
       - name: Publish GitHub Release with all 14 assets
         env:
@@ -134,13 +269,14 @@ jobs:
           set -eu
           code=$(sed -n 's/^versionCode=//p' module.prop | tr -d '\r')
           zip_file=$(ls dist-release/teleweb-v*.zip | head -n 1 | xargs -n 1 basename)
-          rm -rf build-win build-linux dist-release release-notes.md teleweb-*.zip
+          rm -rf dist-release release-notes.md
           git fetch origin master
           git checkout -B master origin/master
           jq -n --arg v "$TAG" --argjson c "$code" \
                 --arg z "https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/$zip_file" \
                 --arg l "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/master/changelog.md" \
                 '{version: $v, versionCode: $c, zipUrl: $z, changelog: $l}' > update.json
+          jq -e '.version and .versionCode and .zipUrl and .changelog' update.json >/dev/null
           git config user.name "github-actions[bot]"
           git config user.email "41898333+github-actions[bot]@users.noreply.github.com"
           git add update.json

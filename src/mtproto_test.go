@@ -1,0 +1,828 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+)
+
+// makeObfuscatedInit builds an obfuscated2 init packet whose decrypted tail
+// carries the transport tag proto and the DC index, which is what parseMTProtoDC
+// reads. The header bytes are the key and IV material, so their value only has
+// to stay stable: one deterministic pattern serves every caller.
+func makeObfuscatedInit(t *testing.T, dcIndex int16, proto uint32) []byte {
+	t.Helper()
+	init := make([]byte, 64)
+	for i := range init {
+		init[i] = byte(i*13 + 7)
+	}
+	block, err := aes.NewCipher(init[8:40])
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := cipher.NewCTR(block, init[40:56])
+	stream.XORKeyStream(make([]byte, 56), make([]byte, 56))
+	keystream := make([]byte, 8)
+	stream.XORKeyStream(keystream, make([]byte, 8))
+	plainTail := make([]byte, 8)
+	binary.LittleEndian.PutUint32(plainTail[:4], proto)
+	binary.LittleEndian.PutUint16(plainTail[4:6], uint16(dcIndex))
+	for i := 0; i < 8; i++ {
+		init[56+i] = plainTail[i] ^ keystream[i]
+	}
+	return init
+}
+
+func TestWebSocketHostForDC(t *testing.T) {
+	want := map[int]string{
+		1: "kws1.web.telegram.org",
+		2: "kws2.web.telegram.org",
+		3: "kws3.web.telegram.org",
+		4: "kws4.web.telegram.org",
+		5: "kws5.web.telegram.org",
+	}
+	for dc, host := range want {
+		got := wsHostsForDC(dc, false)
+		if len(got) != 2 || got[0] != host {
+			t.Errorf("wsHostsForDC(%d)=%v, want primary %q first", dc, got, host)
+		}
+	}
+	if got := wsHostsForDC(0, false); got != nil {
+		t.Errorf("invalid DC hosts=%v, want nil", got)
+	}
+	if got := wsHostsForDC(4, true); len(got) != 2 || got[0] != "kws4-1.web.telegram.org" || got[1] != "kws4.web.telegram.org" {
+		t.Errorf("media hosts=%v, want kws4-1 then kws4", got)
+	}
+	if got := wsHostsForDC(5, true); len(got) != 2 || got[0] != "kws5-1.web.telegram.org" || got[1] != "kws5.web.telegram.org" {
+		t.Errorf("DC5 media hosts=%v, want kws5-1 then kws5", got)
+	}
+}
+
+func TestPreferredIngressForDC(t *testing.T) {
+	want := map[int]string{1: "149.154.175.50", 2: "149.154.167.220", 3: "", 4: "149.154.167.220", 5: ""}
+	for dc, expected := range want {
+		if got := preferredIngressForDC(dc); got != expected {
+			t.Errorf("preferredIngressForDC(%d)=%q, want %q", dc, got, expected)
+		}
+	}
+}
+
+func TestDCMappingKnownAddresses(t *testing.T) {
+	cases := map[string]int{
+		"149.154.175.54":  1,
+		"149.154.167.51":  2,
+		"149.154.175.211": 1,
+		"91.108.56.100":   5,
+		"91.108.56.193":   5,
+		"149.154.167.41":  2,
+		"149.154.167.35":  2,
+		"149.154.167.222": 2,
+		"149.154.167.223": 2,
+		"149.154.167.255": 4,
+		"149.154.166.120": 4,
+		"149.154.164.250": 4,
+		"149.154.171.5":   5,
+		"149.154.171.255": 5,
+		"149.154.168.1":   5,
+		"149.154.170.100": 5,
+		"149.154.165.136": 4,
+		"149.154.160.1":   2,
+		"149.154.161.10":  2,
+		"149.154.162.1":   2,
+		"149.154.163.254": 2,
+		"185.76.151.10":   2,
+		"91.105.192.50":   2,
+		"95.161.64.1":     2,
+		"172.121.110.5":   2,
+		"142.252.58.1":    2,
+	}
+	for raw, want := range cases {
+		if got := dcFor(netip.MustParseAddr(raw)); got != want {
+			t.Errorf("dcFor(%s)=%d, want %d", raw, got, want)
+		}
+	}
+	// Linux SO_ORIGINAL_DST can represent an IPv4 destination as an
+	// IPv4-mapped IPv6 address. Verify normalization for every DC.
+	mapped := map[string]int{
+		"::ffff:149.154.175.54":  1,
+		"::ffff:149.154.167.51":  2,
+		"::ffff:149.154.175.211": 1,
+		"::ffff:149.154.167.223": 2,
+		"::ffff:91.108.56.193":   5,
+		"::ffff:149.154.171.5":   5,
+		"::ffff:149.154.171.255": 5,
+	}
+	for raw, want := range mapped {
+		if got := dcFor(netip.MustParseAddr(raw)); got != want {
+			t.Errorf("dcFor(%s)=%d, want %d", raw, got, want)
+		}
+	}
+
+	v6Cases := map[string]int{
+		"2001:b88:0::1":        1,
+		"2001:b88::1":          1,
+		"2001:67c:4e8:f002::1": 2,
+		"2001:b88:2::1":        3,
+		"2001:67c:4e8:f004::1": 4,
+		"2001:b88:3::1":        5,
+		"2001:67c:4e8::1":      2,
+		"2001:b88:1::1":        2,
+		// Official Telegram IPv6 endpoints
+		"2001:b28:f23d:f001::a": 1,
+		"2001:b28:f23d:f003::a": 3,
+		"2001:b28:f23f:f005::a": 5,
+		"2001:b28:f23c::1":      1,
+		"2001:b28::1":           2,
+		"2a0a:f280::1":          2,
+		"2600::1":               0, // Non-Telegram IPv6
+	}
+	for raw, want := range v6Cases {
+		if got := dcFor(netip.MustParseAddr(raw)); got != want {
+			t.Errorf("dcFor(%s)=%d, want %d", raw, got, want)
+		}
+	}
+}
+
+func TestMediaIPClassification(t *testing.T) {
+	cases := map[string]bool{
+		"149.154.165.136": true,
+		"149.154.165.111": true,
+		"149.154.171.255": true,
+		"149.154.167.41":  false,
+		"149.154.175.211": true,
+	}
+	for raw, want := range cases {
+		if got := mediaForIP(netip.MustParseAddr(raw)); got != want {
+			t.Errorf("mediaForIP(%s)=%t, want %t", raw, got, want)
+		}
+	}
+}
+
+func TestMTProtoPacketFramerAbridgedPacketBoundaries(t *testing.T) {
+	// Construct an obfuscated2 header whose decrypted tag is abridged. The
+	// header bytes 0:56 are the key/IV material; bytes 56:64 are CTR-encrypted.
+	init := make([]byte, 64)
+	for i := 0; i < 56; i++ {
+		init[i] = byte(i + 1)
+	}
+	key := init[8:40]
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctr := cipher.NewCTR(block, init[40:56])
+	ctr.XORKeyStream(make([]byte, 56), make([]byte, 56))
+	plainTail := make([]byte, 8)
+	binary.LittleEndian.PutUint32(plainTail[:4], 0xEFEFEFEF)
+	// Use random DC bytes, as WSS relay hostnames carry the DC identity.
+	plainTail[4], plainTail[5] = 0x12, 0x34
+	ctr.XORKeyStream(init[56:], plainTail)
+
+	f, err := newMTProtoPacketFramer(init)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two abridged packets: one 4-byte payload (1 word), then two words.
+	packets := []byte{1, 1, 2, 3, 4, 2, 5, 6, 7, 8, 9, 10, 11, 12}
+	key = init[8:40]
+	block, _ = aes.NewCipher(key)
+	stream := cipher.NewCTR(block, init[40:56])
+	stream.XORKeyStream(make([]byte, 64), make([]byte, 64))
+	encrypted := make([]byte, len(packets))
+	stream.XORKeyStream(encrypted, packets)
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	ws := &wsConn{conn: client, r: bufio.NewReader(client)}
+	feedDone := make(chan error, 1)
+	go func() { feedDone <- f.feed(encrypted, ws) }()
+	br := bufio.NewReader(server)
+	readFrame := func() []byte {
+		h := make([]byte, 2)
+		if _, err := io.ReadFull(br, h); err != nil {
+			t.Fatal(err)
+		}
+		n := int(h[1] & 0x7f)
+		if n == 126 {
+			var x [2]byte
+			if _, err := io.ReadFull(br, x[:]); err != nil {
+				t.Fatal(err)
+			}
+			n = int(binary.BigEndian.Uint16(x[:]))
+		}
+		var mask [4]byte
+		if _, err := io.ReadFull(br, mask[:]); err != nil {
+			t.Fatal(err)
+		}
+		p := make([]byte, n)
+		if _, err := io.ReadFull(br, p); err != nil {
+			t.Fatal(err)
+		}
+		for i := range p {
+			p[i] ^= mask[i&3]
+		}
+		return p
+	}
+	first := readFrame()
+	if len(first) != 69 || string(first[:64]) != string(init) || string(first[64:]) != string(encrypted[:5]) {
+		t.Fatalf("first frame length/content mismatch: %d", len(first))
+	}
+	second := readFrame()
+	if string(second) != string(encrypted[5:]) {
+		t.Fatalf("second frame content mismatch: %x", second)
+	}
+	client.Close()
+	if err := <-feedDone; err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Fatal(err)
+	}
+}
+
+func TestAbridgedQuickAckLengthMarkers(t *testing.T) {
+	tests := []struct {
+		name  string
+		plain []byte
+		want  int
+	}{
+		{name: "short quick ack", plain: []byte{0x81, 1, 2, 3, 4}, want: 5},
+		{name: "short max quick ack", plain: append([]byte{0xfe}, make([]byte, 126*4)...), want: 1 + 126*4},
+		{name: "extended quick ack", plain: append([]byte{0xff, 127, 0, 0}, make([]byte, 127*4)...), want: 4 + 127*4},
+		{name: "extended ordinary", plain: append([]byte{0x7f, 127, 0, 0}, make([]byte, 127*4)...), want: 4 + 127*4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &mtprotoPacketFramer{proto: 0xEFEFEFEF, plain: tt.plain}
+			got, ready, err := f.nextPacketSize()
+			if err != nil {
+				t.Fatalf("nextPacketSize() error: %v", err)
+			}
+			if !ready || got != tt.want {
+				t.Fatalf("nextPacketSize()=(%d, %t), want (%d, true)", got, ready, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseMTProtoDCAndMediaFlag(t *testing.T) {
+	makeInit := func(dcIndex int16) []byte { return makeObfuscatedInit(t, dcIndex, 0xEEEEEEEE) }
+	if dc, media, ok := parseMTProtoDC(makeInit(2)); !ok || dc != 2 || media {
+		t.Fatalf("normal DC parse=(%d,%t,%t)", dc, media, ok)
+	}
+	if dc, media, ok := parseMTProtoDC(makeInit(-4)); !ok || dc != 4 || !media {
+		t.Fatalf("media DC parse=(%d,%t,%t)", dc, media, ok)
+	}
+}
+
+func TestMTProtoIntermediateAndPaddedTransport(t *testing.T) {
+	for _, proto := range []uint32{0xEEEEEEEE, 0xDDDDDDDD} {
+		// Valid intermediate packet: 4 bytes length (e.g., 16) + 16 bytes payload = 20 bytes total
+		payloadLen := uint32(16)
+		plain := make([]byte, 4+payloadLen)
+		binary.LittleEndian.PutUint32(plain[:4], payloadLen)
+		for i := 4; i < len(plain); i++ {
+			plain[i] = byte(i)
+		}
+
+		f := &mtprotoPacketFramer{proto: proto, plain: plain}
+		total, ready, err := f.nextPacketSize()
+		if err != nil {
+			t.Fatalf("proto %#x: nextPacketSize error: %v", proto, err)
+		}
+		if !ready {
+			t.Fatalf("proto %#x: expected ready=true", proto)
+		}
+		if total != 20 {
+			t.Fatalf("proto %#x: expected total=20, got %d", proto, total)
+		}
+
+		// Partial packet (< 4 bytes)
+		fPartial := &mtprotoPacketFramer{proto: proto, plain: plain[:2]}
+		total, ready, err = fPartial.nextPacketSize()
+		if err != nil || ready || total != 0 {
+			t.Fatalf("proto %#x partial: expected ready=false, got ready=%t, total=%d, err=%v", proto, ready, total, err)
+		}
+
+		// Zero length packet must return error
+		zeroPlain := make([]byte, 4)
+		fZ := &mtprotoPacketFramer{proto: proto, plain: zeroPlain}
+		_, _, err = fZ.nextPacketSize()
+		if err == nil {
+			t.Fatalf("proto %#x: expected error on zero-length packet", proto)
+		}
+	}
+}
+
+func TestCandidateIngressesForDC(t *testing.T) {
+	dc2Candidates := candidateIngressesForDC(2)
+	if len(dc2Candidates) < 4 {
+		t.Fatalf("expected at least 4 candidates for DC2, got %d: %#v", len(dc2Candidates), dc2Candidates)
+	}
+	expectedDC2 := []string{"149.154.167.220", "149.154.167.51", "149.154.167.50", "149.154.167.41"}
+	for _, exp := range expectedDC2 {
+		found := false
+		for _, cand := range dc2Candidates {
+			if cand == exp {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("DC2 candidates missing expected IP %s: got %#v", exp, dc2Candidates)
+		}
+	}
+
+	dc1Candidates := candidateIngressesForDC(1)
+	if len(dc1Candidates) < 3 || dc1Candidates[0] != "149.154.175.50" {
+		t.Errorf("unexpected DC1 candidates: %#v", dc1Candidates)
+	}
+}
+
+func TestParseMTProtoDC_TestDCs(t *testing.T) {
+	makeInit := func(dcIndex int16) []byte { return makeObfuscatedInit(t, dcIndex, 0xEFEFEFEF) }
+
+	// 1. Positive Test DCs (10001-10003)
+	if dc, media, ok := parseMTProtoDC(makeInit(10001)); !ok || dc != 10001 || media {
+		t.Fatalf("Test DC1 parse=(%d,%t,%t), want (10001, false, true)", dc, media, ok)
+	}
+	if dc, media, ok := parseMTProtoDC(makeInit(10002)); !ok || dc != 10002 || media {
+		t.Fatalf("Test DC2 parse=(%d,%t,%t), want (10002, false, true)", dc, media, ok)
+	}
+	if dc, media, ok := parseMTProtoDC(makeInit(-10002)); !ok || dc != 10002 || !media {
+		t.Fatalf("Test DC2 media parse=(%d,%t,%t), want (10002, true, true)", dc, media, ok)
+	}
+	if dc, media, ok := parseMTProtoDC(makeInit(10003)); !ok || dc != 10003 || media {
+		t.Fatalf("Test DC3 parse=(%d,%t,%t), want (10003, false, true)", dc, media, ok)
+	}
+
+	// 2. Negative invalid DCs (>10005, 0, >5)
+	if _, _, ok := parseMTProtoDC(makeInit(10006)); ok {
+		t.Fatalf("expected ok=false for DC 10006")
+	}
+	if _, _, ok := parseMTProtoDC(makeInit(0)); ok {
+		t.Fatalf("expected ok=false for DC 0")
+	}
+	if _, _, ok := parseMTProtoDC(makeInit(6)); ok {
+		t.Fatalf("expected ok=false for DC 6")
+	}
+}
+
+func TestIsTelegramEndpoint_PreparsedSubnets(t *testing.T) {
+	for _, ip := range []string{
+		"149.154.175.50",
+		"149.154.167.51",
+		"91.108.56.100",
+		"91.108.4.1",
+		"91.105.192.100",
+		"185.76.151.10",
+	} {
+		addr := netip.MustParseAddr(ip)
+		if !isTelegramEndpoint(addr) {
+			t.Errorf("expected isTelegramEndpoint(%s) = true", ip)
+		}
+	}
+
+	for _, ip := range []string{
+		"1.1.1.1",
+		"8.8.8.8",
+		"77.88.8.8",
+		"192.168.1.1",
+		"10.0.0.1",
+	} {
+		addr := netip.MustParseAddr(ip)
+		if isTelegramEndpoint(addr) {
+			t.Errorf("expected isTelegramEndpoint(%s) = false", ip)
+		}
+	}
+}
+
+func isTelegramDomain(domain string) bool {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	d = strings.TrimSuffix(d, ".")
+	return strings.HasSuffix(d, ".telegram.org") ||
+		d == "telegram.org" ||
+		strings.HasSuffix(d, ".t.me") ||
+		d == "t.me" ||
+		strings.HasSuffix(d, ".telegra.ph") ||
+		d == "telegra.ph" ||
+		strings.HasSuffix(d, ".telesco.pe") ||
+		d == "telesco.pe" ||
+		strings.HasSuffix(d, ".telegram-cdn.org") ||
+		d == "telegram-cdn.org"
+}
+
+func TestIsTelegramDomain(t *testing.T) {
+	for _, domain := range []string{
+		"api.telegram.org",
+		"web.telegram.org",
+		"vesta.web.telegram.org",
+		"t.me",
+		"a.t.me",
+		"telegra.ph",
+		"telesco.pe",
+		"cdn.telegram-cdn.org",
+	} {
+		if !isTelegramDomain(domain) {
+			t.Errorf("expected isTelegramDomain(%s) = true", domain)
+		}
+	}
+
+	for _, domain := range []string{
+		"google.com",
+		"cloudflare.com",
+		"nottelegram.org",
+		"fake-t.me.evil.com",
+	} {
+		if isTelegramDomain(domain) {
+			t.Errorf("expected isTelegramDomain(%s) = false", domain)
+		}
+	}
+}
+
+func TestIsTelegramEndpoint_IPv6(t *testing.T) {
+	for _, ip := range []string{
+		"2001:b88::1",
+		"2001:b88:1000::5",
+		"2001:67c:4e8::2",
+		"2001:b28::1",
+		"2001:b28:f23d:f001::a",
+		"2a0a:f280::1",
+	} {
+		addr := netip.MustParseAddr(ip)
+		if !isTelegramEndpointV6(addr) {
+			t.Errorf("expected isTelegramEndpointV6(%s) = true", ip)
+		}
+	}
+
+	for _, ip := range []string{
+		"2001:4860:4860::8888",
+		"2606:4700:4700::1111",
+		"::1",
+	} {
+		addr := netip.MustParseAddr(ip)
+		if isTelegramEndpointV6(addr) {
+			t.Errorf("expected isTelegramEndpointV6(%s) = false", ip)
+		}
+	}
+}
+
+func TestIsTelegramTarget(t *testing.T) {
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"149.154.167.51:443", true},
+		{"91.108.4.1:80", true},
+		{"91.105.192.100:443", true},
+		{"185.76.151.10:443", true},
+		{"104.16.123.96:443", false}, // Cloudflare
+		{"1.1.1.1:53", false},        // Cloudflare DNS
+		{"8.8.8.8:53", false},        // Google DNS
+		{"invalid-host", false},
+	}
+	for _, tc := range cases {
+		got := isTelegramTarget(tc.addr)
+		if got != tc.want {
+			t.Errorf("isTelegramTarget(%q) = %v; want %v", tc.addr, got, tc.want)
+		}
+	}
+}
+
+func TestIsTelegramEndpoint(t *testing.T) {
+	cases := map[string]bool{
+		"149.154.167.51":        true,
+		"149.154.175.50":        true,
+		"91.108.56.100":         true,
+		"91.105.192.100":        true,
+		"185.76.151.10":         true,
+		"95.161.64.1":           true,
+		"172.121.110.5":         true,
+		"142.252.58.1":          true,
+		"194.221.250.50":        false,
+		"194.221.250.51":        false,
+		"172.121.111.1":         false,
+		"8.8.8.8":               false,
+		"149.154.176.1":         false,
+		"::ffff:149.154.167.51": true,
+		"2001:67c:4e8::1":       false,
+	}
+	for raw, want := range cases {
+		if got := isTelegramEndpoint(netip.MustParseAddr(raw)); got != want {
+			t.Errorf("isTelegramEndpoint(%s)=%t, want %t", raw, got, want)
+		}
+	}
+	// The CDN203 endpoint must stay inside the intercepted aggregates even
+	// without a dedicated address check.
+	if !isTelegramEndpoint(netip.MustParseAddr(cdn203IP)) {
+		t.Fatalf("CDN203 endpoint %s is not covered by telegramSubnets", cdn203IP)
+	}
+}
+
+func TestMTProtoPacketFramer_InitialFreed(t *testing.T) {
+	var init [64]byte
+	for i := range init {
+		init[i] = byte(i + 1)
+	}
+	init[0] = 0xef
+	init[4] = 0xef
+	init[5] = 0xef
+	init[6] = 0xef
+	block, err := aes.NewCipher(init[8:40])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctr := cipher.NewCTR(block, init[40:56])
+	ctr.XORKeyStream(make([]byte, 56), make([]byte, 56))
+	plainTail := make([]byte, 8)
+	binary.LittleEndian.PutUint32(plainTail[:4], 0xEFEFEFEF)
+	plainTail[4], plainTail[5] = 0x12, 0x34
+	ctr.XORKeyStream(init[56:], plainTail)
+
+	f, err := newMTProtoPacketFramer(init[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.initial == nil {
+		t.Fatalf("expected initial slice to be preserved before first frame")
+	}
+
+	// Prepare encrypted packet
+	packets := []byte{1, 1, 2, 3, 4}
+	block, _ = aes.NewCipher(init[8:40])
+	stream := cipher.NewCTR(block, init[40:56])
+	stream.XORKeyStream(make([]byte, 64), make([]byte, 64))
+	encrypted := make([]byte, len(packets))
+	stream.XORKeyStream(encrypted, packets)
+
+	pipeR, pipeW := net.Pipe()
+	defer pipeR.Close()
+	defer pipeW.Close()
+	ws := &wsConn{conn: pipeW}
+
+	go func() {
+		b := make([]byte, 1024)
+		for {
+			if _, err := pipeR.Read(b); err != nil {
+				return
+			}
+		}
+	}()
+
+	if err := f.feed(encrypted, ws); err != nil {
+		t.Fatal(err)
+	}
+	if !f.headerSent {
+		t.Fatalf("expected headerSent to be true")
+	}
+	if f.initial != nil {
+		t.Fatalf("expected f.initial to be nil after header was sent, got %d bytes", len(f.initial))
+	}
+}
+
+// TestDCInitContradictsKnownIP guards F6: 149.154.174.100 is listed for both
+// DC1 and DC3, so the destination IP must not override a parsed tag there.
+func TestDCInitContradictsKnownIP(t *testing.T) {
+	if dcInitContradictsKnownIP("149.154.174.100", 3) {
+		t.Fatal("shared ingress must not override a parsed DC tag")
+	}
+	if !dcInitContradictsKnownIP("149.154.167.51", 5) {
+		t.Fatal("bogus tag on an unambiguous endpoint must be discarded")
+	}
+	if dcInitContradictsKnownIP("149.154.167.51", 2) {
+		t.Fatal("matching tag must not be discarded")
+	}
+	if dcInitContradictsKnownIP("8.8.8.8", 5) {
+		t.Fatal("unknown IP must not produce an opinion")
+	}
+}
+
+// TestFramerShrinkBuffersPreservesPlainWithoutRaw ensures that when the framer
+// operates in H2 bridge mode (raw is nil/empty) and only partial or residual
+// plaintext packets remain in f.plain, shrinkBuffers() does NOT wipe f.plain.
+func TestFramerShrinkBuffersPreservesPlainWithoutRaw(t *testing.T) {
+	f := &mtprotoPacketFramer{
+		proto: 0xEFEFEFEF,
+		plain: []byte{0x7f, 0x02, 0x00, 0x00}, // incomplete packet header
+		raw:   nil,
+	}
+	f.shrinkBuffers()
+	if len(f.plain) != 4 {
+		t.Fatalf("expected f.plain to preserve 4 bytes when raw is empty, got %d", len(f.plain))
+	}
+
+	// Also test after popPackets with multiple packets where partial packet remains
+	// Packet 1: 1 word (4 bytes payload): [1, 't', 'e', 's', 't'] (total 5 bytes)
+	// Partial 2: [2, 'a'] (needs 8 bytes payload, only 1 provided)
+	f = &mtprotoPacketFramer{
+		proto: 0xEFEFEFEF,
+		plain: []byte{1, 't', 'e', 's', 't', 2, 'a'},
+		raw:   nil,
+	}
+	frames, packets, err := f.popPackets()
+	if err != nil {
+		t.Fatalf("popPackets failed: %v", err)
+	}
+	if len(frames) != 1 || frames[0] != nil || len(packets) != 1 {
+		t.Fatalf("expected 1 nil frame and 1 packet, got %d frames, %d packets", len(frames), len(packets))
+	}
+	if len(f.plain) != 2 || f.plain[0] != 2 || f.plain[1] != 'a' {
+		t.Fatalf("expected f.plain to retain partial packet [2, 'a'], got %v", f.plain)
+	}
+}
+
+// TestStripTransportPrefix verifies transport length prefix stripping across
+// supported MTProto transport formats.
+func TestStripTransportPrefix(t *testing.T) {
+	// Abridged short length (< 0x7f): 1 byte prefix
+	abridgedShort := []byte{0x02, 1, 2, 3, 4, 5, 6, 7, 8}
+	stripped := stripTransportPrefix(0xEFEFEFEF, abridgedShort)
+	if !bytes.Equal(stripped, []byte{1, 2, 3, 4, 5, 6, 7, 8}) {
+		t.Fatalf("abridged short prefix mismatch: %v", stripped)
+	}
+
+	// Abridged extended length (>= 0x7f): 4 byte prefix (0x7f, len0, len1, len2)
+	abridgedLong := []byte{0x7f, 0x80, 0x00, 0x00, 10, 20, 30, 40}
+	stripped = stripTransportPrefix(0xEFEFEFEF, abridgedLong)
+	if !bytes.Equal(stripped, []byte{10, 20, 30, 40}) {
+		t.Fatalf("abridged long prefix mismatch: %v", stripped)
+	}
+
+	// Intermediate: 4 byte little-endian length
+	intermediate := []byte{0x04, 0x00, 0x00, 0x00, 99, 98, 97, 96}
+	stripped = stripTransportPrefix(0xEEEEEEEE, intermediate)
+	if !bytes.Equal(stripped, []byte{99, 98, 97, 96}) {
+		t.Fatalf("intermediate prefix mismatch: %v", stripped)
+	}
+
+	// Raw / Unknown
+	raw := []byte{1, 2, 3}
+	stripped = stripTransportPrefix(0x12345678, raw)
+	if !bytes.Equal(stripped, raw) {
+		t.Fatalf("unknown proto mismatch: %v", stripped)
+	}
+}
+
+func TestDCFor_DC4CollisionsInDC2Block(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want int
+	}{
+		{"149.154.167.43", 4},
+		{"149.154.167.91", 4},
+		{"149.154.167.92", 4},
+		{"149.154.167.255", 4},
+		{"149.154.167.50", 2},
+		{"149.154.167.51", 2},
+	}
+	for _, tc := range cases {
+		addr := netip.MustParseAddr(tc.ip)
+		got := dcFor(addr)
+		if got != tc.want {
+			t.Errorf("dcFor(%s) = %d, want %d", tc.ip, got, tc.want)
+		}
+	}
+}
+
+func TestSiblingDC(t *testing.T) {
+	tests := []struct {
+		dc   int
+		want int
+	}{
+		{1, 3},
+		{3, 1},
+		{2, 4},
+		{4, 2},
+		{5, 0},
+		{203, 0},
+	}
+	for _, tt := range tests {
+		if got := siblingDC(tt.dc); got != tt.want {
+			t.Errorf("siblingDC(%d) = %d, want %d", tt.dc, got, tt.want)
+		}
+	}
+}
+
+func TestClassifyNonMTProtoStream(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    []byte
+		expected string
+	}{
+		{"empty", []byte{}, "zero_bytes"},
+		{"all_zeros_16", make([]byte, 16), "zero_bytes"},
+		{"all_zeros_64", make([]byte, 64), "zero_bytes"},
+		{"http_get", []byte("GET / HTTP/1.1\r\nHost: 127.0.0.1:17841\r\n\r\n"), "plain_http"},
+		{"http_post", []byte("POST /api HTTP/1.1\r\nHost: 127.0.0.1:17841\r\n\r\n"), "plain_http"},
+		{"http_head", []byte("HEAD /test HTTP/1.1\r\n\r\n"), "plain_http"},
+		{"http_options", []byte("OPTIONS * HTTP/1.1\r\n\r\n"), "plain_http"},
+		{"http_connect", []byte("CONNECT 149.154.167.50:443 HTTP/1.1\r\n\r\n"), "plain_http"},
+		{"http2_preface", []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), "plain_http"},
+		{"tls_client_hello", []byte{0x16, 0x03, 0x01, 0x00, 0x50, 0x01, 0x00, 0x00}, "tls_client_hello"},
+		{"tls_handshake_other", []byte{0x16, 0x03, 0x03, 0x00, 0x10, 0x02, 0x00, 0x00}, "tls_record"},
+		{"tls_alert", []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x30}, "tls_record"},
+		{"tls_app_data", []byte{0x17, 0x03, 0x03, 0x00, 0x20, 0xaa, 0xbb}, "tls_record"},
+		{"tls_ccs", []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}, "tls_record"},
+		{"random_binary", []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, "unrecognized_binary"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyNonMTProtoStream(tc.input)
+			if got != tc.expected {
+				t.Errorf("classifyNonMTProtoStream(%s) = %q, want %q", tc.name, got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestFramerShrinkBuffersReusesBackingStorage(t *testing.T) {
+	rawStorage := make([]byte, 0, 64*1024)
+	plainStorage := make([]byte, 0, 64*1024)
+	bigRaw := make([]byte, 16, 200*1024)
+	copy(bigRaw, "partial-mtproto!")
+	bigPlain := make([]byte, 16, 200*1024)
+	copy(bigPlain, "plain-mtproto-16")
+
+	f := &mtprotoPacketFramer{
+		proto:        0xEFEFEFEF,
+		raw:          bigRaw,
+		plain:        bigPlain,
+		rawStorage:   rawStorage,
+		plainStorage: plainStorage,
+	}
+	f.shrinkBuffers()
+
+	if cap(f.raw) != 64*1024 || cap(f.plain) != 64*1024 {
+		t.Fatalf("expected 64KB backing cap, got raw=%d plain=%d", cap(f.raw), cap(f.plain))
+	}
+	if string(f.raw) != "partial-mtproto!" || string(f.plain) != "plain-mtproto-16" {
+		t.Fatalf("data corrupted on shrink: raw=%q plain=%q", string(f.raw), string(f.plain))
+	}
+	if &f.raw[:cap(f.raw)][0] != &rawStorage[:cap(rawStorage)][0] {
+		t.Fatal("expected shrinkBuffers to reuse f.rawStorage without heap allocation")
+	}
+}
+
+func TestMTProtoReqPQMultiAndResPQValidation(t *testing.T) {
+	init, encStream, _, err := generateMTProtoRelayInit(2)
+	if err != nil {
+		t.Fatalf("generateMTProtoRelayInit: %v", err)
+	}
+	proto, plainTail, decCheckStream, err := decryptMTProtoInit(init[:])
+	if err != nil {
+		t.Fatalf("decryptMTProtoInit on generated relay init failed: %v", err)
+	}
+	if proto != 0xdddddddd {
+		t.Fatalf("proto = %#x, want 0xdddddddd", proto)
+	}
+	dc := int(int16(binary.LittleEndian.Uint16(plainTail[4:6])))
+	if dc != 2 {
+		t.Fatalf("dc = %d, want 2", dc)
+	}
+
+	// Exact whole second must still carry non-zero lower 32 bits (|4) with low 2 bits zero.
+	req, err := buildReqPQMulti(time.Unix(1700000000, 0).UTC())
+	if err != nil {
+		t.Fatalf("buildReqPQMulti: %v", err)
+	}
+	msgID := binary.LittleEndian.Uint64(req[12:20])
+	if msgID&3 != 0 || msgID&0xffffffff == 0 {
+		t.Fatalf("msg_id %#x invalid fixed-point client format", msgID)
+	}
+
+	wire := req
+	encStream.XORKeyStream(wire[:], wire[:])
+	var plain [reqPQMultiLen]byte
+	decCheckStream.XORKeyStream(plain[:], wire[:])
+	if !bytes.Equal(plain[:], req[:]) {
+		t.Fatal("CTR stream alignment mismatch between generateMTProtoRelayInit and decryptMTProtoInit")
+	}
+
+	// Construct valid resPQ reply (24B envelope + 36B+ body = 60B) carrying matching nonce.
+	reply := make([]byte, 60)
+	binary.LittleEndian.PutUint32(reply[0:4], 56)
+	binary.LittleEndian.PutUint32(reply[20:24], 36)
+	binary.LittleEndian.PutUint32(reply[24:28], resPQCtor)
+	copy(reply[28:44], req[28:44])
+	if !matchesResPQ(req, reply) {
+		t.Fatal("valid resPQ reply must match")
+	}
+
+	badNonce := append([]byte(nil), reply...)
+	badNonce[28] ^= 0xff
+	if matchesResPQ(req, badNonce) {
+		t.Fatal("mismatched nonce must fail matchesResPQ")
+	}
+	badCtor := append([]byte(nil), reply...)
+	binary.LittleEndian.PutUint32(badCtor[24:28], 0xdeadbeef)
+	if matchesResPQ(req, badCtor) {
+		t.Fatal("wrong constructor must fail matchesResPQ")
+	}
+}

@@ -1,0 +1,143 @@
+async function testCFEndpoint(type) {
+  const input = type === 'worker' ? $('inputCustomWorker') : $('inputCustomDomain');
+  const resEl = type === 'worker' ? $('probeResultWorker') : $('probeResultDomain');
+  const btn = type === 'worker' ? $('btnTestWorker') : $('btnTestDomain');
+  if (!input || !resEl) return;
+  const target = input.value.trim();
+  resEl.style.display = 'block';
+  resEl.innerHTML = '<span style="color:var(--md-sys-color-outline);">Проверка соединения…</span>';
+  if (btn) btn.disabled = true;
+  try {
+    const d = await api('cftest', { target: target });
+    if (d && (d.reachable || d.ok)) {
+      const popInfo = d.pop ? ` · PoP: ${escapeHTML(d.pop)}` : '';
+      resEl.innerHTML = `<span style="color:#4caf50;font-weight:500;">✓ Доступен (${d.latency_ms} мс${popInfo})</span>`;
+    } else {
+      const err = (d && d.error) ? d.error : 'соединение не удалось';
+      resEl.innerHTML = `<span style="color:#f44336;font-weight:500;">✗ Недоступен (${escapeHTML(err)})</span>`;
+    }
+  } catch (e) {
+    resEl.innerHTML = `<span style="color:#f44336;font-weight:500;">✗ Ошибка: ${escapeHTML(e.message || String(e))}</span>`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runDiagnostics() {
+  const list = $('diagnosticsList');
+  const btn = $('btnRunDiagnostics');
+  if (!list) return;
+  if (btn) btn.disabled = true;
+  list.innerHTML = `
+    <div class="list-item" style="padding:6px 0; font-size:13px;">
+      <span class="li-text">Выполняется комплексная диагностика…</span>
+    </div>
+  `;
+  try {
+    const s = await api('status');
+    state = s;
+    render();
+
+    const items = [];
+
+    // 1. Service process status
+    if (s.running) {
+      items.push({ ok: true, text: `Служба активна (порт ${s.port || 17841}, память ${formatBytes(s.memNowBytes || 0)})` });
+    } else if (s.enabled) {
+      items.push({ ok: false, text: 'Служба включена в конфигурации, но процесс не запущен' });
+    } else {
+      items.push({ warn: true, text: 'Служба отключена пользователем' });
+    }
+
+    // 2. Interception / Redirector status
+    if (s.redirector) {
+      items.push({ ok: true, text: 'Сетевой перехват: драйвер WinDivert активен' });
+    } else if (s.running && s.isAndroid) {
+      items.push({ ok: true, text: 'Сетевой перехват: правила iptables настроены' });
+    } else if (s.running) {
+      items.push({ warn: true, text: 'Прокси слушает локально (перехват WinDivert неактивен)' });
+    } else {
+      items.push({ warn: true, text: 'Сетевой перехват: остановлен' });
+    }
+
+    // 3. DNS / DoH
+    if (s.dohEnabled) {
+      items.push({ ok: true, text: 'DNS: Безопасный DoH (DNS over HTTPS) включен' });
+    } else {
+      items.push({ warn: true, text: 'DNS: DoH отключен (используется системный DNS)' });
+    }
+
+    // 4. Cloudflare Edge probe
+    try {
+      const cfRes = await api('cftest', {});
+      if (cfRes && (cfRes.reachable || cfRes.ok)) {
+        const pop = cfRes.pop ? ` · PoP: ${cfRes.pop}` : '';
+        items.push({ ok: true, text: `Cloudflare Edge: доступен (${cfRes.latency_ms} мс${pop})` });
+      } else {
+        items.push({ ok: false, text: `Cloudflare Edge: сбой проверки (${cfRes.error || 'таймаут'})` });
+      }
+    } catch (cfErr) {
+      items.push({ ok: false, text: `Cloudflare Edge: ошибка запроса (${cfErr.message})` });
+    }
+
+    // 5. WSS Pool
+    if (s.poolSize > 0) {
+      items.push({ ok: true, text: `Пул сокетов WSS: размер ${s.poolSize} на DC (готово ${s.poolIdle || 0}, попаданий ${s.poolHits || 0})` });
+    } else {
+      items.push({ warn: true, text: 'Пул сокетов WSS: отключен (прямые подключения)' });
+    }
+
+    if (s.isAndroid && s.stealth) {
+      const st = s.stealth;
+      const modeLabel = `Режим ${st.modeCode} (${st.modeName || 'Default'})`;
+      const extra = [];
+      if (st.rootManager) extra.push(st.rootManager);
+      if (st.susfsVersion) extra.push(`SuSFS ${st.susfsVersion}`);
+      if (st.zygiskHandlers && st.zygiskHandlers.length) extra.push(st.zygiskHandlers.join(', '));
+      const detail = extra.length ? ` · ${extra.join(' · ')}` : '';
+      if (st.active) {
+        items.push({ ok: true, text: `Скрытие модуля (Stealth): ${modeLabel}${detail} · module.prop защищён` });
+      } else if (st.override === 'off') {
+        items.push({ warn: true, text: `Скрытие модуля: отключено пользователем (доступен Режим ${st.detectedModeCode}${detail})` });
+      } else if (st.modeCode > 0) {
+        items.push({ ok: true, text: `Скрытие модуля: ${modeLabel}${detail} (без SuSFS)` });
+      } else {
+        items.push({ warn: true, text: `Скрытие модуля: ${modeLabel} — SuSFS не обнаружен` });
+      }
+    }
+
+    // 6. Non-MTProto transparent filter
+    if (s.nonMTProto > 0) {
+      items.push({ ok: true, text: `Фильтрация: отклонено не-MTProto потоков: ${s.nonMTProto} (HTTP/TLS зонды)` });
+    }
+
+    // Render diagnostic items
+    list.innerHTML = items.map(item => {
+      let icon = '<span style="color:#4caf50;font-weight:bold;margin-right:8px;">✓</span>';
+      let col = 'var(--md-sys-color-on-surface)';
+      if (item.ok === false) {
+        icon = '<span style="color:#f44336;font-weight:bold;margin-right:8px;">✗</span>';
+        col = '#f44336';
+      } else if (item.warn) {
+        icon = '<span style="color:#ff9800;font-weight:bold;margin-right:8px;">!</span>';
+        col = 'var(--md-sys-color-outline)';
+      }
+      return `
+        <div class="list-item" style="padding:6px 0; font-size:13px; color:${col};">
+          ${icon}
+          <span class="li-text">${escapeHTML(item.text)}</span>
+        </div>
+      `;
+    }).join('');
+
+  } catch (err) {
+    list.innerHTML = `
+      <div class="list-item" style="padding:6px 0; font-size:13px; color:#f44336;">
+        <span style="font-weight:bold;margin-right:8px;">✗</span>
+        <span class="li-text">Ошибка опроса API: ${escapeHTML(err.message || String(err))}</span>
+      </div>
+    `;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
