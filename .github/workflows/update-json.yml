@@ -30,7 +30,7 @@ jobs:
           ver=$(git show "$TAG:module.prop" | sed -n 's/^version=//p' | tr -d '\r')
           [ -n "$code" ] || { echo "::error::module.prop on $TAG has no versionCode"; exit 1; }
           rel=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$TAG")
-          zip=$(printf '%s' "$rel" | jq -r '[.assets[] | select(.name | endswith(".zip")) | .browser_download_url][0] // empty')
+          zip=$(printf '%s' "$rel" | jq -r '[.assets[] | select(.name | test("^teleweb-.*-multiarch\\.zip$")) | .browser_download_url][0] // [.assets[] | select(.name | test("^teleweb-v.*\\.zip$")) | .browser_download_url][0] // empty')
           [ -n "$zip" ] || zip="https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/teleweb-$TAG-multiarch.zip"
           jq -n --arg v "$ver" --argjson c "$code" --arg z "$zip" \
                 --arg l "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/master/changelog.md" \

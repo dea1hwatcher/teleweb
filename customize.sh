@@ -47,6 +47,9 @@ else
   abort "! Ошибка: бинарник tgws для архитектуры $ABI не найден в модуле"
 fi
 
+HAD_EXISTING_STATE=0
+[ -d /data/adb/teleweb ] && HAD_EXISTING_STATE=1
+
 # Smoke test binary on target kernel
 ui_print "- Проверка совместимости бинарника (smoke test)..."
 if ! "$MODPATH/bin/tgws" status >/dev/null 2>&1; then
@@ -71,7 +74,7 @@ chmod 0755 "$MODPATH/service.sh" "$MODPATH/post-fs-data.sh" \
   "$MODPATH/action.sh" "$MODPATH/uninstall.sh" "$MODPATH/bin/tgws" 2>/dev/null
 [ -f "$MODPATH/lib.sh" ] && chmod 0644 "$MODPATH/lib.sh" 2>/dev/null
 
-if [ -d /data/adb/teleweb ]; then
+if [ "$HAD_EXISTING_STATE" = "1" ]; then
   ui_print "- Сохранение существующих настроек: /data/adb/teleweb"
   # Purge stale learned DC cache
   rm -f /data/adb/teleweb/dc-learned.json 2>/dev/null || true
@@ -86,7 +89,7 @@ chmod 0700 /data/adb/teleweb 2>/dev/null
 # Apply SELinux context hardening and SuSFS path protection if supported
 chcon -R u:object_r:system_file:s0 /data/adb/teleweb 2>/dev/null || true
 chcon -R u:object_r:system_file:s0 "$MODPATH" 2>/dev/null || true
-for susfs_bin in /data/adb/ksu/bin/ksu_susfs /data/adb/ap/bin/ksu_susfs /data/adb/ap/bin/ap_susfs /data/adb/bin/ksu_susfs; do
+for susfs_bin in /data/adb/ksu/bin/ksu_susfs /data/adb/ap/bin/ksu_susfs /data/adb/ap/bin/ap_susfs /data/adb/bin/ksu_susfs /system/bin/ksu_susfs; do
   if [ -x "$susfs_bin" ]; then
     ui_print "- Обнаружен SuSFS: регистрация путей сокрытия в ядре..."
     "$susfs_bin" add_sus_path /data/adb/teleweb >/dev/null 2>&1 || true
@@ -103,7 +106,7 @@ done
 export TELEWEB_DIR=/data/adb/teleweb
 if [ -f "$TELEWEB_DIR/supervisor.pid" ]; then
   OLD_SPID=$(cat "$TELEWEB_DIR/supervisor.pid" 2>/dev/null | tr -d '\r\n ')
-  if [ -n "$OLD_SPID" ] && [ -d "/proc/$OLD_SPID" ]; then
+  if [ -n "$OLD_SPID" ] && [ -d "/proc/$OLD_SPID" ] && grep -a -q "service.sh" "/proc/$OLD_SPID/cmdline" 2>/dev/null; then
     kill "$OLD_SPID" >/dev/null 2>&1 || true
     sleep 1
     kill -9 "$OLD_SPID" >/dev/null 2>&1 || true
