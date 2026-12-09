@@ -474,3 +474,50 @@ func TestWsPool_DiscardsCoolingOrStaleRankEntry(t *testing.T) {
 		_ = got.Close()
 	}
 }
+
+func TestWsPoolRotate_PreservesHealthyAfterCooling(t *testing.T) {
+	routeHealthMu.Lock()
+	oldRH := routeHealth
+	routeHealth = map[string]routeHealthState{}
+	routeHealthMu.Unlock()
+	t.Cleanup(func() {
+		routeHealthMu.Lock()
+		routeHealth = oldRH
+		routeHealthMu.Unlock()
+	})
+
+	p := newWsPool(context.Background(), 2)
+	defer p.Close()
+	p.lastActivity.Store(time.Now().Add(-15 * time.Minute).UnixNano())
+
+	cBadA, cBadB := net.Pipe()
+	defer cBadB.Close()
+	cGoodA, cGoodB := net.Pipe()
+	defer cGoodB.Close()
+
+	q, _ := p.getQueue(poolSlot{dc: 2, isMedia: false, isTest: false})
+	q <- &poolEntry{
+		ws:        &wsConn{conn: cBadA, host: "kws2.cool-rotate.example"},
+		createdAt: time.Now(),
+		domain:    "cool-rotate.example",
+		rankGen:   domainChatRankGen.Load(),
+	}
+	q <- &poolEntry{
+		ws:        &wsConn{conn: cGoodA, host: "kws2.good-rotate.example"},
+		createdAt: time.Now(),
+		domain:    "good-rotate.example",
+		rankGen:   domainChatRankGen.Load(),
+	}
+
+	noteServerBusy("kws2.cool-rotate.example", errors.New("HTTP 503"))
+	p.rotate()
+
+	if len(q) != 1 {
+		t.Fatalf("rotate should prune cooling socket while keeping healthy socket in queue: len=%d", len(q))
+	}
+	got := p.Get(2, false, false)
+	if got == nil || got.host != "kws2.good-rotate.example" {
+		t.Fatalf("expected healthy socket kws2.good-rotate.example after rotate, got %#v", got)
+	}
+	_ = got.Close()
+}

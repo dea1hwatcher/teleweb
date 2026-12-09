@@ -117,12 +117,12 @@ func TestWebSocketUpgradeHandshake(t *testing.T) {
 		_, err = fmt.Fprintf(server, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: binary\r\n\r\n", accept)
 		serverErr <- err
 	}()
-	ws, err := websocketUpgradePath(client, "pluto.web.telegram.org", "/apiws")
+	ws, _, err := websocketUpgradePathWithReader(client, bufio.NewReader(client), "pluto.web.telegram.org", "/apiws", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ws == nil {
-		t.Fatal("websocketUpgradePath returned nil")
+		t.Fatal("websocketUpgradePathWithReader returned nil")
 	}
 	if err := <-serverErr; err != nil {
 		t.Fatal(err)
@@ -1842,4 +1842,32 @@ func TestPipeWSTunnel_EncryptedMinus444AndMinus404(t *testing.T) {
 		}
 		<-tunnelDone
 	})
+}
+
+func TestResolveInitDCTarget_ExplicitTestDC(t *testing.T) {
+	unknownIP := netip.MustParseAddr("198.51.100.20")
+
+	initTest2 := makeObfuscatedInit(t, 10002, 0xEEEEEEEE)
+	dc, isMedia, isTest, parsed, ignored := resolveInitDCTarget(initTest2, unknownIP, false)
+	if !parsed || ignored || dc != 2 || isMedia || !isTest {
+		t.Fatalf("DC 10002: got dc=%d media=%t test=%t parsed=%t ignored=%t, want (2, false, true, true, false)", dc, isMedia, isTest, parsed, ignored)
+	}
+
+	initMediaTest2 := makeObfuscatedInit(t, -10002, 0xEEEEEEEE)
+	dc, isMedia, isTest, parsed, ignored = resolveInitDCTarget(initMediaTest2, unknownIP, false)
+	if !parsed || ignored || dc != 2 || !isMedia || !isTest {
+		t.Fatalf("DC -10002: got dc=%d media=%t test=%t parsed=%t ignored=%t, want (2, true, true, true, false)", dc, isMedia, isTest, parsed, ignored)
+	}
+
+	initDC4 := makeObfuscatedInit(t, 4, 0xEEEEEEEE)
+	dc, _, isTest, parsed, _ = resolveInitDCTarget(initDC4, unknownIP, true)
+	if !parsed || dc != 4 || isTest {
+		t.Fatalf("DC 4 with forceTest=true: got dc=%d test=%t parsed=%t, want (4, false, true)", dc, isTest, parsed)
+	}
+
+	initTest4 := makeObfuscatedInit(t, 10004, 0xEEEEEEEE)
+	dc, _, isTest, parsed, _ = resolveInitDCTarget(initTest4, unknownIP, false)
+	if !parsed || dc != 4 || isTest {
+		t.Fatalf("DC 10004 (no test endpoint): got dc=%d test=%t parsed=%t, want (4, false, false)", dc, isTest, parsed)
+	}
 }

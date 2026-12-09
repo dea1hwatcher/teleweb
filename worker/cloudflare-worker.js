@@ -24,8 +24,8 @@ const ALLOWED_DESTINATIONS = new Set([
 
 const TELEGRAM_PORT = 443;
 const CONNECT_TIMEOUT_MS = 3000;
-const MAX_PENDING_BYTES = 1024 * 1024;
-const MAX_PENDING_MESSAGES = 256;
+const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+const MAX_PENDING_MESSAGES = 512;
 const UTF8_ENCODER = new TextEncoder();
 
 function timingSafeEqualString(a, b) {

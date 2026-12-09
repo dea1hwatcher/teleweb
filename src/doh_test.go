@@ -586,3 +586,85 @@ func TestResolveHostIPv4_BogonFilterAndAnycastFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveDoHRace_OutageMarksCooldownAndShortCircuits(t *testing.T) {
+	origBase := getBaseDir()
+	setBaseDir(t.TempDir())
+	t.Cleanup(func() { setBaseDir(origBase) })
+
+	clearDoHCache()
+	t.Cleanup(clearDoHCache)
+	_ = writeDoHEnabled(true)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	hits := make(chan struct{}, 8)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			hits <- struct{}{}
+			_, _ = c.Write([]byte("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+			_ = c.Close()
+		}
+	}()
+
+	dohEndpointsMu.Lock()
+	origEndpoints := append([]string(nil), dohEndpoints...)
+	dohEndpoints = []string{"http://" + ln.Addr().String() + "/dns-query"}
+	dohEndpointsMu.Unlock()
+	t.Cleanup(func() {
+		dohEndpointsMu.Lock()
+		dohEndpoints = origEndpoints
+		dohEndpointsMu.Unlock()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := resolveDoHRace(ctx, "kws2.outage.invalid"); err == nil {
+		t.Fatal("expected resolveDoHRace failure when endpoint returns HTTP 503")
+	}
+	if !isDoHInCooldown() {
+		t.Fatal("expected failed resolveDoHRace to enter DoH outage cooldown")
+	}
+	for len(hits) > 0 {
+		<-hits
+	}
+
+	if _, err := resolveDoHRace(ctx, "kws2.outage.invalid"); err != errDoHOutageCooldown {
+		t.Fatalf("expected second resolveDoHRace during cooldown to return errDoHOutageCooldown, got %v", err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("cooldown must suppress network probes, got %d requests", len(hits))
+	}
+}
+
+func TestDialDoHConn_RespectsTightDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	c, err := dialDoHConn(ctx, "tcp", addr)
+	if c != nil {
+		_ = c.Close()
+		t.Fatal("expected error dialing closed port")
+	}
+	if err == nil {
+		t.Fatal("expected error from dialDoHConn")
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("dialDoHConn exceeded ctx deadline bound: took %v", time.Since(start))
+	}
+}
