@@ -196,9 +196,10 @@
 
 .meta-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   padding-top: 10px;
   border-top: none;
   font-size: var(--ts-body-small);
@@ -538,6 +539,11 @@
   font-weight: var(--w-medium);
   color: var(--md-sys-color-on-surface-variant);
 }
+.preset-btn {
+  height: auto;
+  white-space: normal;
+}
+
 .slider {
   appearance: none;
   -webkit-appearance: none;
@@ -545,7 +551,10 @@
   height: 16px;
   background: linear-gradient(90deg, #000, var(--md-sys-color-primary), #fff);
   border-radius: var(--shape-full);
-  outline: none;
+}
+.slider:focus-visible {
+  outline: 3px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 .slider::-webkit-slider-thumb {
   -webkit-appearance: none;
@@ -565,6 +574,10 @@
   padding: 0 10px;
   border-radius: var(--shape-medium);
   background: var(--md-sys-color-surface-container-high);
+}
+.hex-group:has(.hex:focus-visible) {
+  outline: 3px solid var(--md-sys-color-primary);
+  outline-offset: 1px;
 }
 .hex-swatch {
   width: 24px;
@@ -587,6 +600,8 @@
   font-size: var(--ts-body-medium);
   font-weight: var(--w-bold);
   width: 100%;
+}
+.hex:focus-visible {
   outline: none;
 }
 .picker-actions {

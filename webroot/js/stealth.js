@@ -21,6 +21,8 @@ function describeStealthMode(st) {
   return { short: "Режим 0", detail: "Default (SuSFS не найден)" };
 }
 
+let lastStealthRenderedSig = "";
+
 function renderStealthUI() {
   const modeBtn = $("mode-btn");
   const modeBtnLabel = $("mode-btn-label");
@@ -57,7 +59,11 @@ function renderStealthUI() {
 
   const sheet = $("stealth-sheet");
   if (sheet && sheet.classList.contains("open")) {
-    renderStealthSheet();
+    const sig = JSON.stringify(st) + "|" + String(!!busy);
+    if (sig !== lastStealthRenderedSig) {
+      lastStealthRenderedSig = sig;
+      renderStealthSheet();
+    }
   }
 }
 
@@ -183,7 +189,7 @@ function renderStealthSheet() {
   }).join("");
 
   if (applyBtn) {
-    applyBtn.disabled = !!stealthBusy;
+    applyBtn.disabled = !!busy;
     const span = applyBtn.querySelector("span");
     if (span) span.textContent = st.susfsFound ? "Применить правила SuSFS" : "Обновить правила скрытия";
   }
@@ -192,13 +198,13 @@ function renderStealthSheet() {
   }
 }
 
-let stealthBusy = false;
 async function setStealthPolicy(mode) {
-  if (stealthBusy) return;
+  if (busy) return;
   haptic(10);
-  stealthBusy = true;
+  busy = true;
   try {
     state = await api("setStealth", { stealthMode: mode });
+    lastStealthRenderedSig = "";
     render();
     renderStealthSheet();
     const labels = { auto: "Режим Авто применён", on: "Stealth включён", off: "Скрытие отключено" };
@@ -206,25 +212,26 @@ async function setStealthPolicy(mode) {
   } catch (e) {
     toast("Ошибка: " + (e.message || e));
   } finally {
-    stealthBusy = false;
+    busy = false;
   }
 }
 
 async function applyStealthRulesNow() {
-  if (stealthBusy) return;
+  if (busy) return;
   haptic(12);
-  stealthBusy = true;
+  busy = true;
   const applyBtn = $("btn-apply-stealth");
   if (applyBtn) applyBtn.disabled = true;
   try {
     state = await api("applyStealth");
+    lastStealthRenderedSig = "";
     render();
     renderStealthSheet();
     toast("Правила скрытия применены");
   } catch (e) {
     toast("Ошибка применения правил: " + (e.message || e));
   } finally {
-    stealthBusy = false;
+    busy = false;
     if (applyBtn) applyBtn.disabled = false;
   }
 }

@@ -25,20 +25,33 @@ function slideDuration(dist, v) {
   return Math.max(140, Math.min(320, ms));
 }
 
+function prefersReducedMotion() {
+  return document.documentElement.classList.contains("no-anim") ||
+         (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+
 function slidePages(from, to, opt) {
   const dir = opt.dir, W = window.innerWidth || 360, dx = opt.dx || 0;
   const box = opt.box || pageBox(from);
   to.classList.remove("peek");
   to.style.cssText = "";
-  from.style.cssText = "position:fixed;top:" + box.top + "px;left:" + box.left + "px;width:" + box.width + "px;transform:translateX(" + dx + "px)";
-  from.classList.add("leaving");
-  from.classList.remove("active");
-  to.classList.add("active");
 
   const fromPage = from.getAttribute("data-page");
   const toPage = to.getAttribute("data-page");
   if (fromPage) pageScroll[fromPage] = window.scrollY;
   window.scrollTo(0, pageScroll[toPage] || 0);
+
+  if (prefersReducedMotion()) {
+    from.classList.remove("active", "leaving");
+    from.style.cssText = "";
+    to.classList.add("active");
+    return;
+  }
+
+  from.style.cssText = "position:fixed;top:" + box.top + "px;left:" + box.left + "px;width:" + box.width + "px;transform:translateX(" + dx + "px)";
+  from.classList.add("leaving");
+  from.classList.remove("active");
+  to.classList.add("active");
 
   const ms = slideDuration(W - Math.abs(dx), opt.v);
   const timing = { duration: ms, easing: SLIDE_EASE, fill: "forwards" };
@@ -99,7 +112,7 @@ function navigateTo(pageId, opt) {
         p.classList.add("active", "enter-fade");
       }
     });
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? "auto" : "smooth" });
   }
 
   const backBtn = $("back-btn");
@@ -170,10 +183,23 @@ window.onBackKeyPressed = function() {
 };
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") handleBack(false);
+  if (e.key === "Escape") {
+    handleBack(false);
+    return;
+  }
+  if ((e.key === "Enter" || e.key === " ") && e.target && e.target.getAttribute && e.target.getAttribute("role") === "button") {
+    e.preventDefault();
+    e.target.click();
+  }
 });
 
-let histDepth = (history.state && (history.state.tw || history.state.nfq)) || 0;
+// Reset stale history depth after page reload so first tap never navigates out of the panel.
+let histDepth = 0;
+try {
+  if (history.state && (history.state.tw || history.state.nfq)) {
+    history.replaceState({ tw: 0 }, "");
+  }
+} catch (_) {}
 let histPending = false;
 let syncTimer = 0;
 
@@ -320,6 +346,14 @@ function swipeEnd(commit, v) {
     return;
   }
   const W = window.innerWidth || 360;
+  if (prefersReducedMotion()) {
+    if (from) from.style.transform = "";
+    if (peek) {
+      peek.classList.remove("peek");
+      peek.style.cssText = "";
+    }
+    return;
+  }
   const timing = { duration: slideDuration(dx), easing: SLIDE_EASE };
   if (from) {
     from.style.transform = "";
