@@ -8589,13 +8589,122 @@ func filterIPv4Addrs(ips []netip.Addr) []netip.Addr {
 	return out
 }
 
+var (
+	cgnatPrefix4    = netip.MustParsePrefix("100.64.0.0/10")
+	specialUseNets4 = []netip.Prefix{
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
+	// Public Cloudflare Anycast IPs spread across distinct /16 prefixes, used
+	// only when DNS resolution fails or returns spoofed non-public addresses.
+	cfAnycastFallbackAddrs = []netip.Addr{
+		netip.MustParseAddr("104.16.132.229"),
+		netip.MustParseAddr("172.67.153.159"),
+		netip.MustParseAddr("162.159.192.1"),
+		netip.MustParseAddr("188.114.97.1"),
+	}
+	lastDNSBogonWarnNs      atomic.Int64
+	lastCFDNSFallbackWarnNs atomic.Int64
+)
+
+// isUsablePublicIPv4 rejects unspecified, loopback, RFC 1918 private,
+// link-local, multicast, CGNAT (100.64.0.0/10), and reserved/documentation IPv4
+// addresses so ISP DNS sinkholes and ad-blocking resolvers cannot poison routes.
+func isUsablePublicIPv4(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || !ip.Is4() {
+		return false
+	}
+	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || !ip.IsGlobalUnicast() {
+		return false
+	}
+	if cgnatPrefix4.Contains(ip) {
+		return false
+	}
+	for _, prefix := range specialUseNets4 {
+		if prefix.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func filterPublicIPv4Addrs(ips []netip.Addr) []netip.Addr {
+	if len(ips) == 0 {
+		return nil
+	}
+	out := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if isUsablePublicIPv4(ip) {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+func isLocalOrTestHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return true
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return false
+	}
+	if h == "localhost" || !strings.Contains(h, ".") {
+		return true
+	}
+	for _, suffix := range []string{".localhost", ".test", ".invalid", ".local", ".internal", ".localdomain", ".arpa", ".home.arpa"} {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCloudflareAnycastFallbackEligible(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if isLocalOrTestHostname(h) {
+		return false
+	}
+	if strings.HasSuffix(h, ".workers.dev") || strings.HasSuffix(h, ".pages.dev") {
+		return true
+	}
+	if cw := workerHostOnly(readCustomCFWorker()); cw != "" && strings.EqualFold(cw, h) {
+		return true
+	}
+	if cd := customCFDomainCached(); cd != "" && (strings.EqualFold(cd, h) || strings.HasSuffix(h, "."+cd)) {
+		return true
+	}
+	for _, d := range cfDomainsCached() {
+		d = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
+		if d != "" && (h == d || strings.HasSuffix(h, "."+d)) {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveHostIPv4(ctx context.Context, resolver *net.Resolver, host string, dohTimeout, dnsTimeout time.Duration) ([]netip.Addr, error) {
+	isTestOrLocal := isLocalOrTestHostname(host)
+	filterAddrs := func(raw []netip.Addr) []netip.Addr {
+		if isTestOrLocal {
+			return filterIPv4Addrs(raw)
+		}
+		return filterPublicIPv4Addrs(raw)
+	}
 	if doHEnabledCached() {
 		dohCtx, dohCancel := context.WithTimeout(ctx, dohTimeout)
 		dohIPs, err := resolveDoHRace(dohCtx, host)
 		dohCancel()
 		if err == nil {
-			if cleaned := filterIPv4Addrs(dohIPs); len(cleaned) > 0 {
+			if cleaned := filterAddrs(dohIPs); len(cleaned) > 0 {
 				return cleaned, nil
 			}
 		}
@@ -8613,7 +8722,35 @@ func resolveHostIPv4(ctx context.Context, resolver *net.Resolver, host string, d
 	if err != nil {
 		return nil, err
 	}
-	return filterIPv4Addrs(ips), nil
+	v4 := filterIPv4Addrs(ips)
+	if len(v4) == 0 {
+		return nil, nil
+	}
+	if !isTestOrLocal {
+		pub := filterPublicIPv4Addrs(v4)
+		if len(pub) == 0 {
+			if shouldLogThrottled(&lastDNSBogonWarnNs, time.Now(), 30*time.Second) {
+				logf("dns: ignoring non-public IPv4 answer %v for %s", v4, host)
+			}
+			return nil, fmt.Errorf("DNS returned only non-public IPv4 addresses for %s", host)
+		}
+		return pub, nil
+	}
+	return v4, nil
+}
+
+func resolveCloudflareIPv4(ctx context.Context, resolver *net.Resolver, host string, dohTimeout, dnsTimeout time.Duration) ([]netip.Addr, error) {
+	ips, err := resolveHostIPv4(ctx, resolver, host, dohTimeout, dnsTimeout)
+	if err == nil && len(ips) > 0 {
+		return ips, nil
+	}
+	if ctx.Err() == nil && isCloudflareAnycastFallbackEligible(host) {
+		if shouldLogThrottled(&lastCFDNSFallbackWarnNs, time.Now(), 30*time.Second) {
+			logf("dns: using Cloudflare Anycast fallback IPs for %s (lookup err: %v)", host, err)
+		}
+		return append([]netip.Addr(nil), cfAnycastFallbackAddrs...), nil
+	}
+	return ips, err
 }
 
 const (
@@ -8752,7 +8889,7 @@ func dialCFHost(ctx context.Context, resolver *net.Resolver, host string) (*wsCo
 }
 
 func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string, isMedia bool) (*wsConn, error) {
-	ips, err := resolveHostIPv4(ctx, resolver, host, 1500*time.Millisecond, 0)
+	ips, err := resolveCloudflareIPv4(ctx, resolver, host, 1500*time.Millisecond, 0)
 	if err != nil {
 		return nil, fmt.Errorf("DNS: %w", err)
 	}
@@ -9278,7 +9415,7 @@ func dialCFWorker(ctx context.Context, dc int, dstIP, worker string, isTest bool
 		return nil, fmt.Errorf("worker %s (DC%d) is in rate limit cooldown", host, dc)
 	}
 
-	ips, err := resolveHostIPv4(ctx, nil, host, 1500*time.Millisecond, 0)
+	ips, err := resolveCloudflareIPv4(ctx, nil, host, 1500*time.Millisecond, 0)
 	if err != nil {
 		return nil, fmt.Errorf("worker DNS %s: %w", host, err)
 	}
@@ -9409,7 +9546,7 @@ func runCFTestProbe(rawTarget string) (map[string]any, error) {
 	defer cancel()
 
 	if len(ips) == 0 {
-		ips, _ = resolveHostIPv4(ctx, nil, host, 2*time.Second, 2*time.Second)
+		ips, _ = resolveCloudflareIPv4(ctx, nil, host, 2*time.Second, 2*time.Second)
 	}
 	if len(ips) == 0 {
 		return map[string]any{
