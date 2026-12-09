@@ -7,26 +7,21 @@
 :root {
   color-scheme: dark light;
 
-  /* Typography scale & Tracking (M3 & M3 Expressive) */
-  --md-font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --md-font-code: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  --ts-display-large: 57px;   --lh-display-large: 64px;  --tracking-display-large: -0.25px;
-  --ts-display-medium: 45px;  --lh-display-medium: 52px; --tracking-display-medium: 0px;
-  --ts-display-small: 36px;   --lh-display-small: 44px;  --tracking-display-small: 0px;
-  --ts-headline-large: 32px;  --lh-headline-large: 40px; --tracking-headline-large: 0px;
-  --ts-headline-medium: 28px; --lh-headline-medium: 36px;--tracking-headline-medium: 0px;
-  --ts-headline-small: 24px;  --lh-headline-small: 32px; --tracking-headline-small: 0px;
-  --ts-title-large: 22px;     --lh-title-large: 28px;    --tracking-title-large: 0px;
-  --ts-title-medium: 16px;    --lh-title-medium: 24px;   --tracking-title-medium: 0.15px;
-  --ts-title-small: 14px;     --lh-title-small: 20px;    --tracking-title-small: 0.1px;
-  --ts-body-large: 16px;      --lh-body-large: 24px;     --tracking-body-large: 0.5px;
-  --ts-body-medium: 14px;     --lh-body-medium: 20px;    --tracking-body-medium: 0.25px;
-  --ts-body-small: 12px;      --lh-body-small: 16px;     --tracking-body-small: 0.4px;
-  --ts-label-large: 14px;     --lh-label-large: 20px;    --tracking-label-large: 0.1px;
-  --ts-label-medium: 12px;    --lh-label-medium: 16px;   --tracking-label-medium: 0.5px;
-  --ts-label-small: 12px;     --lh-label-small: 16px;    --tracking-label-small: 0.5px;
+  /* Typography scale & Tracking (M3 & M3 Expressive, root 1rem = 16px) */
+  --md-font: "Roboto Flex", Roboto, "Google Sans Text", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --md-font-code: "Roboto Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --ts-headline-small: 1.5rem;   --lh-headline-small: 2rem;      --tracking-headline-small: 0em;
+  --ts-title-large: 1.375rem;    --lh-title-large: 1.75rem;      --tracking-title-large: 0em;
+  --ts-title-medium: 1rem;       --lh-title-medium: 1.5rem;      --tracking-title-medium: 0.009em;
+  --ts-title-small: 0.875rem;    --lh-title-small: 1.25rem;      --tracking-title-small: 0.007em;
+  --ts-body-large: 1rem;         --lh-body-large: 1.5rem;        --tracking-body-large: 0.031em;
+  --ts-body-medium: 0.875rem;    --lh-body-medium: 1.25rem;      --tracking-body-medium: 0.018em;
+  --ts-body-small: 0.75rem;      --lh-body-small: 1rem;          --tracking-body-small: 0.033em;
+  --ts-label-large: 0.875rem;    --lh-label-large: 1.25rem;      --tracking-label-large: 0.007em;
+  --ts-label-medium: 0.75rem;    --lh-label-medium: 1rem;         --tracking-label-medium: 0.042em;
+  --ts-label-small: 0.75rem;     --lh-label-small: 1rem;         --tracking-label-small: 0.042em;
 
-  /* Weights */
+  /* Weights (Baseline Regular/Medium + M3E Emphasized Semibold) */
   --w-regular: 400; --w-medium: 500; --w-emph: 600; --w-bold: 700;
 
   /* Shapes & M3 Expressive Radii */
@@ -36,13 +31,14 @@
   --shape-large: 16px;
   --shape-large-increased: 24px;
   --shape-extra-large: 28px;
-  --shape-card: 24px;
+  --shape-card: var(--shape-large-increased);
   --shape-full: 9999px;
 
-  /* Motion: Expressive easing */
+  /* MotionScheme.expressive(): Spatial (springs) vs Effects (critically damped) */
   --spring: cubic-bezier(.34, 1.41, .64, 1);
   --spring-strong: cubic-bezier(.28, 1.62, .55, .92);
   --standard: cubic-bezier(.2, 0, 0, 1);
+  --ease-effects: cubic-bezier(.2, 0, 0, 1);
   --emphasized-decelerate: cubic-bezier(.05, .7, .1, 1);
   --emphasized-accelerate: cubic-bezier(.3, 0, .8, -.15);
 
@@ -63,8 +59,12 @@
   /* Layout Insets */
   --top-inset: var(--window-inset-top, env(safe-area-inset-top, 0px));
   --bottom-inset: var(--window-inset-bottom, env(safe-area-inset-bottom, 0px));
+  --left-inset: var(--window-inset-left, env(safe-area-inset-left, 0px));
+  --right-inset: var(--window-inset-right, env(safe-area-inset-right, 0px));
+  --kb-inset: 0px;
   --appbar-height: 64px;
   --navbar-height: 80px;
+  --navrail-width: 80px;
   --content-max: 760px;
   --screen-margin: 16px;
   --gap: 12px;
@@ -95,27 +95,25 @@
   --md-sys-color-on-tertiary-fixed: #0d1c32;
   --md-sys-color-on-tertiary-fixed-variant: #304963;
   --md-sys-color-surface: #101418;
-  --md-sys-color-surface-dim: #101418;
+  --md-sys-color-surface-dim: #0c1014;
   --md-sys-color-surface-bright: #363a3e;
   --md-sys-color-surface-container-lowest: #0b0f12;
   --md-sys-color-surface-container-low: #181c20;
   --md-sys-color-surface-container: #1c2024;
-  --md-sys-color-surface-container-high: #262a2f;
-  --md-sys-color-surface-container-highest: #31353a;
+  --md-sys-color-surface-container-high: #25292e;
+  --md-sys-color-surface-container-highest: #2f3338;
   --md-sys-color-on-surface: #e0e2e8;
   --md-sys-color-on-surface-variant: #c1c7ce;
   --md-sys-color-outline: #8b9198;
   --md-sys-color-outline-variant: #41474d;
   --md-sys-color-inverse-surface: #e0e2e8;
   --md-sys-color-inverse-on-surface: #2d3135;
+  --md-sys-color-scrim: #000000;
+  --md-sys-color-shadow: #000000;
   --md-sys-color-error: #ffb4ab;
   --md-sys-color-on-error: #690005;
   --md-sys-color-error-container: #93000a;
   --md-sys-color-on-error-container: #ffdad6;
-  --md-sys-color-success: #85d996;
-  --md-sys-color-on-success: #003915;
-  --md-sys-color-success-container: #005322;
-  --md-sys-color-on-success-container: #a0f6b0;
   --status-ok: #6dd58c;
   --status-warn: #f0c14b;
   --status-bad: #ffb4ab;
@@ -150,7 +148,7 @@
     --md-sys-color-on-tertiary-fixed-variant: #304963;
     --md-sys-color-surface: #f7f9ff;
     --md-sys-color-surface-dim: #d7dadf;
-    --md-sys-color-surface-bright: #f7f9ff;
+    --md-sys-color-surface-bright: #ffffff;
     --md-sys-color-surface-container-lowest: #ffffff;
     --md-sys-color-surface-container-low: #f1f4f9;
     --md-sys-color-surface-container: #ebeef3;
@@ -162,40 +160,44 @@
     --md-sys-color-outline-variant: #c1c7ce;
     --md-sys-color-inverse-surface: #2d3135;
     --md-sys-color-inverse-on-surface: #f0f0f5;
+    --md-sys-color-scrim: #000000;
+    --md-sys-color-shadow: #000000;
     --md-sys-color-error: #ba1a1a;
     --md-sys-color-on-error: #ffffff;
     --md-sys-color-error-container: #ffdad6;
     --md-sys-color-on-error-container: #410002;
-    --md-sys-color-success: #1b6d34;
-    --md-sys-color-on-success: #ffffff;
-    --md-sys-color-success-container: #a0f6b0;
-    --md-sys-color-on-success-container: #00210a;
     --status-ok: #166a33;
     --status-warn: #6b5000;
     --status-bad: #a01811;
   }
 }
 
-/* Reset & Base Elements */
+/* Scoped Reset & Base Elements (avoids * { margin:0; padding:0 }) */
 *, *::before, *::after {
   box-sizing: border-box;
-  margin: 0;
-  padding: 0;
   -webkit-tap-highlight-color: transparent;
 }
 
 html, body {
+  margin: 0;
+  padding: 0;
   background: var(--md-sys-color-surface);
   color: var(--md-sys-color-on-surface);
   font-family: var(--md-font);
-  font-size: 15px;
+  font-size: 16px;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
   min-height: 100dvh;
   overflow-x: hidden;
 }
 
-button, input, textarea {
+h1, h2, h3, p, pre, figure, ul, ol, button {
+  margin: 0;
+  padding: 0;
+}
+
+button, input, textarea, select {
   font-family: inherit;
   font-size: inherit;
   color: inherit;
@@ -219,13 +221,15 @@ svg.icon.s36 { width: 36px; height: 36px; }
   outline-offset: 2px;
 }
 
-/* State Layer & Micro-interactions */
+/* State Layer & Micro-interactions (Effects vs Spatial split) */
 .state {
   position: relative;
   isolation: isolate;
   overflow: hidden;
   touch-action: manipulation;
-  transition: transform var(--dur-short) var(--spring), background-color var(--dur-short) var(--standard);
+  transition: transform var(--dur-extra-short) var(--spring),
+              background-color var(--dur-short) var(--ease-effects),
+              border-color var(--dur-short) var(--ease-effects);
 }
 .state::after {
   content: "";
@@ -236,7 +240,7 @@ svg.icon.s36 { width: 36px; height: 36px; }
   pointer-events: none;
   border-radius: inherit;
   z-index: 0;
-  transition: opacity var(--dur-short) var(--standard);
+  transition: opacity var(--dur-short) var(--ease-effects);
 }
 @media (hover: hover) {
   .state:hover::after { opacity: var(--state-hover); }
@@ -269,12 +273,15 @@ svg.icon.s36 { width: 36px; height: 36px; }
   top: 0; left: 0; right: 0;
   z-index: 25;
   min-height: calc(var(--top-inset) + var(--appbar-height));
-  padding: var(--top-inset) 4px 0 16px;
+  padding: var(--top-inset) calc(4px + var(--right-inset)) 0 calc(16px + var(--left-inset));
   display: flex;
   align-items: center;
   gap: 4px;
   background: var(--md-sys-color-surface);
-  transition: background-color var(--dur-medium) var(--standard);
+  transition: background-color var(--dur-medium) var(--ease-effects);
+}
+.app-bar:has(#back-btn:not([hidden])) {
+  padding-left: calc(4px + var(--left-inset));
 }
 .app-bar.scrolled {
   background: var(--md-sys-color-surface-container);
@@ -391,7 +398,7 @@ html.no-anim *::after {
   place-items: center;
   position: relative;
   -webkit-tap-highlight-color: transparent;
-  transition: color var(--dur-short) var(--standard);
+  transition: color var(--dur-short) var(--ease-effects);
 }
 .nav-ind > * {
   position: relative;
@@ -406,7 +413,7 @@ html.no-anim *::after {
   background: var(--md-sys-color-secondary-container);
   transform: scaleX(.4);
   opacity: 0;
-  transition: transform var(--dur-medium-long) var(--spring), opacity var(--dur-short) var(--standard);
+  transition: transform var(--dur-medium-long) var(--spring), opacity var(--dur-short) var(--ease-effects);
 }
 .nav-dest[aria-current="page"] .nav-ind {
   color: var(--md-sys-color-on-secondary-container);
@@ -417,7 +424,7 @@ html.no-anim *::after {
 }
 .nav-dest[aria-current="page"] .nav-label {
   color: var(--md-sys-color-on-surface);
-  font-weight: var(--w-bold);
+  font-weight: var(--w-emph);
 }
 .nav-label {
   font-size: var(--ts-label-medium);
@@ -425,7 +432,7 @@ html.no-anim *::after {
   font-weight: var(--w-medium);
   letter-spacing: var(--tracking-label-medium);
   white-space: nowrap;
-  transition: color var(--dur-short) var(--standard), font-weight var(--dur-short) var(--standard);
+  transition: color var(--dur-short) var(--ease-effects);
 }
 
 /* ==========================================================================
@@ -433,10 +440,13 @@ html.no-anim *::after {
    ========================================================================== */
 .content {
   position: relative;
-  padding: calc(var(--top-inset) + var(--appbar-height) + 12px) var(--screen-margin)
-           calc(var(--bottom-inset) + var(--navbar-height) + 24px);
+  padding: calc(var(--top-inset) + var(--appbar-height) + 12px) calc(var(--screen-margin) + var(--right-inset))
+           calc(var(--bottom-inset) + var(--navbar-height) + var(--kb-inset) + 24px) calc(var(--screen-margin) + var(--left-inset));
   max-width: var(--content-max);
   margin: 0 auto;
+}
+body.nav-hidden .content {
+  padding-bottom: calc(var(--bottom-inset) + var(--kb-inset) + 24px);
 }
 .page {
   display: none;
@@ -482,11 +492,12 @@ body.swiping .state::after {
   font-size: var(--ts-title-small);
   line-height: var(--lh-title-small);
   letter-spacing: var(--tracking-title-small);
-  font-weight: var(--w-bold);
+  font-weight: var(--w-emph);
   color: var(--md-sys-color-primary);
   padding: 12px 4px 4px;
 }
 .subhead:first-child { padding-top: 0; }
+.subhead-tight { padding: 0; margin: 0; }
 
 .stack {
   display: flex;
@@ -499,7 +510,7 @@ body.swiping .state::after {
   padding: 18px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 .row {
   display: flex;
@@ -507,9 +518,21 @@ body.swiping .state::after {
   align-items: center;
   flex-wrap: wrap;
 }
+.row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.btn-row-gap6 {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 
 /* ==========================================================================
-   M3 Component: Card
+   M3 Component: Card (Low Default, Filled & Elevated Variants)
    ========================================================================== */
 .card {
   background: var(--md-sys-color-surface-container-low);
@@ -520,6 +543,16 @@ body.swiping .state::after {
   position: relative;
   border: none;
   gap: 12px;
+}
+.card.filled {
+  background: var(--md-sys-color-surface-container-highest);
+}
+.card.elevated {
+  background: var(--md-sys-color-surface-container-low);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--md-sys-color-shadow) 24%, transparent);
+}
+.card.compact-pad {
+  padding: 14px 16px;
 }
 
 /* ==========================================================================
@@ -641,8 +674,8 @@ body.swiping .state::after {
   border: 2px solid var(--md-sys-color-outline);
   border-radius: var(--shape-full);
   background: var(--md-sys-color-surface-container-highest);
-  transition: background-color var(--dur-medium) var(--spring),
-              border-color var(--dur-medium) var(--spring);
+  transition: background-color var(--dur-medium) var(--ease-effects),
+              border-color var(--dur-medium) var(--ease-effects);
 }
 .switch::before {
   content: "";
@@ -658,7 +691,7 @@ body.swiping .state::after {
   transition: left var(--dur-medium) var(--spring-strong),
               width var(--dur-medium) var(--spring-strong),
               height var(--dur-medium) var(--spring-strong),
-              background-color var(--dur-medium) var(--spring);
+              background-color var(--dur-medium) var(--ease-effects);
   z-index: 1;
 }
 .switch::after {
@@ -678,7 +711,7 @@ body.swiping .state::after {
   opacity: 0;
   z-index: 2;
   transition: transform var(--dur-medium) var(--spring-strong),
-              opacity var(--dur-short) var(--standard);
+              opacity var(--dur-short) var(--ease-effects);
 }
 .switch:checked {
   background: var(--md-sys-color-primary);
@@ -723,53 +756,45 @@ body.swiping .state::after {
 }
 
 /* ==========================================================================
-   M3 Component: Search Bar / Capsule Pill Field (nfqws2-android signature)
+   M3 Component: Outlined Text Field & Exposed Dropdown Menu
    ========================================================================== */
-.search-bar {
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.field-label {
+  font-size: var(--ts-label-medium);
+  line-height: var(--lh-label-medium);
+  letter-spacing: var(--tracking-label-medium);
+  font-weight: var(--w-emph);
+  color: var(--md-sys-color-on-surface-variant);
+  padding: 0 4px;
+}
+.field-box {
   display: flex;
   align-items: center;
-  gap: 12px;
-  height: 56px;
-  padding: 0 4px 0 16px;
-  border-radius: var(--shape-full);
-  overflow: hidden;
-  background: var(--md-sys-color-surface-container-high);
+  gap: 8px;
+  min-height: 56px;
+  padding: 4px 6px 4px 14px;
+  border-radius: var(--shape-medium);
+  border: 1px solid var(--md-sys-color-outline);
+  background: var(--md-sys-color-surface-container-low);
   color: var(--md-sys-color-on-surface-variant);
-  transition: background-color var(--dur-short) var(--standard),
-              box-shadow var(--dur-short) var(--standard);
+  transition: border-color var(--dur-short) var(--ease-effects),
+              background-color var(--dur-short) var(--ease-effects),
+              box-shadow var(--dur-short) var(--ease-effects);
 }
-.search-bar > svg,
-.search-bar > .icon {
+.field-box > svg,
+.field-box > .icon {
   flex: none;
   color: var(--md-sys-color-on-surface-variant);
 }
-.search-bar input {
+.field-box input,
+.field-box select {
   flex: 1;
   min-width: 0;
-  height: 100%;
-  border: 0;
-  outline: none;
-  background: inherit;
-  appearance: none;
-  -webkit-appearance: none;
-  color: var(--md-sys-color-on-surface);
-  caret-color: var(--md-sys-color-primary);
-  font-family: inherit;
-  font-size: var(--ts-body-large);
-  line-height: var(--lh-body-large);
-  text-overflow: ellipsis;
-}
-.search-bar input::placeholder {
-  color: var(--md-sys-color-on-surface-variant);
-  opacity: .8;
-}
-.search-bar input:focus-visible {
-  outline: none;
-}
-.search-bar select {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
+  min-height: 48px;
   border: 0;
   outline: none;
   background: transparent;
@@ -777,45 +802,59 @@ body.swiping .state::after {
   -webkit-appearance: none;
   color: var(--md-sys-color-on-surface);
   caret-color: var(--md-sys-color-primary);
-  font-family: inherit;
   font-size: var(--ts-body-large);
   line-height: var(--lh-body-large);
-  cursor: pointer;
   text-overflow: ellipsis;
+}
+.field-box select {
+  cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
 }
-.search-bar select option {
+.field-box input::placeholder {
+  color: var(--md-sys-color-on-surface-variant);
+  opacity: .78;
+}
+.field-box input:focus-visible,
+.field-box select:focus-visible {
+  outline: none;
+}
+.field-box select option {
   background: var(--md-sys-color-surface-container, #1e1e24);
   color: var(--md-sys-color-on-surface, #e6e1e5);
 }
-.search-bar select:focus-visible {
-  outline: none;
+.field-box:has(input:focus-visible),
+.field-box:has(select:focus-visible),
+.field-box:focus-within {
+  background: var(--md-sys-color-surface-container);
+  border-color: var(--md-sys-color-primary);
+  box-shadow: 0 0 0 1px var(--md-sys-color-primary);
 }
-.search-bar:has(input:focus-visible),
-.search-bar:has(select:focus-visible),
-.search-bar:focus-within {
-  background: var(--md-sys-color-surface-container-highest);
-  box-shadow: 0 0 0 2px var(--md-sys-color-primary);
-}
-.search-bar > .icon-btn {
+.field-box > .icon-btn {
   flex: none;
   width: 48px;
   height: 48px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+}
+.field-support {
+  display: none;
+  font-size: var(--ts-body-small);
+  line-height: var(--lh-body-small);
+  font-weight: var(--w-medium);
+  padding: 0 4px;
+}
+.field-support.show {
+  display: block;
 }
 
 /* ==========================================================================
-   M3 Component: Buttons
+   M3 Component: Buttons (Filled, Elevated, Tonal, Outlined, Text, 48dp touch)
    ========================================================================== */
 .btn {
   appearance: none;
   border: none;
   cursor: pointer;
-  height: 40px;
-  padding: 0 24px;
+  min-height: 48px;
+  padding: 10px 22px;
   border-radius: var(--shape-full);
   display: inline-flex;
   align-items: center;
@@ -824,31 +863,96 @@ body.swiping .state::after {
   font-size: var(--ts-label-large);
   line-height: var(--lh-label-large);
   letter-spacing: var(--tracking-label-large);
-  font-weight: var(--w-bold);
-  white-space: nowrap;
+  font-weight: var(--w-emph);
+  text-align: center;
   background: var(--md-sys-color-primary);
   color: var(--md-sys-color-on-primary);
-  transition: background-color var(--dur-short) var(--standard), box-shadow var(--dur-short) var(--standard);
+  transition: background-color var(--dur-short) var(--ease-effects),
+              box-shadow var(--dur-short) var(--ease-effects),
+              border-color var(--dur-short) var(--ease-effects);
+}
+.btn.filled {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+.btn.elevated {
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-primary);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--md-sys-color-shadow) 24%, transparent);
 }
 .btn.large {
-  height: 48px;
-  padding: 0 28px;
+  min-height: 52px;
+  padding: 12px 26px;
   font-size: var(--ts-title-small);
   line-height: var(--lh-title-small);
   letter-spacing: var(--tracking-title-small);
 }
-.btn.with-icon { padding: 0 16px 0 12px; }
+.btn.with-icon { padding: 10px 18px 10px 14px; }
 .btn.tonal {
   background: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
 }
+.btn.outlined {
+  background: transparent;
+  color: var(--md-sys-color-primary);
+  border: 1px solid var(--md-sys-color-outline);
+}
 .btn.text {
   background: transparent;
   color: var(--md-sys-color-primary);
-  padding: 0 12px;
+  padding: 10px 14px;
 }
 .btn.danger {
   color: var(--md-sys-color-error);
+}
+.btn.compact {
+  padding: 8px 14px;
+  font-size: var(--ts-label-medium);
+  line-height: var(--lh-label-medium);
+}
+
+/* ==========================================================================
+   M3E Progress Bar (Wavy + Reduced-Motion Solid Fallback)
+   ========================================================================== */
+.m3e-progress {
+  position: relative;
+  height: 10px;
+  border-radius: var(--shape-full);
+  overflow: hidden;
+  display: none;
+  align-items: center;
+}
+.m3e-progress.active {
+  display: flex;
+}
+.m3e-progress::before {
+  content: "";
+  position: absolute;
+  inset: 3px 0;
+  border-radius: var(--shape-full);
+  background: var(--md-sys-color-surface-container-highest);
+}
+.m3e-wave {
+  position: relative;
+  z-index: 1;
+  width: 200%;
+  height: 10px;
+  background-color: var(--md-sys-color-primary);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='36' height='10' viewBox='0 0 36 10'%3E%3Cpath d='M0 5 Q9 1 18 5 T36 5' fill='none' stroke='black' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E") repeat-x left center / 36px 10px;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='36' height='10' viewBox='0 0 36 10'%3E%3Cpath d='M0 5 Q9 1 18 5 T36 5' fill='none' stroke='black' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E") repeat-x left center / 36px 10px;
+  animation: m3e-wave-shift 900ms linear infinite;
+}
+@keyframes m3e-wave-shift {
+  from { transform: translateX(0); }
+  to { transform: translateX(-36px); }
+}
+html.no-anim .m3e-wave {
+  -webkit-mask: none;
+  mask: none;
+  height: 4px;
+  width: 100%;
+  border-radius: var(--shape-full);
+  animation: none;
 }
 
 /* ==========================================================================
@@ -863,25 +967,101 @@ body.swiping .state::after {
   margin: 0 auto;
   background: var(--md-sys-color-inverse-surface);
   color: var(--md-sys-color-inverse-on-surface);
-  border-radius: var(--shape-small);
+  border-radius: var(--shape-extra-small);
   padding: 14px 16px;
+  min-height: 48px;
   font-size: var(--ts-body-medium);
-  box-shadow: 0 4px 12px rgba(0,0,0,0.3);
-  display: none;
+  line-height: var(--lh-body-medium);
+  box-shadow: 0 3px 10px color-mix(in srgb, var(--md-sys-color-shadow) 32%, transparent);
+  display: flex;
   z-index: 9999;
   align-items: center;
   justify-content: space-between;
-  animation: page-fade var(--dur-medium) var(--emphasized-decelerate);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(12px);
+  transition: opacity var(--dur-medium) var(--ease-effects),
+              transform var(--dur-medium) var(--emphasized-decelerate),
+              visibility 0s linear var(--dur-medium);
 }
-
-/* Landscape Two-Column Support */
-@media (orientation: landscape) and (min-width: 720px) {
-  :root { --content-max: 980px; }
+.snackbar.show {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: none;
+  transition: opacity var(--dur-medium) var(--ease-effects),
+              transform var(--dur-medium) var(--emphasized-decelerate),
+              visibility 0s linear 0s;
 }
-
+body.nav-hidden .snackbar,
+html.scroll-locked .snackbar {
+  bottom: calc(var(--bottom-inset) + 16px);
+}
 
 /* ==========================================================================
-   M3 Component: Segmented Button
+   Adaptive Navigation Rail & Responsive Bento (Medium >= 600px, Expanded >= 720px)
+   ========================================================================== */
+@media (min-width: 600px) {
+  .app-bar {
+    padding-left: calc(16px + var(--left-inset));
+  }
+  body:not(.nav-hidden) .app-bar {
+    left: calc(var(--navrail-width) + var(--left-inset));
+    padding-left: 16px;
+  }
+  .nav-bar {
+    top: 0;
+    left: 0;
+    right: auto;
+    bottom: 0;
+    width: calc(var(--navrail-width) + var(--left-inset));
+    height: auto;
+    padding: calc(var(--top-inset) + 16px) 0 calc(var(--bottom-inset) + 16px) var(--left-inset);
+    justify-content: flex-start;
+    align-items: center;
+    background: var(--md-sys-color-surface-container);
+    transition: transform var(--dur-medium-long) var(--emphasized-decelerate);
+  }
+  body.nav-hidden .nav-bar {
+    transform: translateX(-100%);
+  }
+  .nav-bar-inner {
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    max-width: none;
+  }
+  .nav-dest {
+    flex: none;
+    width: 100%;
+    min-height: 56px;
+    padding: 4px 0;
+  }
+  .nav-ind {
+    width: 56px;
+  }
+  .content {
+    --content-max: 980px;
+    padding-left: calc(var(--navrail-width) + var(--left-inset) + var(--screen-margin));
+    padding-bottom: calc(var(--bottom-inset) + var(--kb-inset) + 24px);
+  }
+  body.nav-hidden .content {
+    padding-left: calc(var(--screen-margin) + var(--left-inset));
+  }
+  .snackbar {
+    bottom: calc(var(--bottom-inset) + 20px);
+    left: calc(var(--navrail-width) + var(--left-inset) + 16px);
+  }
+  body.nav-hidden .snackbar,
+  html.scroll-locked .snackbar {
+    left: 16px;
+  }
+}
+
+/* ==========================================================================
+   M3 Component: Segmented Button (48dp touch height)
    ========================================================================== */
 .segmented {
   display: flex;
@@ -893,13 +1073,13 @@ body.swiping .state::after {
   background: transparent;
   cursor: pointer;
   flex: 1;
-  height: 40px;
+  min-height: 48px;
   min-width: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 0 12px;
+  padding: 8px 12px;
   border: 1px solid var(--md-sys-color-outline);
   border-radius: 0;
   font-size: var(--ts-label-large);
@@ -909,8 +1089,8 @@ body.swiping .state::after {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  transition: background-color var(--dur-short) var(--standard),
-              color var(--dur-short) var(--standard);
+  transition: background-color var(--dur-short) var(--ease-effects),
+              color var(--dur-short) var(--ease-effects);
 }
 .segmented .seg + .seg {
   margin-inline-start: -1px;
@@ -936,52 +1116,62 @@ body.swiping .state::after {
   background: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
   border-color: transparent;
-  font-weight: var(--w-bold);
+  font-weight: var(--w-emph);
 }
 .segmented .seg.on .check {
   width: 18px;
 }
 
 /* ==========================================================================
-   M3 Bottom Sheet & Scrim (Theme Sheet)
+   M3 Bottom Sheet & Scrim (inert/visibility-safe, 32% Scrim, 48dp Drag Handle)
    ========================================================================== */
 .scrim {
   position: fixed;
   inset: 0;
   z-index: 90;
-  background: rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(2px);
-  -webkit-backdrop-filter: blur(2px);
+  background: color-mix(in srgb, var(--md-sys-color-scrim) 32%, transparent);
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
-  transition: opacity var(--dur-medium) var(--standard);
+  transition: opacity var(--dur-medium) var(--ease-effects),
+              visibility 0s linear var(--dur-medium);
 }
 .scrim.show {
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
+  transition: opacity var(--dur-medium) var(--ease-effects),
+              visibility 0s linear 0s;
 }
 .sheet {
   position: fixed;
   left: 0; right: 0; bottom: 0;
   z-index: 95;
   margin: 0 auto;
-  max-width: var(--content-max);
+  max-width: 640px;
   background: var(--md-sys-color-surface-container-low);
   color: var(--md-sys-color-on-surface);
   border-radius: var(--shape-extra-large) var(--shape-extra-large) 0 0;
-  box-shadow: 0 -4px 32px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 -4px 24px color-mix(in srgb, var(--md-sys-color-shadow) 28%, transparent);
   padding: 0 var(--screen-margin) calc(24px + var(--bottom-inset));
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-height: 88vh;
+  max-height: 88dvh;
   overflow-y: auto;
   overscroll-behavior: contain;
+  visibility: hidden;
+  pointer-events: none;
   transform: translateY(102%);
-  transition: transform var(--dur-long) var(--spring);
+  transition: transform var(--dur-medium-long) var(--emphasized-decelerate),
+              visibility 0s linear var(--dur-medium-long);
 }
 .sheet.open {
+  visibility: visible;
+  pointer-events: auto;
   transform: none;
+  transition: transform var(--dur-medium-long) var(--emphasized-decelerate),
+              visibility 0s linear 0s;
 }
 .sheet-drag {
   appearance: none;
@@ -991,13 +1181,14 @@ body.swiping .state::after {
   touch-action: none;
   flex: none;
   align-self: stretch;
-  height: 36px;
-  margin-bottom: -8px;
+  min-height: 48px;
+  padding: 12px 0;
+  margin: 0 0 -12px;
   display: grid;
   place-items: center;
 }
 .sheet .handle {
-  width: 36px;
+  width: 32px;
   height: 4px;
   border-radius: var(--shape-full);
   background: var(--md-sys-color-on-surface-variant);
@@ -1006,6 +1197,6 @@ body.swiping .state::after {
 .sheet-title {
   font-size: var(--ts-title-large);
   line-height: var(--lh-title-large);
-  font-weight: var(--w-bold);
+  font-weight: var(--w-emph);
   color: var(--md-sys-color-on-surface);
 }

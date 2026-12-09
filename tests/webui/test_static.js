@@ -74,18 +74,34 @@ for (const m of html.matchAll(/\son(?:click|change|input|keydown)="([^"]+)"/g)) 
   }
 }
 
-// Design & a11y invariants from Step 5 remediation.
+// Design & a11y invariants (M3 & M3 Expressive compliance).
 const baseCss = fs.readFileSync(path.join(webroot, "css/base.css"), "utf8");
 const appCss = fs.readFileSync(path.join(webroot, "css/app.css"), "utf8");
+const combinedCss = baseCss + "\n" + appCss;
+
 assert(/html,\s*body[\s\S]*?font-size:\s*(?:1[5-9]|[2-9]\d)px/.test(baseCss), "html, body root font-size must be >= 15px");
+assert(!/\*\s*,\s*\*::before\s*,\s*\*::after\s*\{[^}]*margin\s*:\s*0/.test(baseCss), "avoid global * { margin:0; padding:0 } reset");
 assert(!/class="sheet-drag"[^>]*onclick=/.test(html), ".sheet-drag must not bind duplicate onclick alongside pointerdown handler");
-assert(/\.slider\s*:?[\s\S]*?:focus-visible|\.hex:focus-visible/.test(appCss), "custom toggle/hex focus-visible ring must be defined in app.css");
-for (const file of jsMatches) {
-  const rel = file[1];
-  const src = fs.readFileSync(path.join(webroot, rel), "utf8");
-  for (const hex of ["#4caf50", "#ff9800", "#f44336"]) {
-    assert(!src.toLowerCase().includes(hex), `${rel} must use semantic CSS status tokens instead of hardcoded ${hex}`);
-  }
+assert(!/\sstyle="/i.test(html), "webroot/index.html must avoid inline style attributes");
+assert(combinedCss.includes(".slider:focus-visible") && combinedCss.includes(".hex:focus-visible"), "custom toggle/hex focus-visible ring must be defined in CSS");
+assert(baseCss.includes("visibility: hidden") && baseCss.includes("visibility: visible"), "closed .sheet must hide visibility from tab/AT focus");
+assert(baseCss.includes("@media (min-width: 600px)") && baseCss.includes("--navrail-width"), "adaptive Navigation Rail media rule (>= 600px) missing");
+assert(combinedCss.includes(".m3e-progress") && combinedCss.includes("--ease-effects"), "M3E progress bar and effects motion token required");
+
+for (const sym of ["i-status-fill", "i-tune-fill", "i-logs-fill"]) {
+  assert(symbols.has(sym), `missing filled nav icon symbol #${sym}`);
 }
+for (const fieldId of ["inputCustomDomain", "inputCustomWorker", "inputDCOverrides", "selectPoolSize", "selectTLSEvasion"]) {
+  assert(new RegExp(`<label\\s+[^>]*for="${fieldId}"`).test(html), `missing persistent <label for="${fieldId}">`);
+}
+for (const rel of jsMatches) {
+  const src = fs.readFileSync(path.join(webroot, rel), "utf8");
+  const lower = src.toLowerCase();
+  for (const hex of ["#4caf50", "#ff9800", "#f44336"]) {
+    assert(!lower.includes(hex), `${rel} must use semantic CSS status tokens instead of hardcoded ${hex}`);
+  }
+  assert(!/color\s*:\s*var\(--md-sys-color-outline\)/i.test(src), `${rel} must not use --md-sys-color-outline for text color`);
+}
+assert(!/color\s*:\s*var\(--md-sys-color-outline\)/i.test(html + "\n" + combinedCss), "markup/CSS must not use --md-sys-color-outline for text color");
 
 console.log(`OK: verified ${cssMatches.length} CSS files, ${jsMatches.length} JS modules, ${symbols.size} SVG symbols, ${htmlIds.size} DOM ids.`);

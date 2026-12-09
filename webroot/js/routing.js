@@ -145,23 +145,25 @@ if ($("btnTestLatency")) {
   $("btnTestLatency").addEventListener("click", async () => {
     const btn = $("btnTestLatency");
     const container = $("latencyResults");
+    const prog = $("rtt-progress");
     if (!container) return;
     haptic(12);
     btn.disabled = true;
     btn.textContent = "Замер…";
-    container.innerHTML = '<div style="text-align:center;padding:8px 0;color:var(--md-sys-color-primary);">Выполняется замер RTT до узлов…</div>';
+    if (prog) prog.classList.add("active");
+    container.innerHTML = '<div class="latency-running">Выполняется замер RTT до узлов…</div>';
 
     try {
       const renderLatencyRows = (rows) => {
         if (!rows.length) {
-          container.innerHTML = '<div style="text-align:center;padding:6px 0;color:var(--md-sys-color-error);">Нет данных пинга</div>';
+          container.innerHTML = '<div class="latency-empty" style="color:var(--status-bad, #ffb4ab);">Нет данных пинга</div>';
           return;
         }
         let html = "";
         for (const row of rows) {
           const msMatch = /(\d+)\s*ms/.exec(row.val);
-          let badgeColor = "var(--md-sys-color-outline)";
-          let badgeBg = "rgba(128,128,128,0.15)";
+          let badgeColor = "var(--md-sys-color-on-surface-variant)";
+          let badgeBg = "color-mix(in srgb, var(--md-sys-color-on-surface-variant) 14%, transparent)";
           if (msMatch) {
             const ms = parseInt(msMatch[1], 10);
             if (ms < 70) {
@@ -178,9 +180,9 @@ if ($("btnTestLatency")) {
             badgeColor = "var(--status-bad, #ffb4ab)";
             badgeBg = "color-mix(in srgb, var(--status-bad, #ffb4ab) 16%, transparent)";
           }
-          html += '<div style="display:flex;align-items:center;justify-content:space-between;padding:4px 0;">' +
-                  '<span>' + esc(row.host) + '</span>' +
-                  '<span style="padding:2px 8px;border-radius:8px;font-weight:600;font-size:12px;font-variant-numeric:tabular-nums;background:' + badgeBg + ';color:' + badgeColor + ';">' + esc(row.val) + '</span>' +
+          html += '<div class="latency-row">' +
+                  '<span class="latency-host">' + esc(row.host) + '</span>' +
+                  '<span class="latency-badge" style="background:' + badgeBg + ';color:' + badgeColor + ';">' + esc(row.val) + '</span>' +
                   '</div>';
         }
         container.innerHTML = html;
@@ -215,8 +217,9 @@ if ($("btnTestLatency")) {
         renderLatencyRows(probes);
       }
     } catch (err) {
-      container.innerHTML = '<div style="text-align:center;padding:6px 0;color:var(--md-sys-color-error);">' + esc(err.message || "Ошибка замера") + '</div>';
+      container.innerHTML = '<div class="latency-empty" style="color:var(--status-bad, #ffb4ab);">' + esc(err.message || "Ошибка замера") + '</div>';
     } finally {
+      if (prog) prog.classList.remove("active");
       btn.disabled = false;
       btn.textContent = "Замер RTT";
     }
@@ -226,9 +229,11 @@ if ($("btnTestLatency")) {
 if ($("btnNetRenew")) {
   $("btnNetRenew").addEventListener("click", async () => {
     const btn = $("btnNetRenew");
+    const prog = $("rtt-progress");
     haptic(15);
     btn.disabled = true;
     btn.textContent = "Смена IP…";
+    if (prog) prog.classList.add("active");
     toast("Запрос смены IP от вышки сотовой связи…");
     try {
       let res;
@@ -250,6 +255,7 @@ if ($("btnNetRenew")) {
     } catch (e) {
       toast("Ошибка: " + (e.message || "сбой"));
     } finally {
+      if (prog) prog.classList.remove("active");
       btn.disabled = false;
       btn.textContent = "Сменить IP";
     }
