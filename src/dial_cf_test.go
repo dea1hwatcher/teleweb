@@ -1139,3 +1139,28 @@ func TestIsUsablePublicIPv4AndLocalHostname(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractWinningCFHost_ShortCustomDomain(t *testing.T) {
+	cases := []struct {
+		route string
+		want  string
+	}{
+		{"cf-domain (kws2.x.co)", "kws2.x.co"},
+		{"cf-preferred (kws2-1.pclead.co.uk)", "kws2-1.pclead.co.uk"},
+		{"cf-worker (edge.example.workers.dev)", "edge.example.workers.dev"},
+		{"cf-domain ()", ""},
+		{"cf-domain missing-parens", ""},
+		{"direct (149.154.167.50:443)", ""},
+	}
+	for _, tc := range cases {
+		if got := extractWinningCFHost(tc.route); got != tc.want {
+			t.Errorf("extractWinningCFHost(%q) = %q, want %q", tc.route, got, tc.want)
+		}
+	}
+	if base, ok := stripKWSSubdomain("kws2.x.co"); !ok || base != "x.co" {
+		t.Errorf("stripKWSSubdomain(kws2.x.co) = (%q, %t), want (\"x.co\", true)", base, ok)
+	}
+	if got := frontApexSNI("kws2-1.x.co"); got != "x.co" {
+		t.Errorf("frontApexSNI(kws2-1.x.co) = %q, want \"x.co\"", got)
+	}
+}

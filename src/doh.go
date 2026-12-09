@@ -81,18 +81,26 @@ func dialDoHConn(ctx context.Context, network, addr string) (net.Conn, error) {
 		setConnSockOpts(conn)
 		return wrapStdTLSConn(conn, host), nil
 	}
-	// Keep each TCP attempt shorter than the 1.5s resolveHostIPv4 budget so
-	// bootstrap Anycast IPs run before the outer DoH context expires and
-	// resolveDoHRace can still trigger markDoHOutage on real failures.
+	// Primary dial takes 500ms and fallback bootstrap attempts share the
+	// remaining bounded budget (< 1200ms total) so a silent DoH blackhole
+	// finishes inside the 1500ms resolveHostIPv4 budget and triggers
+	// markDoHOutage().
+	dialDeadline := time.Now().Add(1100 * time.Millisecond)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(dialDeadline) {
+		dialDeadline = ctxDeadline
+	}
+	dialCtx, dialCancel := context.WithDeadline(ctx, dialDeadline)
+	defer dialCancel()
 	d := net.Dialer{
 		Resolver: systemDNSResolver(),
-		Timeout:  800 * time.Millisecond,
+		Timeout:  500 * time.Millisecond,
 		Control: func(network, address string, c syscall.RawConn) error {
 			return setDialSockOpts(c)
 		},
 	}
-	conn, err := d.DialContext(ctx, network, addr)
+	conn, err := d.DialContext(dialCtx, network, addr)
 	if err == nil {
+		clearDialLinger(conn)
 		setConnSockOpts(conn)
 		return wrapStdTLSConn(conn, host), nil
 	}
@@ -100,7 +108,19 @@ func dialDoHConn(ctx context.Context, network, addr string) (net.Conn, error) {
 	if splitErr == nil {
 		if bootstrapIPs, ok := dohBootstrapIPs[host]; ok {
 			for _, ip := range bootstrapIPs {
-				if bConn, bErr := d.DialContext(ctx, network, net.JoinHostPort(ip, port)); bErr == nil {
+				if dialCtx.Err() != nil {
+					break
+				}
+				rem := time.Until(dialDeadline)
+				if rem <= 150*time.Millisecond {
+					break
+				}
+				bd := net.Dialer{
+					Timeout: min(500*time.Millisecond, rem),
+					Control: d.Control,
+				}
+				if bConn, bErr := bd.DialContext(dialCtx, network, net.JoinHostPort(ip, port)); bErr == nil {
+					clearDialLinger(bConn)
 					setConnSockOpts(bConn)
 					return wrapStdTLSConn(bConn, host), nil
 				}
