@@ -6,10 +6,11 @@ window.addEventListener("scroll", () => {
   } else {
     appbar.classList.remove("scrolled");
   }
-});
+}, { passive: true });
 
-// Dynamic Ripple Effect
+// Dynamic Ripple Effect (skipped cleanly under reduced motion)
 document.addEventListener("pointerdown", (e) => {
+  if (typeof prefersReducedMotion === "function" && prefersReducedMotion()) return;
   if (e.target.closest(".nav-bar") || e.target.closest(".nav-dest")) return;
   const target = e.target.closest(".state");
   if (!target) return;
