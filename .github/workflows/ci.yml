@@ -1,0 +1,66 @@
+name: ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev, android, master]
+    paths:
+      - "src/**"
+      - "webroot/**"
+      - "*.sh"
+      - "package_zip.py"
+      - "module.prop"
+      - "META-INF/**"
+      - ".github/workflows/ci.yml"
+
+jobs:
+  android-module:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+          cache-dependency-path: src/go.sum
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Inline build Android Go binaries
+        run: |
+          cd src
+          mkdir -p ../bin/arm64 ../bin/arm ../bin/x86 ../bin/x86_64
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o ../bin/arm64/tgws .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "-s -w" -o ../bin/arm/tgws .
+          CGO_ENABLED=0 GOOS=linux GOARCH=386 go build -trimpath -ldflags "-s -w" -o ../bin/x86/tgws .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o ../bin/x86_64/tgws .
+
+      - name: Package module archive and verify contents
+        run: |
+          python3 package_zip.py --skip-build
+          zip_file=$(ls -1 teleweb-*.zip | head -n 1)
+          [ -n "$zip_file" ] || { echo "::error::Module zip not found"; exit 1; }
+          unzip -l "$zip_file"
+          for req in \
+            "bin/arm64/tgws" \
+            "bin/arm/tgws" \
+            "bin/x86/tgws" \
+            "bin/x86_64/tgws" \
+            "webroot/index.html" \
+            "webroot/css/base.css" \
+            "webroot/css/app.css" \
+            "webroot/js/core.js" \
+            "webroot/js/init.js"; do
+            unzip -l "$zip_file" | grep -qE "[[:space:]]${req}$" || { echo "::error::Missing $req inside $zip_file"; exit 1; }
+          done
+
+      - name: Upload CI module archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: teleweb-module-ci
+          path: teleweb-*.zip
+          if-no-files-found: error
