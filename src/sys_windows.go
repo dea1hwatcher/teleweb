@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -67,6 +68,60 @@ func isPidAlive(pid int) bool {
 	return code == stillActive
 }
 
+type processMemoryCounters struct {
+	cb                         uint32
+	pageFaultCount             uint32
+	peakWorkingSetSize         uintptr
+	workingSetSize             uintptr
+	quotaPeakPagedPoolUsage    uintptr
+	quotaPagedPoolUsage        uintptr
+	quotaPeakNonPagedPoolUsage uintptr
+	quotaNonPagedPoolUsage     uintptr
+	pagefileUsage              uintptr
+	peakPagefileUsage          uintptr
+}
+
+var (
+	psapiDLL                   = windows.NewLazySystemDLL("psapi.dll")
+	procK32GetProcessMemInfo   = kernel32.NewProc("K32GetProcessMemoryInfo")
+	procPsapiGetProcessMemInfo = psapiDLL.NewProc("GetProcessMemoryInfo")
+)
+
+func osProcessMemoryBytes() (current, peak int64) {
+	var pmc processMemoryCounters
+	pmc.cb = uint32(unsafe.Sizeof(pmc))
+	proc := procK32GetProcessMemInfo
+	if proc.Find() != nil {
+		proc = procPsapiGetProcessMemInfo
+	}
+	if proc.Find() != nil {
+		return 0, 0
+	}
+	h := uintptr(windows.CurrentProcess())
+	r, _, _ := proc.Call(h, uintptr(unsafe.Pointer(&pmc)), uintptr(pmc.cb))
+	if r == 0 {
+		return 0, 0
+	}
+	return int64(pmc.workingSetSize), int64(pmc.peakWorkingSetSize)
+}
+
+func fileOwnerUID(os.FileInfo) (int, bool) { return 0, false }
+
+func withRuntimeLock(fn func() error) error {
+	ensureDir()
+	f, err := os.OpenFile(path("runtime.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fn()
+	}
+	defer f.Close()
+	var ol windows.Overlapped
+	if err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ol); err != nil {
+		return fn()
+	}
+	defer func() { _ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &ol) }()
+	return fn()
+}
+
 func verifyTGWSProcessPID(pid int) error {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
@@ -77,7 +132,7 @@ func verifyTGWSProcessPID(pid int) error {
 	var buf [windows.MAX_PATH]uint16
 	sz := uint32(len(buf))
 	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &sz); err != nil {
-		return nil // image name unavailable; caller already verified PID exists
+		return err
 	}
 	base := strings.ToLower(filepath.Base(windows.UTF16ToString(buf[:sz])))
 	selfBase := ""
@@ -88,6 +143,10 @@ func verifyTGWSProcessPID(pid int) error {
 		return nil
 	}
 	return fmt.Errorf("PID %d belongs to %q, refusing to terminate unrelated process", pid, base)
+}
+
+func verifyTGWSProcessImage(pid int) bool {
+	return verifyTGWSProcessPID(pid) == nil
 }
 
 func stopEventNameForPID(pid int) string {
@@ -122,6 +181,7 @@ func killProcessForce(pid int) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = p.Release() }()
 	return p.Kill()
 }
 
@@ -168,6 +228,21 @@ func setReuseAddr(raw syscall.RawConn) error {
 	return err
 }
 
+func clearDialLinger(c net.Conn) {
+	sc, ok := c.(syscall.Conn)
+	if !ok {
+		return
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		l := windows.Linger{Onoff: 0, Linger: 0}
+		_ = windows.SetsockoptLinger(windows.Handle(fd), windows.SOL_SOCKET, windows.SO_LINGER, &l)
+	})
+}
+
 var errAdminRequired = errors.New("administrator privileges are required for transparent interception on Windows (run from an elevated console)")
 
 func setDialSockOpts(c syscall.RawConn) error {
@@ -175,7 +250,8 @@ func setDialSockOpts(c syscall.RawConn) error {
 	return c.Control(func(fd uintptr) {
 		// Set SO_LINGER with zero timeout so aborted/cancelled dials terminate
 		// immediately with RST instead of having the Windows TCP stack retransmit
-		// SYN packets for tens of seconds in the background.
+		// SYN packets for tens of seconds in the background. Clear it via
+		// clearDialLinger once the handshake completes.
 		l := windows.Linger{Onoff: 1, Linger: 0}
 		_ = windows.SetsockoptLinger(windows.Handle(fd), windows.SOL_SOCKET, windows.SO_LINGER, &l)
 	})
@@ -189,6 +265,13 @@ func localProxyPointsAtOurPort(proxyServer string) bool {
 	ourPort := strconv.Itoa(defaultPort)
 	for _, part := range strings.Split(strings.ToLower(proxyServer), ";") {
 		part = strings.TrimSpace(part)
+		if eq := strings.IndexByte(part, '='); eq >= 0 {
+			part = strings.TrimSpace(part[eq+1:])
+		}
+		part = strings.TrimPrefix(part, "http://")
+		part = strings.TrimPrefix(part, "https://")
+		part = strings.TrimPrefix(part, "socks5://")
+		part = strings.TrimPrefix(part, "socks://")
 		if part == "" || part == "direct://" {
 			continue
 		}
