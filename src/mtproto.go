@@ -1,0 +1,853 @@
+package main
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/binary"
+	"fmt"
+	"net/netip"
+	"sync/atomic"
+	"time"
+)
+
+// telegramSubnets is the single source of Telegram IPv4 aggregates: the
+// iptables REDIRECT list (telegramV4) and dcFor's prefix lookup are derived
+// from it. dc 0 marks the shared 149.154.160.0/20 pool, which dcFor resolves
+// by octet because it hosts several DCs.
+var telegramSubnets = []struct {
+	cidr string
+	dc   int
+}{
+	{"149.154.160.0/20", 0},
+	{"91.108.4.0/22", 1},
+	{"91.108.8.0/22", 2},
+	{"91.108.12.0/22", 3},
+	{"91.108.16.0/22", 4},
+	{"91.108.20.0/22", 5},
+	{"91.108.56.0/22", 5},
+	{"95.161.64.0/20", 2},
+	{"185.76.151.0/24", 2},
+	{"91.105.192.0/23", 2},
+	{"172.121.110.0/24", 2},
+	{"142.252.58.0/24", 2},
+}
+
+var telegramV4 = func() []string {
+	out := make([]string, len(telegramSubnets))
+	for i, sub := range telegramSubnets {
+		out[i] = sub.cidr
+	}
+	return out
+}()
+
+// telegramV6 lists the broad IPv6 aggregates handed to ip6tables. It is the
+// single source for telegramV6Prefixes (the transparency checks); the
+// finer telegramV6Subnets table refines some of these aggregates into per-DC
+// /48-/64 mappings for dcFor and is deliberately kept separate.
+var telegramV6 = []string{
+	"2001:b28::/32",
+	"2001:67c:4e8::/48",
+	"2a0a:f280::/32",
+	"2001:b88::/32", // legacy compatibility alias
+}
+
+var telegramV6Prefixes = func() []netip.Prefix {
+	out := make([]netip.Prefix, len(telegramV6))
+	for i, c := range telegramV6 {
+		out[i] = netip.MustParsePrefix(c)
+	}
+	return out
+}()
+
+// knownTestDCMap is derived from dcSpecs so test endpoints are defined once.
+var knownTestDCMap = func() map[string]int {
+	out := make(map[string]int)
+	for dc, spec := range dcSpecs {
+		if spec.testIP != "" {
+			out[spec.testIP] = dc
+		}
+	}
+	return out
+}()
+
+var (
+	knownDCMap = map[string]int{
+		"149.154.175.50": 1, "149.154.175.51": 1, "149.154.175.53": 1, "149.154.175.54": 1, "149.154.175.55": 1,
+		"149.154.175.100": 3, "149.154.175.101": 3, "149.154.175.211": 1,
+		"149.154.167.41": 2, "149.154.167.43": 4, "149.154.167.50": 2, "149.154.167.51": 2, "149.154.167.52": 2, "149.154.167.91": 4, "149.154.167.92": 4,
+		"149.154.167.99": 2, "149.154.167.118": 4, "149.154.167.151": 2, "149.154.167.220": 2, "149.154.167.222": 2,
+		"149.154.167.223": 2, "149.154.167.255": 4, "149.154.162.123": 2, "149.154.164.250": 4, "149.154.165.111": 4, "149.154.166.120": 4,
+		"149.154.166.121": 4, "149.154.175.52": 1, "149.154.175.102": 3, "149.154.174.100": 1, "149.154.170.100": 5,
+		"149.154.171.5": 5, "91.108.56.100": 5, "91.108.56.102": 5, "91.108.56.118": 5, "91.108.56.128": 5, "91.108.56.151": 5,
+		cdn203IP: 203,
+	}
+
+	// sharedIngressIPs are endpoints that appear in more than one DC's
+	// candidate list. 149.154.174.100 is listed for both DC1 and DC3, so for
+	// them the destination IP says nothing authoritative about the DC and the
+	// tag parsed from the init header must win (a DC3 session to that ingress
+	// used to be re-labelled DC1 and rejected by the far side).
+	sharedIngressIPs = func() map[string]bool {
+		count := map[string]int{}
+		for _, spec := range dcSpecs {
+			for _, ip := range spec.candidates {
+				count[ip]++
+			}
+		}
+		shared := make(map[string]bool)
+		for ip, n := range count {
+			if n > 1 {
+				shared[ip] = true
+			}
+		}
+		return shared
+	}()
+
+	// telegramParsedSubnets mirrors telegramSubnets with parsed prefixes; the
+	// octet-resolved 149.154.160.0/20 entry is skipped in dcFor's prefix loop.
+	telegramParsedSubnets = func() []telegramSubnet {
+		out := make([]telegramSubnet, len(telegramSubnets))
+		for i, sub := range telegramSubnets {
+			out[i] = telegramSubnet{prefix: netip.MustParsePrefix(sub.cidr), dc: sub.dc}
+		}
+		return out
+	}()
+
+	prefix149_160 = telegramParsedSubnets[0].prefix
+
+	telegramV6Subnets = []telegramSubnet{
+		{prefix: netip.MustParsePrefix("2001:b28:f23d:f001::/64"), dc: 1},
+		{prefix: netip.MustParsePrefix("2001:67c:4e8:f002::/64"), dc: 2},
+		{prefix: netip.MustParsePrefix("2001:b28:f23d:f003::/64"), dc: 3},
+		{prefix: netip.MustParsePrefix("2001:67c:4e8:f004::/64"), dc: 4},
+		{prefix: netip.MustParsePrefix("2001:b28:f23f:f005::/64"), dc: 5},
+		{prefix: netip.MustParsePrefix("2001:b28:f23d::/48"), dc: 1},
+		{prefix: netip.MustParsePrefix("2001:b28:f23f::/48"), dc: 5},
+		{prefix: netip.MustParsePrefix("2001:b28:f23c::/48"), dc: 1},
+		{prefix: netip.MustParsePrefix("2001:67c:4e8::/48"), dc: 2},
+		{prefix: netip.MustParsePrefix("2001:b28::/32"), dc: 2},
+		{prefix: netip.MustParsePrefix("2a0a:f280::/32"), dc: 2},
+		// Legacy compatibility aliases for tests
+		{prefix: netip.MustParsePrefix("2001:b88:0::/48"), dc: 1},
+		{prefix: netip.MustParsePrefix("2001:b88:2::/48"), dc: 3},
+		{prefix: netip.MustParsePrefix("2001:b88:3::/48"), dc: 5},
+		{prefix: netip.MustParsePrefix("2001:b88::/32"), dc: 2},
+	}
+)
+
+type telegramSubnet struct {
+	prefix netip.Prefix
+	dc     int
+}
+
+// siblingDC returns the paired datacenter for sites sharing physical hosting:
+// Miami pair DC 1 <-> DC 3, Amsterdam pair DC 2 <-> DC 4. When a guessed IP
+// yields -444 (Invalid DC), the traffic is retried on its sibling DC.
+func siblingDC(dc int) int {
+	switch dc {
+	case 1:
+		return 3
+	case 3:
+		return 1
+	case 2:
+		return 4
+	case 4:
+		return 2
+	}
+	return 0
+}
+
+// dcInitContradictsKnownIP reports whether a DC tag parsed from the MTProto
+// init has to be discarded as random CTR keystream noise. Only an
+// unambiguous single-DC endpoint may override the tag; for a shared ingress
+// the tag is the only real signal.
+func dcInitContradictsKnownIP(ip string, dc int) bool {
+	if sharedIngressIPs[ip] {
+		return false
+	}
+	known := knownDCMap[ip]
+	return known != 0 && known != dc
+}
+
+func dcFor(ip netip.Addr) int {
+	// SO_ORIGINAL_DST may yield IPv4-mapped IPv6 addresses such as
+	// ::ffff:149.154.167.51. Normalize these before IPv4 DC matching.
+	ip = ip.Unmap()
+	if !ip.Is4() {
+		if dc, _, ok := lookupLearnedDC(ip.String()); ok {
+			return dc
+		}
+		for _, sub := range telegramV6Subnets {
+			if sub.dc != 0 && sub.prefix.Contains(ip) {
+				return sub.dc
+			}
+		}
+		return 0
+	}
+	ipStr := ip.String()
+	if d := knownDCMap[ipStr]; d != 0 {
+		return d
+	}
+	if d := knownTestDCMap[ipStr]; d != 0 {
+		return d
+	}
+	if dc, _, ok := lookupLearnedDC(ipStr); ok {
+		return dc
+	}
+	if ip.IsPrivate() {
+		return 0
+	}
+	if prefix149_160.Contains(ip) {
+		b := ip.As4()
+		// Telegram has several DC pools in the same aggregate. These rules
+		// cover common production addresses; explicit addresses above take
+		// precedence where the aggregate alone is ambiguous.
+		switch {
+		case b[2] >= 160 && b[2] <= 163:
+			return 2
+		case b[2] == 167:
+			if b[3] >= 128 {
+				return 4
+			}
+			return 2
+		case b[2] == 175:
+			if b[3] >= 128 {
+				return 3
+			}
+			return 1
+		case b[2] == 164 || b[2] == 166:
+			return 4
+		case b[2] == 165:
+			// 149.154.165.x belongs to the DC4 pool; observed media endpoint 149.154.165.111 is MEDIA DcId{4}.
+			return 4
+		case b[2] >= 168 && b[2] <= 171:
+			// 149.154.168.0/22 contains Telegram DC5 addresses (including
+			// the documented 149.154.171.5 endpoint). Do not classify this
+			// Singapore range as DC3 merely because it sits in the aggregate.
+			return 5
+		case b[2] >= 172 && b[2] <= 174:
+			return 1
+		}
+	}
+	for _, sub := range telegramParsedSubnets {
+		if sub.dc != 0 && sub.prefix.Contains(ip) {
+			return sub.dc
+		}
+	}
+	return 0
+}
+
+// isTelegramEndpoint reports whether ip falls into a Telegram DC aggregate
+// that the transparent mode intercepts as well. Every aggregate, including the
+// CDN203 /23, comes from telegramSubnets, so this stays in sync with both the
+// iptables REDIRECT list and the WinDivert filter by construction.
+func isTelegramEndpoint(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.Is4() {
+		return false
+	}
+	if isCDN203IP(ip) {
+		return true
+	}
+	for _, sub := range telegramParsedSubnets {
+		if sub.prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTelegramAggregate reports whether ip (either address family) belongs to a
+// Telegram network aggregate. It guards learned-DC bookkeeping against
+// pollution from forged init packets.
+func isTelegramAggregate(ip netip.Addr) bool {
+	return isTelegramEndpoint(ip) || isTelegramEndpointV6(ip)
+}
+
+func isTelegramEndpointV6(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.Is6() {
+		return false
+	}
+	for _, prefix := range telegramV6Prefixes {
+		if prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// cdn203Prefix is the CDN203 aggregate from telegramSubnets (91.105.192.0/23).
+var cdn203Prefix = netip.MustParsePrefix("91.105.192.0/23")
+
+func isCDN203IP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.Is4() && (cdn203Prefix.Contains(ip) || ip.String() == cdn203IP)
+}
+
+// cdn203Dispatch reports whether a connection must take the CDN203 path: the
+// client dialed the dedicated CDN203 endpoint, or sent a DC203 init tag while
+// aiming at an address inside the CDN203 aggregate. A DC203 tag combined with
+// a destination outside the aggregate is a forgery (open-proxy attempt) and
+// must be refused by the caller.
+func cdn203Dispatch(orig netip.AddrPort, dc int) bool {
+	if orig.Addr().String() == cdn203IP {
+		return true
+	}
+	return dc == 203 && isCDN203IP(orig.Addr())
+}
+
+// newMTProtoServerDecryptStream derives the AES-256-CTR decrypt stream for
+// server->client payloads from a client 64-byte Obfuscated2 init header.
+func newMTProtoServerDecryptStream(init []byte) (cipher.Stream, error) {
+	if len(init) < 56 {
+		return nil, fmt.Errorf("mtproto init too short: %d", len(init))
+	}
+	var rev [48]byte
+	for i := 0; i < len(rev); i++ {
+		rev[i] = init[55-i]
+	}
+	decBlock, err := aes.NewCipher(rev[:32])
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewCTR(decBlock, rev[32:48]), nil
+}
+
+// detectMTProtoTransportError inspects the first downstream payload for -444
+// (Invalid DC) or -404 (KEY_NOT_FOUND), supporting both synthetic raw 4-byte
+// frames and Obfuscated2-encrypted Abridged/Intermediate/PaddedIntermediate errors.
+func detectMTProtoTransportError(payload []byte, proto uint32, decStream cipher.Stream) (int32, bool) {
+	if len(payload) < 4 {
+		return 0, false
+	}
+	if len(payload) <= 7 {
+		code := int32(binary.LittleEndian.Uint32(payload[:4]))
+		if code == -444 || code == -404 {
+			return code, true
+		}
+	}
+	if decStream == nil || len(payload) < 5 || len(payload) > 23 {
+		return 0, false
+	}
+	var decBuf [23]byte
+	dec := decBuf[:len(payload)]
+	decStream.XORKeyStream(dec, payload)
+	var rawCode []byte
+	switch proto {
+	case 0xEFEFEFEF:
+		if len(dec) == 5 && (dec[0]&0x7f) == 1 {
+			rawCode = dec[1:5]
+		}
+	case 0xEEEEEEEE:
+		if len(dec) == 8 {
+			n := binary.LittleEndian.Uint32(dec[:4]) & 0x7fffffff
+			if n == 4 {
+				rawCode = dec[4:8]
+			}
+		}
+	case 0xDDDDDDDD:
+		if len(dec) >= 8 {
+			n := binary.LittleEndian.Uint32(dec[:4]) & 0x7fffffff
+			pad := int(n) - 4
+			if pad >= 0 && pad <= 15 && len(dec) == 4+int(n) {
+				rawCode = dec[4:8]
+			}
+		}
+	}
+	if len(rawCode) != 4 {
+		return 0, false
+	}
+	code := int32(binary.LittleEndian.Uint32(rawCode))
+	if code == -444 || code == -404 {
+		return code, true
+	}
+	return 0, false
+}
+
+// classifyNonMTProtoStream classifies non-MTProto incoming traffic (such as HTTP probes,
+// TLS records, or zeroed scans) without logging raw payloads or secrets.
+func classifyNonMTProtoStream(b []byte) string {
+	if len(b) == 0 {
+		return "zero_bytes"
+	}
+	allZero := true
+	for _, v := range b {
+		if v != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return "zero_bytes"
+	}
+	// Plain HTTP methods and HTTP/2 connection preface
+	httpPrefixes := []string{"GET ", "POST ", "HEAD ", "OPTIONS ", "PUT ", "DELETE ", "CONNECT ", "PRI * HTTP/2.0"}
+	for _, prefix := range httpPrefixes {
+		if len(b) >= len(prefix) && string(b[:len(prefix)]) == prefix {
+			return "plain_http"
+		}
+	}
+	// TLS records (0x14 CCS, 0x15 Alert, 0x16 Handshake, 0x17 AppData) with TLS version major 0x03
+	if len(b) >= 2 && b[1] == 0x03 {
+		switch b[0] {
+		case 0x16: // Handshake
+			if len(b) >= 6 && b[5] == 0x01 {
+				return "tls_client_hello"
+			}
+			return "tls_record"
+		case 0x14, 0x15, 0x17:
+			return "tls_record"
+		}
+	}
+	return "unrecognized_binary"
+}
+
+func logNonMTProtoRejection(id int64, orig netip.AddrPort, cls string, err error) {
+	count := atomic.AddInt64(&nonMTProtoCnt, 1)
+	if count <= 2 || (count&(count-1) == 0) || (count%1000 == 0) {
+		logf("conn #%d %s: transparent non-MTProto stream (class=%s, %v); refusing WSS tunnel (#%d)", id, orig, cls, err, count)
+	}
+}
+
+// decryptMTProtoInit decrypts the obfuscated MTProto init header's control
+// tail and returns the transport tag plus a CTR stream positioned exactly at
+// payload offset 64. Obfuscated2 keeps bytes 0:56 as key/IV material: the
+// keystream is advanced over those 56 bytes before decrypting the encrypted
+// 8-byte tail at offset 56; payload decryption starts at offset 64. The
+// original encrypted bytes must still be forwarded verbatim to the relay —
+// this stream is for inspection and parallel framing only.
+func decryptMTProtoInit(init []byte) (proto uint32, plainTail [8]byte, stream cipher.Stream, err error) {
+	if len(init) != 64 {
+		return 0, plainTail, nil, fmt.Errorf("MTProto init length %d, want 64", len(init))
+	}
+	block, err := aes.NewCipher(init[8:40])
+	if err != nil {
+		return 0, plainTail, nil, err
+	}
+	// Normal direct MTProto obfuscation uses an empty secret: the IV is part
+	// of the init itself. Copy it so the stream cannot alias the caller's slice.
+	stream = cipher.NewCTR(block, append([]byte(nil), init[40:56]...))
+	var zero56 [56]byte
+	stream.XORKeyStream(zero56[:], zero56[:])
+	stream.XORKeyStream(plainTail[:], init[56:64])
+	proto = binary.LittleEndian.Uint32(plainTail[0:4])
+	if proto != 0xEFEFEFEF && proto != 0xEEEEEEEE && proto != 0xDDDDDDDD {
+		return 0, plainTail, nil, fmt.Errorf("unsupported MTProto transport tag %#x", proto)
+	}
+	return proto, plainTail, stream, nil
+}
+
+func parseMTProtoDC(init []byte) (dc int, isMedia bool, ok bool) {
+	_, plainTail, _, err := decryptMTProtoInit(init)
+	if err != nil {
+		return 0, false, false
+	}
+	idx := int(int16(binary.LittleEndian.Uint16(plainTail[4:6])))
+	if idx == 0 {
+		return 0, false, false
+	}
+	isMedia = idx < 0
+	if idx < 0 {
+		idx = -idx
+	}
+	if idx == 203 {
+		return 203, isMedia, true
+	}
+	if (idx >= 1 && idx <= 5) || (idx >= 10001 && idx <= 10005) {
+		return idx, isMedia, true
+	}
+	return 0, false, false
+}
+
+func mediaForIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.Is4() {
+		return false
+	}
+	// Bootstrap list of media endpoints observed in Telegram client/proxy
+	// tables: lookupLearnedDC below is empty until the first learned session,
+	// so this list cannot be dropped. Authoritative static classification
+	// takes precedence over the learned cache; do NOT extend it by hand when
+	// an endpoint can be learned instead. Match via [4]byte array for zero heap allocations.
+	b := ip.As4()
+	switch b {
+	case [4]byte{149, 154, 175, 52},
+		[4]byte{149, 154, 175, 211},
+		[4]byte{149, 154, 167, 151},
+		[4]byte{149, 154, 167, 222},
+		[4]byte{149, 154, 167, 223},
+		[4]byte{149, 154, 162, 123},
+		[4]byte{149, 154, 167, 35},
+		[4]byte{149, 154, 175, 102},
+		[4]byte{149, 154, 164, 250},
+		[4]byte{149, 154, 166, 120},
+		[4]byte{149, 154, 166, 121},
+		[4]byte{149, 154, 167, 118},
+		[4]byte{149, 154, 165, 111},
+		[4]byte{149, 154, 165, 136},
+		[4]byte{149, 154, 171, 255},
+		[4]byte{91, 108, 56, 102},
+		[4]byte{91, 108, 56, 128},
+		[4]byte{91, 108, 56, 151}:
+		return true
+	}
+	if _, isMedia, ok := lookupLearnedDC(ip.String()); ok {
+		return isMedia
+	}
+	return false
+}
+
+func wsHostsForDC(dc int, isMedia bool) []string {
+	if dc < 1 || dc > 5 {
+		return nil
+	}
+	primary := fmt.Sprintf("kws%d.web.telegram.org", dc)
+	alternate := fmt.Sprintf("kws%d-1.web.telegram.org", dc)
+	if isMedia {
+		return []string{alternate, primary}
+	}
+	return []string{primary, alternate}
+}
+
+// cdn203IP is the CDN203 endpoint, shared by the worker ?dst= target and the
+// native TCP pass-through.
+const cdn203IP = "91.105.192.100"
+
+// dcSpec is the single source of truth for per-DC endpoint tables: the
+// preferred ingress IP, the direct-dial candidate list, the Cloudflare Worker
+// ?dst= target and the test-DC endpoint (empty when Telegram defines none).
+type dcSpec struct {
+	ingress    string
+	candidates []string
+	workerDst  string
+	testIP     string
+}
+
+var dcSpecs = map[int]dcSpec{
+	1: {
+		ingress:    "149.154.175.50",
+		candidates: []string{"149.154.175.50", "149.154.175.51", "149.154.175.53", "149.154.175.54", "149.154.175.55", "149.154.174.100"},
+		workerDst:  "149.154.175.50",
+		testIP:     "149.154.175.10",
+	},
+	2: {
+		ingress:    "149.154.167.220",
+		candidates: []string{"149.154.167.220", "149.154.167.99", "149.154.167.51", "149.154.167.50", "149.154.167.41", "149.154.167.35", "149.154.167.36"},
+		workerDst:  "149.154.167.51",
+		testIP:     "149.154.167.40",
+	},
+	3: {
+		ingress:    "",
+		candidates: []string{"149.154.175.100", "149.154.175.101", "149.154.174.100"},
+		workerDst:  "149.154.175.100",
+		testIP:     "149.154.175.117",
+	},
+	4: {
+		ingress:    "149.154.167.220",
+		candidates: []string{"149.154.167.220", "149.154.167.99", "149.154.167.91", "149.154.167.92"},
+		workerDst:  "149.154.167.91",
+	},
+	5: {
+		ingress:    "",
+		candidates: []string{"91.108.56.100", "91.108.56.101", "91.108.56.116", "91.108.56.126", "91.108.56.198", "149.154.171.5", "149.154.170.100"},
+		workerDst:  "149.154.171.5",
+	},
+	203: {
+		ingress:    cdn203IP,
+		candidates: []string{cdn203IP},
+		workerDst:  cdn203IP,
+	},
+}
+
+func preferredIngressForDC(dc int) string {
+	if overrides := dcOverridesCached(); len(overrides) > 0 {
+		if ip, ok := overrides[dc]; ok && ip != "" {
+			return ip
+		}
+	}
+	return dcSpecs[dc].ingress
+}
+
+func candidateIngressesForDC(dc int) []string {
+	if overrides := dcOverridesCached(); len(overrides) > 0 {
+		if ip, ok := overrides[dc]; ok && ip != "" {
+			return []string{ip}
+		}
+	}
+	return dcSpecs[dc].candidates
+}
+
+// mtprotoPacketFramer converts the encrypted TCP byte stream into WebSocket
+// messages aligned to individual MTProto transport packets. Telegram's WSS
+// relay silently discards bytes after the first packet in a frame, so forwarding
+// arbitrary TCP Read() chunks as frames is not safe.
+type mtprotoPacketFramer struct {
+	proto        uint32
+	stream       cipher.Stream
+	raw          []byte
+	plain        []byte
+	rawStorage   []byte
+	plainStorage []byte
+	initial      []byte
+	headerSent   bool
+}
+
+func newMTProtoPacketFramer(initial []byte) (*mtprotoPacketFramer, error) {
+	proto, _, stream, err := decryptMTProtoInit(initial)
+	if err != nil {
+		return nil, err
+	}
+	rawBuf := make([]byte, 0, 64*1024)
+	plainBuf := make([]byte, 0, 64*1024)
+	return &mtprotoPacketFramer{
+		proto:        proto,
+		stream:       stream,
+		raw:          rawBuf,
+		plain:        plainBuf,
+		rawStorage:   rawBuf,
+		plainStorage: plainBuf,
+		initial:      append([]byte(nil), initial...),
+	}, nil
+}
+
+// nextPacketSize returns total encrypted packet length (including transport
+// length prefix). The prefix is decrypted only in a parallel inspection buffer;
+// the exact original encrypted bytes are forwarded unchanged.
+func (f *mtprotoPacketFramer) nextPacketSize() (int, bool, error) {
+	switch f.proto {
+	case 0xEFEFEFEF: // abridged: length in 4-byte words; high bit requests Quick ACK
+		if len(f.plain) < 1 {
+			return 0, false, nil
+		}
+		marker := f.plain[0]
+		prefix, words := 1, uint32(marker&0x7f)
+		// Abridged transport uses 0x7f for an ordinary extended length and
+		// 0xff for the same 3-byte length with Quick ACK requested. For short
+		// packets, bit 7 is the Quick ACK flag, not an invalid length marker.
+		if marker == 0x7f || marker == 0xff {
+			if len(f.plain) < 4 {
+				return 0, false, nil
+			}
+			prefix = 4
+			words = uint32(f.plain[1]) | uint32(f.plain[2])<<8 | uint32(f.plain[3])<<16
+		}
+		if words == 0 {
+			return 0, false, fmt.Errorf("zero-length abridged packet")
+		}
+		if uint64(words)*4+uint64(prefix) > maxWSFrame {
+			return 0, false, fmt.Errorf("abridged packet exceeds limit")
+		}
+		total := prefix + int(words)*4
+		return total, len(f.plain) >= total, nil
+	case 0xEEEEEEEE, 0xDDDDDDDD: // intermediate / padded intermediate
+		if len(f.plain) < 4 {
+			return 0, false, nil
+		}
+		// High bit marks Quick ACK in Intermediate/PaddedIntermediate; strip it when
+		// measuring frame size while leaving encrypted wire bytes intact.
+		n := binary.LittleEndian.Uint32(f.plain[:4]) & 0x7fffffff
+		if n == 0 {
+			return 0, false, fmt.Errorf("zero-length intermediate packet")
+		}
+		if uint64(n)+4 > maxWSFrame {
+			return 0, false, fmt.Errorf("intermediate packet exceeds limit")
+		}
+		total := 4 + int(n)
+		return total, len(f.plain) >= total, nil
+	}
+	return 0, false, fmt.Errorf("unsupported MTProto transport tag %#x", f.proto)
+}
+
+// shrinkBuffers releases oversized framer buffers once the residual data is
+// small, so one large media packet does not pin megabytes for the lifetime of
+// the connection.
+func shrinkSliceWithBacking(s, backing []byte) []byte {
+	if len(s) == 0 {
+		if backing != nil {
+			return backing[:0]
+		}
+		if cap(s) > 128*1024 {
+			return nil
+		}
+		if s != nil {
+			return s[:0]
+		}
+		return s
+	}
+	if cap(s) > 128*1024 && len(s) < 32*1024 {
+		if backing != nil && len(s) <= cap(backing) {
+			dst := backing[:len(s)]
+			copy(dst, s)
+			return dst
+		}
+		dst := make([]byte, len(s), 64*1024)
+		copy(dst, s)
+		return dst
+	}
+	return s
+}
+
+func (f *mtprotoPacketFramer) shrinkBuffers() {
+	f.raw = shrinkSliceWithBacking(f.raw, f.rawStorage)
+	f.plain = shrinkSliceWithBacking(f.plain, f.plainStorage)
+}
+
+// popPackets drains every complete packet currently buffered and advances the
+// framer past them. It returns, per packet, both the original encrypted frame
+// (with the transport length prefix, forwarded verbatim by the WSS relay) and
+// the decrypted packet (same prefix, POSTed by the H2 bridge). Consumers that
+// only feed the decrypted side -- the H2 bridge -- leave raw empty and get nil
+// frames. This is the single framing loop shared by both transports, which
+// previously carried two divergent copies.
+func (f *mtprotoPacketFramer) popPackets() (frames, packets [][]byte, err error) {
+	for {
+		n, ready, err := f.nextPacketSize()
+		if err != nil {
+			return frames, packets, err
+		}
+		if !ready {
+			return frames, packets, nil
+		}
+		if len(f.raw) >= n {
+			frames = append(frames, f.raw[:n])
+		} else {
+			frames = append(frames, nil)
+		}
+		packets = append(packets, f.plain[:n])
+		f.raw = f.raw[min(n, len(f.raw)):]
+		f.plain = f.plain[n:]
+		f.shrinkBuffers()
+	}
+}
+
+func (f *mtprotoPacketFramer) feed(encrypted []byte, ws *wsConn) error {
+	if len(encrypted) == 0 {
+		return nil
+	}
+	prevPlain := len(f.plain)
+	f.plain = append(f.plain, encrypted...)
+	f.stream.XORKeyStream(f.plain[prevPlain:], encrypted)
+	f.raw = append(f.raw, encrypted...)
+	frames, _, err := f.popPackets()
+	if err != nil {
+		return err
+	}
+	for _, frame := range frames {
+		if !f.headerSent {
+			payload := make([]byte, 0, len(f.initial)+len(frame))
+			payload = append(payload, f.initial...)
+			payload = append(payload, frame...)
+			if err := ws.writeFrame(2, payload); err != nil {
+				return err
+			}
+			f.headerSent = true
+			f.initial = nil
+		} else if err := ws.writeFrame(2, frame); err != nil {
+			return err
+		}
+	}
+	if len(f.raw) == 0 && f.rawStorage != nil {
+		f.raw = f.rawStorage[:0]
+	}
+	if len(f.plain) == 0 && f.plainStorage != nil {
+		f.plain = f.plainStorage[:0]
+	}
+	return nil
+}
+
+const (
+	reqPQMultiLen        = 44
+	reqPQMultiCtor       = uint32(0xbe7e8ef1)
+	resPQCtor            = uint32(0x05162463)
+	maxMTProtoProbeReply = 1028
+)
+
+// generateMTProtoRelayInit creates a 64-byte PaddedIntermediate obfuscated2 init
+// packet for dc and returns the matching encrypt (post-init) and decrypt CTR streams.
+func generateMTProtoRelayInit(dc int16) (init [64]byte, encStream, decStream cipher.Stream, err error) {
+	for {
+		if _, err = rand.Read(init[:]); err != nil {
+			return init, nil, nil, err
+		}
+		if init[0] == 0xef {
+			continue
+		}
+		head := string(init[:4])
+		if head == "HEAD" || head == "POST" || head == "GET " || head == "OPTI" {
+			continue
+		}
+		tag32 := binary.LittleEndian.Uint32(init[:4])
+		if tag32 == 0xeeeeeeee || tag32 == 0xdddddddd || tag32 == 0x02010316 {
+			continue
+		}
+		if binary.LittleEndian.Uint32(init[4:8]) == 0 {
+			continue
+		}
+		break
+	}
+
+	encBlock, err := aes.NewCipher(init[8:40])
+	if err != nil {
+		return init, nil, nil, err
+	}
+	encStream = cipher.NewCTR(encBlock, append([]byte(nil), init[40:56]...))
+	var zero56 [56]byte
+	encStream.XORKeyStream(zero56[:], zero56[:])
+
+	var tailPlain [8]byte
+	binary.LittleEndian.PutUint32(tailPlain[0:4], 0xdddddddd)
+	binary.LittleEndian.PutUint16(tailPlain[4:6], uint16(dc))
+	copy(tailPlain[6:8], init[62:64])
+	encStream.XORKeyStream(init[56:64], tailPlain[:])
+
+	decStream, err = newMTProtoServerDecryptStream(init[:])
+	if err != nil {
+		return init, nil, nil, err
+	}
+	return init, encStream, decStream, nil
+}
+
+// buildReqPQMulti constructs an unencrypted PaddedIntermediate req_pq_multi frame
+// with a fractional fixed-point Unix msg_id and fresh 128-bit nonce.
+func buildReqPQMulti(now time.Time) ([reqPQMultiLen]byte, error) {
+	var frame [reqPQMultiLen]byte
+	fraction := (uint64(now.Nanosecond()) << 32) / 1_000_000_000
+	sub := fraction &^ 3
+	if sub == 0 {
+		sub = 4
+	}
+	msgID := (uint64(now.Unix()) << 32) | sub
+	binary.LittleEndian.PutUint32(frame[0:4], reqPQMultiLen-4)
+	binary.LittleEndian.PutUint64(frame[12:20], msgID)
+	binary.LittleEndian.PutUint32(frame[20:24], 20)
+	binary.LittleEndian.PutUint32(frame[24:28], reqPQMultiCtor)
+	if _, err := rand.Read(frame[28:44]); err != nil {
+		return frame, err
+	}
+	return frame, nil
+}
+
+// matchesResPQ validates a decrypted PaddedIntermediate reply against req.
+func matchesResPQ(req [reqPQMultiLen]byte, reply []byte) bool {
+	if len(reply) < reqPQMultiLen {
+		return false
+	}
+	frameLen := binary.LittleEndian.Uint32(reply[0:4])
+	if int(frameLen) != len(reply)-4 {
+		return false
+	}
+	if binary.LittleEndian.Uint64(reply[4:12]) != 0 {
+		return false
+	}
+	bodyLen := int(binary.LittleEndian.Uint32(reply[20:24]))
+	if bodyLen < 36 || bodyLen > len(reply)-24 {
+		return false
+	}
+	if binary.LittleEndian.Uint32(reply[24:28]) != resPQCtor {
+		return false
+	}
+	return bytes.Equal(reply[28:44], req[28:44])
+}
