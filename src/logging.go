@@ -95,7 +95,6 @@ func rotateLogFile() {
 	if err != nil || info.Size() <= 2*keepSize {
 		return
 	}
-	_ = f.Sync()
 	tail, ok := readLogTailBytes(path("tgws.log"), keepSize)
 	if !ok || len(tail) == 0 {
 		return
@@ -103,7 +102,6 @@ func rotateLogFile() {
 	_ = f.Truncate(0)
 	_, _ = f.Seek(0, io.SeekStart)
 	_, _ = f.Write(tail)
-	_ = f.Sync()
 }
 
 // readLogTailBytes returns the last limit bytes of a file, aligned to the
@@ -139,6 +137,24 @@ func readLogTailBytes(file string, limit int) ([]byte, bool) {
 		}
 	}
 	return buf, true
+}
+
+// trimLogFileIfLarge bounds auxiliary log files (daemon.log, watchdog.log) before reopening.
+func trimLogFileIfLarge(file string, keepSize int64) {
+	fi, err := os.Stat(file)
+	if err != nil || fi.Size() <= 2*keepSize {
+		return
+	}
+	tail, ok := readLogTailBytes(file, int(keepSize))
+	if !ok || len(tail) == 0 {
+		return
+	}
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(tail)
+	_ = f.Close()
 }
 
 func runtimeVersion() string {

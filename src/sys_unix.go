@@ -4,8 +4,23 @@ package main
 
 import (
 	"errors"
+	"os"
 	"syscall"
 )
+
+func withRuntimeLock(fn func() error) error {
+	ensureDir()
+	f, err := os.OpenFile(path("runtime.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fn()
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fn()
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
 
 func isPidAlive(pid int) bool {
 	if pid <= 1 {

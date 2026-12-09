@@ -1,10 +1,8 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -102,13 +100,7 @@ var (
 )
 
 func runProbeCmd(timeout time.Duration, bin string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Stdin = nil
-	cmd.WaitDelay = 500 * time.Millisecond
-	setCmdNoWindow(cmd)
-	out, err := cmd.CombinedOutput()
+	out, err := runCmdOutputTimeout(timeout, bin, args...)
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -394,13 +386,8 @@ func applyHidingRulesShell() {
 	if _, err := os.Stat(libPath); err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	script := fmt.Sprintf(`. %q && apply_susfs_hiding %q`, libPath, modDir)
-	cmd := exec.CommandContext(ctx, "/system/bin/sh", "-c", script)
-	cmd.Stdin = nil
-	cmd.WaitDelay = 500 * time.Millisecond
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := runCmdOutputTimeout(8*time.Second, "/system/bin/sh", "-c", `. "$1" && apply_susfs_hiding "$2"`, "sh", libPath, modDir)
+	if err != nil {
 		logf("stealth: apply_susfs_hiding failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 }
