@@ -115,9 +115,15 @@ func dialH2Target(ctx context.Context, network, addr, serverHost string) (net.Co
 		}
 		return wrapStdTLSConn(conn, serverHost), nil
 	}
-	ips, _ := resolveHostIPv4(ctx, nil, cleanHost, 1200*time.Millisecond, 1200*time.Millisecond)
+	ips, dnsErr := resolveCloudflareIPv4(ctx, nil, cleanHost, 1200*time.Millisecond, 1200*time.Millisecond)
 	ordered := orderCFEdgeIPs(ips)
 	if len(ordered) == 0 {
+		if !isLocalOrTestHostname(cleanHost) {
+			if dnsErr != nil {
+				return nil, fmt.Errorf("DNS %s: %w", cleanHost, dnsErr)
+			}
+			return nil, fmt.Errorf("no usable edge IP for %s", cleanHost)
+		}
 		conn, dialErr := trackedDial(ctx, network, addr, 3*time.Second)
 		if dialErr != nil {
 			return nil, dialErr
