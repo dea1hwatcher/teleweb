@@ -117,9 +117,12 @@ function kexec(cmd) {
     }
     const cb = "tw_" + Math.random().toString(36).slice(2);
     let done = false;
+    let tid = 0;
+    const clearTimer = () => { if (tid) { clearTimeout(tid); tid = 0; } };
     window[cb] = (errno, stdout, stderr) => {
       if (done) return;
       done = true;
+      clearTimer();
       delete window[cb];
       resolve({ errno: typeof errno === "number" ? errno : 0, stdout: stdout || "", stderr: stderr || "" });
     };
@@ -131,12 +134,14 @@ function kexec(cmd) {
         res.then(out => {
           if (!done) {
             done = true;
+            clearTimer();
             delete window[cb];
             resolve(typeof out === "object" ? out : { errno: 0, stdout: String(out || ""), stderr: "" });
           }
         }).catch(err => {
           if (!done) {
             done = true;
+            clearTimer();
             delete window[cb];
             reject(err);
           }
@@ -147,13 +152,16 @@ function kexec(cmd) {
         // 2. Legacy fallback: exec(cmd, "{}", cbName)
         bridge.exec(cmd, "{}", cb);
       } catch (e2) {
+        done = true;
+        clearTimer();
         delete window[cb];
         reject(e2);
         return;
       }
     }
-    setTimeout(() => {
+    tid = setTimeout(() => {
       if (!done) {
+        done = true;
         delete window[cb];
         reject(new Error("Таймаут выполнения команды"));
       }
@@ -177,11 +185,5 @@ async function api(cmd, extra) {
 }
 
 function escapeHTML(s) {
-  if (s == null) return "";
-  return String(s)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
+  return esc(s);
 }

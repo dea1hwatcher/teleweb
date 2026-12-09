@@ -28,13 +28,19 @@ document.addEventListener("pointerdown", (e) => {
 let lastResumeAt = 0;
 async function resumeTransport() {
   const now = Date.now();
-  if (busy || now - lastResumeAt < 5000) return;
+  if (busy || refreshing || now - lastResumeAt < 5000) return;
   lastResumeAt = now;
+  refreshing = true;
   try {
-    state = await api("resume");
-    render();
+    const nextState = await api("resume");
+    if (!busy) {
+      state = nextState;
+      render();
+    }
   } catch (e) {
     console.warn("TeleWEB resume:", e);
+  } finally {
+    refreshing = false;
   }
 }
 
@@ -46,11 +52,12 @@ document.addEventListener("visibilitychange", () => {
       stopRefreshPoll();
     }
   });
-window.addEventListener("pageshow", () => resumeTransport());
-
-/* ==========================================================================
-   Stealth / Bindhosts Hiding Mode UI Controller
-   ========================================================================== */
+window.addEventListener("pageshow", () => {
+  if (document.visibilityState !== "hidden") {
+    resumeTransport();
+    startRefreshPoll();
+  }
+});
 
 // Initial theme & bridge run
 try {
@@ -70,4 +77,6 @@ function stopRefreshPoll() {
     refreshTimer = null;
   }
 }
-startRefreshPoll();
+if (document.visibilityState !== "hidden") {
+  startRefreshPoll();
+}

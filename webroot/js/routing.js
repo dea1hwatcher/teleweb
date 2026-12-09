@@ -165,18 +165,18 @@ if ($("btnTestLatency")) {
           if (msMatch) {
             const ms = parseInt(msMatch[1], 10);
             if (ms < 70) {
-              badgeColor = "#4caf50";
-              badgeBg = "rgba(76,175,80,0.15)";
+              badgeColor = "var(--status-ok, #6dd58c)";
+              badgeBg = "color-mix(in srgb, var(--status-ok, #6dd58c) 16%, transparent)";
             } else if (ms < 160) {
-              badgeColor = "#ff9800";
-              badgeBg = "rgba(255,152,0,0.15)";
+              badgeColor = "var(--status-warn, #f0c14b)";
+              badgeBg = "color-mix(in srgb, var(--status-warn, #f0c14b) 16%, transparent)";
             } else {
-              badgeColor = "#f44336";
-              badgeBg = "rgba(244,67,54,0.15)";
+              badgeColor = "var(--status-bad, #ffb4ab)";
+              badgeBg = "color-mix(in srgb, var(--status-bad, #ffb4ab) 16%, transparent)";
             }
           } else if (row.val.indexOf("timeout") >= 0 || row.val.indexOf("❌") >= 0 || row.err) {
-            badgeColor = "#f44336";
-            badgeBg = "rgba(244,67,54,0.15)";
+            badgeColor = "var(--status-bad, #ffb4ab)";
+            badgeBg = "color-mix(in srgb, var(--status-bad, #ffb4ab) 16%, transparent)";
           }
           html += '<div style="display:flex;align-items:center;justify-content:space-between;padding:4px 0;">' +
                   '<span>' + esc(row.host) + '</span>' +
@@ -239,7 +239,7 @@ if ($("btnNetRenew")) {
         res = await r.json();
       }
       const out = (res.stdout || res.output || (res.data && res.data.output) || "").trim();
-      const apiOK = res && !res.error && (hasBridge() ? res.ok : (res.ok && (!res.data || res.data.ok !== false)));
+      const apiOK = res && !res.error && (hasBridge() ? res.errno === 0 : !!(res.ok && (!res.data || res.data.ok !== false)));
       if (out.indexOf("успешно") >= 0 || out.indexOf("Новый IP") >= 0 || apiOK) {
         toast("Внешний IP мобильной сети обновлён! ✅");
       } else if (res.error || (res.data && res.data.error)) {

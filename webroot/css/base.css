@@ -116,6 +116,9 @@
   --md-sys-color-on-success: #003915;
   --md-sys-color-success-container: #005322;
   --md-sys-color-on-success-container: #a0f6b0;
+  --status-ok: #6dd58c;
+  --status-warn: #f0c14b;
+  --status-bad: #ffb4ab;
 }
 
 /* Light Theme Adaptive Fallback */
@@ -167,6 +170,9 @@
     --md-sys-color-on-success: #ffffff;
     --md-sys-color-success-container: #a0f6b0;
     --md-sys-color-on-success-container: #00210a;
+    --status-ok: #166a33;
+    --status-warn: #6b5000;
+    --status-bad: #a01811;
   }
 }
 
@@ -539,9 +545,6 @@ body.swiping .state::after {
   transition: background-color var(--dur-short) var(--standard),
               border-radius 0.2s ease,
               transform var(--dur-short) var(--spring);
-}
-.list-item:active {
-  border-radius: 20px;
 }
 .list-item.state:active {
   transform: none;
