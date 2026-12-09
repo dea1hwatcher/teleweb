@@ -796,7 +796,6 @@ var (
 	cfPrefixHitsMu      sync.Mutex
 	cfPrefixFailStrikes = map[string]int{}
 	cfIPRotation        atomic.Uint64
-	lastAnyCFTCPWin     atomic.Int64 // unix nano of latest successful CF edge TCP connect
 )
 
 func ipPrefix16Key(ipStr string) string {
@@ -810,15 +809,6 @@ func ipPrefix16Key(ipStr string) string {
 	}
 	b := addr.As4()
 	return fmt.Sprintf("%d.%d", b[0], b[1])
-}
-
-func recordAnyCFTCPWin() {
-	lastAnyCFTCPWin.Store(time.Now().UnixNano())
-}
-
-func anyCFTCPWinRecently(window time.Duration) bool {
-	ts := lastAnyCFTCPWin.Load()
-	return ts > 0 && time.Since(time.Unix(0, ts)) < window
 }
 
 func cfEdgeIPBlockedRecently(ipStr string) bool { return cfEdgeIPFails.blockedRecently(ipStr) }
@@ -848,7 +838,6 @@ func cfEdgeIPMarkFail(ipStr string) {
 
 func cfEdgeIPMarkReachable(ipStr string) {
 	cfEdgeIPFails.markReachable(ipStr)
-	recordAnyCFTCPWin()
 	if p := ipPrefix16Key(ipStr); p != "" {
 		cfPrefixHitsMu.Lock()
 		delete(cfPrefixFailStrikes, p)
@@ -863,7 +852,6 @@ func clearCFEdgeHealth() {
 	cfPrefixHitsMu.Lock()
 	clear(cfPrefixFailStrikes)
 	cfPrefixHitsMu.Unlock()
-	lastAnyCFTCPWin.Store(0)
 }
 
 // orderCFEdgeIPs partitions IPs into healthy (/32 + /16), prefix-degraded (/16),
@@ -1174,15 +1162,33 @@ const (
 
 var domainLastPoP sync.Map // map[string]string: domain -> CF PoP telemetry code
 
+// stripKWSSubdomain extracts "<rest>" when host starts with "kws<digits>[-<digits>].<rest>".
+func stripKWSSubdomain(h string) (string, bool) {
+	if !strings.HasPrefix(h, "kws") {
+		return "", false
+	}
+	dot := strings.IndexByte(h, '.')
+	if dot <= 3 || dot+1 >= len(h) {
+		return "", false
+	}
+	sub := h[3:dot]
+	if dash := strings.IndexByte(sub, '-'); dash >= 0 {
+		if !isASCIIDigits(sub[:dash]) || !isASCIIDigits(sub[dash+1:]) {
+			return "", false
+		}
+	} else if !isASCIIDigits(sub) {
+		return "", false
+	}
+	return h[dot+1:], true
+}
+
 func extractBaseDomain(host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if host == "" {
 		return ""
 	}
-	if strings.HasPrefix(host, "kws") {
-		if idx := strings.IndexByte(host, '.'); idx > 0 && idx+1 < len(host) {
-			return host[idx+1:]
-		}
+	if base, ok := stripKWSSubdomain(host); ok {
+		return base
 	}
 	return host
 }
@@ -1313,12 +1319,7 @@ func noteDomainFailure(host string) {
 	noteDomainFailureForScope(host, false)
 }
 
-func domainHealthRankForScope(domain string, isMedia bool, now time.Time) (tier int, ewmaRTT time.Duration) {
-	domain = extractBaseDomain(domain)
-	domainHealthMu.RLock()
-	entry, ok := domainHealth[domain]
-	domainHealthMu.RUnlock()
-
+func computeDomainRank(entry domainHealthEntry, ok bool, isMedia bool, now time.Time) (tier int, ewmaRTT time.Duration) {
 	failStreak := 0
 	var lastWin time.Time
 	if ok {
@@ -1337,6 +1338,14 @@ func domainHealthRankForScope(domain string, isMedia bool, now time.Time) (tier 
 		return 0, ewmaRTT
 	}
 	return 1, ewmaRTT
+}
+
+func domainHealthRankForScope(domain string, isMedia bool, now time.Time) (tier int, ewmaRTT time.Duration) {
+	domain = extractBaseDomain(domain)
+	domainHealthMu.RLock()
+	entry, ok := domainHealth[domain]
+	domainHealthMu.RUnlock()
+	return computeDomainRank(entry, ok, isMedia, now)
 }
 
 func domainIsDegradedForScope(domain string, isMedia bool) bool {
@@ -1405,21 +1414,49 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 		start = 0
 	}
 	now := time.Now()
+	n := len(domains)
 	hosts := make([]string, 0, max)
-	seen := map[string]bool{}
+	seen := make(map[string]bool, n)
 
-	// If a preferred affinity domain exists in the active domain pool for this DC,
-	// try it first when healthy in this scope.
-	if pref := getDCDomainAffinity(dc); pref != "" {
-		for _, d := range domains {
-			if d == pref {
-				tier, _ := domainHealthRankForScope(pref, isMedia, now)
-				host := frontHost(dc, pref)
-				if tier <= 1 && !routeCoolingDown(host) {
-					hosts = append(hosts, host)
-					seen[pref] = true
+	candHosts := make([]string, n)
+	cooling := make([]bool, n)
+	tiers := make([]int, n)
+	rtts := make([]time.Duration, n)
+
+	for i, d := range domains {
+		candHosts[i] = frontHost(dc, d)
+	}
+
+	// Batch both state snapshots under a single RLock each instead of 2*N locking roundtrips.
+	routeHealthMu.RLock()
+	for i, h := range candHosts {
+		if st, ok := routeHealth[h]; ok && now.Before(st.until) {
+			cooling[i] = true
+		}
+	}
+	routeHealthMu.RUnlock()
+
+	domainHealthMu.RLock()
+	for i, d := range domains {
+		base := extractBaseDomain(d)
+		entry, ok := domainHealth[base]
+		tiers[i], rtts[i] = computeDomainRank(entry, ok, isMedia, now)
+	}
+	domainHealthMu.RUnlock()
+
+	balance := cfBalanceCached()
+	// If a preferred affinity domain exists in the active domain pool for this DC
+	// and cf_balance is disabled, try it first when healthy in this scope.
+	if !balance {
+		if pref := getDCDomainAffinity(dc); pref != "" {
+			for i, d := range domains {
+				if d == pref {
+					if tiers[i] <= 1 && !cooling[i] {
+						hosts = append(hosts, candHosts[i])
+						seen[pref] = true
+					}
+					break
 				}
-				break
 			}
 		}
 	}
@@ -1433,20 +1470,20 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 	var tierB []string
 	var tierC []string
 
-	for i := 0; i < len(domains); i++ {
-		domain := domains[(start+i)%len(domains)]
+	for i := 0; i < n; i++ {
+		idx := (start + i) % n
+		domain := domains[idx]
 		if seen[domain] {
 			continue
 		}
 		seen[domain] = true
-		host := frontHost(dc, domain)
-		if routeCoolingDown(host) {
+		if cooling[idx] {
 			continue
 		}
-		tier, rtt := domainHealthRankForScope(domain, isMedia, now)
-		switch tier {
+		host := candHosts[idx]
+		switch tiers[idx] {
 		case 0:
-			tierA = append(tierA, tierAItem{host: host, rtt: rtt, rotIdx: i})
+			tierA = append(tierA, tierAItem{host: host, rtt: rtts[idx], rotIdx: i})
 		case 1:
 			tierB = append(tierB, host)
 		default:
@@ -1467,7 +1504,7 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 			}
 			return tierA[i].rotIdx < tierA[j].rotIdx
 		})
-		if cfBalanceCached() {
+		if balance {
 			rot := start % len(tierA)
 			tierA = append(tierA[rot:], tierA[:rot]...)
 		}
@@ -1514,16 +1551,16 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 	// When every front is parked, still return one candidate preferring lowest
 	// tier and fastest RTT rather than collapsing to direct-only dials.
 	if len(hosts) == 0 {
-		bestHost := frontHost(dc, domains[start%len(domains)])
+		bestHost := candHosts[start%n]
 		bestTier := 3
 		bestRTT := time.Duration(0)
-		for i := 0; i < len(domains); i++ {
-			d := domains[(start+i)%len(domains)]
-			tier, rtt := domainHealthRankForScope(d, isMedia, now)
+		for i := 0; i < n; i++ {
+			idx := (start + i) % n
+			tier, rtt := tiers[idx], rtts[idx]
 			if tier < bestTier || (tier == bestTier && rtt > 0 && (bestRTT == 0 || rtt < bestRTT)) {
 				bestTier = tier
 				bestRTT = rtt
-				bestHost = frontHost(dc, d)
+				bestHost = candHosts[idx]
 			}
 		}
 		hosts = append(hosts, bestHost)

@@ -244,6 +244,30 @@ func (w *watchedClientConn) Close() error {
 	return w.closeErr
 }
 
+func resolveInitDCTarget(init []byte, dstIP netip.Addr, forceTest bool) (dc int, isMedia, isTestDC, parsed, ignoredKnown bool) {
+	dc, isMedia, parsed = parseMTProtoDC(init)
+	explicitTest := dc >= 10000
+	if explicitTest {
+		dc -= 10000
+	}
+	// testDCRouting scopes the WebUI force_test_dc toggle to DCs that actually
+	// define a test endpoint (DC1-DC3). DC4/DC5 have none: marking them "test"
+	// removed every Cloudflare front and left zero routes (28.10 incident).
+	isTestDC = testDCRouting(dc, forceTest, explicitTest)
+	if parsed {
+		// If the destination IP is an authoritative known Telegram endpoint,
+		// check if parsed DC contradicts it. In direct MTProto connections,
+		// bytes 60..62 of init are random CTR keystream padding. If random
+		// bytes happen to form a valid DC tag that differs from the target IP's
+		// DC, it is random keystream noise and MUST NOT be trusted.
+		if dcInitContradictsKnownIP(dstIP.String(), dc) {
+			ignoredKnown = true
+			parsed = false
+		}
+	}
+	return dc, isMedia, isTestDC, parsed, ignoredKnown
+}
+
 func serveConn(c net.Conn, orig netip.AddrPort) {
 	id := atomic.AddInt64(&connSeq, 1)
 	atomic.AddInt64(&active, 1)
@@ -268,24 +292,9 @@ func serveConn(c net.Conn, orig netip.AddrPort) {
 		}
 		return
 	}
-	dc, isMedia, parsed := parseMTProtoDC(init)
-	// testDCRouting scopes the WebUI force_test_dc toggle to DCs that actually
-	// define a test endpoint (DC1-DC3). DC4/DC5 have none: marking them "test"
-	// removed every Cloudflare front and left zero routes (28.10 incident).
-	isTestDC := testDCRouting(dc, forceTestDCCached(), dc >= 10000)
-	if dc >= 10000 {
-		dc -= 10000
-	}
-	if parsed {
-		// If the destination IP is an authoritative known Telegram endpoint,
-		// check if parsed DC contradicts it. In direct MTProto connections,
-		// bytes 60..62 of init are random CTR keystream padding. If random
-		// bytes happen to form a valid DC tag that differs from the target IP's
-		// DC, it is random keystream noise and MUST NOT be trusted.
-		if dcInitContradictsKnownIP(orig.Addr().String(), dc) {
-			logf("conn #%d %s: ignoring random CTR noise in init (parsed DC%d, known DC%d)", id, orig, dc, knownDCMap[orig.Addr().String()])
-			parsed = false
-		}
+	dc, isMedia, isTestDC, parsed, ignoredKnown := resolveInitDCTarget(init, orig.Addr(), forceTestDCCached())
+	if ignoredKnown {
+		logf("conn #%d %s: ignoring random CTR noise in init (parsed DC%d, known DC%d)", id, orig, dc, knownDCMap[orig.Addr().String()])
 	}
 	if parsed {
 		if !isTestDC {
@@ -584,7 +593,10 @@ func pipeTCPToTCP(c, remote net.Conn, id int64, dc int, onFinish func(up, down i
 	// an abrupt close. Peers without half-close support fall back to a full
 	// close, and so does a hard error -- those kill the session either way.
 	halfClose := func(dst net.Conn) {
-		if tc, ok := dst.(*net.TCPConn); ok && tc.CloseWrite() == nil {
+		type closeWriter interface {
+			CloseWrite() error
+		}
+		if cw, ok := dst.(closeWriter); ok && cw.CloseWrite() == nil {
 			return
 		}
 		closeBoth()
@@ -770,23 +782,32 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 		closeBoth()
 	})
 
-	var lastUp atomic.Int64
-	var secondUp atomic.Int64
-	var upWrites atomic.Int64
-	var upSinceDown atomic.Int64
-	var lastDown atomic.Int64
-	var stallReported atomic.Bool
+	var (
+		upStateMu          sync.Mutex
+		upSinceDownBytes   int64
+		upWriteCount       int64
+		lastUpNs           int64
+		secondUpNs         int64
+		lastDownNs         atomic.Int64
+		stallReported      atomic.Bool
+		earlyCloseReported atomic.Bool
+	)
 
 	var mediaPendingSince atomic.Int64
 	var mediaPendingUp atomic.Int64
 	var mediaPendingDown atomic.Int64
 
 	startNano := time.Now().UnixNano()
-	lastDown.Store(startNano)
+	lastDownNs.Store(startNano)
+
+	reportEarlyClose := func(key, host string, err error, age time.Duration, up, down int64) {
+		if !earlyCloseReported.Swap(true) {
+			noteEarlyRemoteClose(key, host, err, age, up, down)
+		}
+	}
 
 	noteUp := func(n int) {
 		now := time.Now().UnixNano()
-		lastUp.Store(now)
 		if isMedia {
 			// Start the stall clock only once cumulative pending upload reaches
 			// mediaMinPendingUp; small keep-alives/ACKs must not pre-age the window.
@@ -794,19 +815,26 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 				mediaPendingSince.CompareAndSwap(0, now)
 			}
 		}
-		if upSinceDown.Add(int64(n)) == int64(n) {
-			upWrites.Store(0)
+		upStateMu.Lock()
+		lastUpNs = now
+		if upSinceDownBytes == 0 {
+			upWriteCount = 0
 		}
-		if upWrites.Load() == 1 {
-			secondUp.Store(now)
+		upSinceDownBytes += int64(n)
+		if upWriteCount == 1 {
+			secondUpNs = now
 		}
-		upWrites.Add(1)
+		upWriteCount++
+		upStateMu.Unlock()
 	}
 
 	noteDown := func() {
-		lastDown.Store(time.Now().UnixNano())
-		upSinceDown.Store(0)
-		upWrites.Store(0)
+		now := time.Now().UnixNano()
+		lastDownNs.Store(now)
+		upStateMu.Lock()
+		upSinceDownBytes = 0
+		upWriteCount = 0
+		upStateMu.Unlock()
 		// Any server frame while no >=1KB media burst is pending confirms the socket
 		// is alive and resets small uplink byte accumulation.
 		if isMedia && mediaPendingSince.Load() == 0 {
@@ -819,28 +847,37 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 	answerDue := getRelayAnswerDue()
 	gaveUpWithin := getRelayGaveUpWithin()
 
+	pendingUpSnapshot := func() (bytes, writes, lastUp, secondUp int64) {
+		upStateMu.Lock()
+		bytes, writes, lastUp, secondUp = upSinceDownBytes, upWriteCount, lastUpNs, secondUpNs
+		upStateMu.Unlock()
+		return
+	}
+
 	stalled := func() bool {
 		if ws == nil || !ws.isWorker || isMedia {
 			return false
 		}
-		if upSinceDown.Load() == 0 || upWrites.Load() < 2 {
+		bytes, writes, lastUp, secondUp := pendingUpSnapshot()
+		if bytes == 0 || writes < 2 {
 			return false
 		}
 		now := time.Now()
-		return now.Sub(time.Unix(0, secondUp.Load())) >= stallClose &&
-			now.Sub(time.Unix(0, lastUp.Load())) >= answerDue
+		return now.Sub(time.Unix(0, secondUp)) >= stallClose &&
+			now.Sub(time.Unix(0, lastUp)) >= answerDue
 	}
 
 	gaveUp := func() bool {
 		if ws == nil || !ws.isWorker || isMedia {
 			return false
 		}
-		if upSinceDown.Load() == 0 {
+		bytes, _, lastUp, _ := pendingUpSnapshot()
+		if bytes == 0 {
 			return false
 		}
 		now := time.Now()
-		return now.Sub(time.Unix(0, lastDown.Load())) >= stallClose &&
-			now.Sub(time.Unix(0, lastUp.Load())) <= gaveUpWithin
+		return now.Sub(time.Unix(0, lastDownNs.Load())) >= stallClose &&
+			now.Sub(time.Unix(0, lastUp)) <= gaveUpWithin
 	}
 
 	reportStall := func() {
@@ -869,8 +906,9 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 						return
 					case <-ticker.C:
 						if stalled() {
+							bytes, _, _, _ := pendingUpSnapshot()
 							logf("conn #%d DC%d: %s silent for >%v with %d B awaiting answer; cutting stalled relay",
-								id, dc, ws.host, stallClose, upSinceDown.Load())
+								id, dc, ws.host, stallClose, bytes)
 							reportStall()
 							closeBoth()
 							return
@@ -894,9 +932,8 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 					case <-stopIdle:
 						return
 					case <-ticker.C:
-						pending := upSinceDown.Load()
-						sentAt := lastUp.Load()
-						if pending > 0 && sentAt > 0 && time.Since(time.Unix(0, sentAt)) >= frontDur && upSinceDown.Load() > 0 {
+						pending, _, sentAt, _ := pendingUpSnapshot()
+						if pending > 0 && sentAt > 0 && time.Since(time.Unix(0, sentAt)) >= frontDur {
 							host := ""
 							if ws != nil {
 								host = ws.host
@@ -967,10 +1004,11 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 			logf("conn #%d DC%d client->WSS error: %T: %v (up=%d down=%d)", id, dc, err, err, atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
 		}
 		relayClosedFirst := closeStarted.Load()
+		pendingBytes, _, _, _ := pendingUpSnapshot()
 		if gaveUp() {
 			logf("conn #%d DC%d: client gave up waiting for %s after >8s; recording stall", id, dc, ws.host)
 			reportStall()
-		} else if !relayClosedFirst && ws != nil && atomic.LoadInt64(&downBytes) == 0 && upSinceDown.Load() > 0 {
+		} else if !relayClosedFirst && ws != nil && atomic.LoadInt64(&downBytes) == 0 && pendingBytes > 0 {
 			age := time.Since(startedAt)
 			if age >= getSilentClientAbortMinAge() {
 				up := atomic.LoadInt64(&upBytes)
@@ -980,7 +1018,7 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 						reportStall()
 					}
 				} else if ws.host != "" {
-					noteEarlyRemoteClose(routeKey(dc, isMedia), ws.host, io.EOF, age, up, 0)
+					reportEarlyClose(routeKey(dc, isMedia), ws.host, io.EOF, age, up, 0)
 					noteDomainFailureForScope(ws.host, isMedia)
 					evictCFHostCacheEntry(routeKey(dc, isMedia), ws.host)
 				}
@@ -990,14 +1028,18 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 	}()
 	go func() {
 		defer wg.Done()
+		var lastReadDeadline time.Time
 		var lastWriteDeadline time.Time
 		var frontProofRecorded bool
 		for {
-			_ = ws.conn.SetReadDeadline(time.Now().Add(10 * time.Minute))
+			if now := time.Now(); now.Sub(lastReadDeadline) > 30*time.Second {
+				_ = ws.conn.SetReadDeadline(now.Add(10 * time.Minute))
+				lastReadDeadline = now
+			}
 			op, payload, bufPtr, readErr := ws.readFrame()
 			if readErr != nil {
 				if !strings.Contains(readErr.Error(), "use of closed network connection") {
-					noteEarlyRemoteClose(routeKey(dc, isMedia), ws.host, readErr, time.Since(startedAt), atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
+					reportEarlyClose(routeKey(dc, isMedia), ws.host, readErr, time.Since(startedAt), atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
 					logf("conn #%d DC%d WSS->client error: %T: %v (up=%d down=%d)", id, dc, readErr, readErr, atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
 				}
 				releaseFrame(bufPtr)
@@ -1078,8 +1120,9 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 				if down == 0 || (wsCode != 0 && wsCode != 1000 && wsCode != 1001) {
 					logf("conn #%d DC%d WSS closed by %s: %s (age=%s up=%d down=%d)", id, dc, ws.host, detail, age.Round(time.Millisecond), up, down)
 				}
-				noteEarlyRemoteClose(routeKey(dc, isMedia), ws.host, fmt.Errorf("%s", detail), age, up, down)
-				if down == 0 && upSinceDown.Load() > 0 && ws.host != "" {
+				reportEarlyClose(routeKey(dc, isMedia), ws.host, fmt.Errorf("%s", detail), age, up, down)
+				pendingBytes, _, _, _ := pendingUpSnapshot()
+				if down == 0 && pendingBytes > 0 && ws.host != "" {
 					if ws.isWorker {
 						reportStall()
 					} else {
@@ -1249,16 +1292,18 @@ func (w *wsConn) writeFrame(op byte, p []byte) error {
 	}
 	mask := hBuf[hLen : hLen+4]
 	hLen += 4
-	header := hBuf[:hLen]
 
-	var payload []byte
+	var frame []byte
 	var bufPtr *[]byte
+	totalLen := hLen + n
 	if n <= 64*1024 {
 		bufPtr = frameBufPool.Get().(*[]byte)
-		payload = (*bufPtr)[:n]
+		frame = (*bufPtr)[:totalLen]
 	} else {
-		payload = make([]byte, n)
+		frame = make([]byte, totalLen)
 	}
+	copy(frame[:hLen], hBuf[:hLen])
+	payload := frame[hLen:totalLen]
 
 	var m8 [8]byte
 	m8[0], m8[1], m8[2], m8[3] = mask[0], mask[1], mask[2], mask[3]
@@ -1280,10 +1325,7 @@ func (w *wsConn) writeFrame(op byte, p []byte) error {
 		writeTimeout = 60 * time.Second
 	}
 	_ = w.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-	err := writeFull(w.conn, header)
-	if err == nil {
-		err = writeFull(w.conn, payload)
-	}
+	err := writeFull(w.conn, frame)
 	_ = w.conn.SetWriteDeadline(time.Time{})
 
 	if bufPtr != nil {
