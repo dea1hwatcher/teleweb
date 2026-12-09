@@ -360,15 +360,15 @@ func TestV6FiltersAndInterceptDecision(t *testing.T) {
 
 	telegram := netip.MustParseAddr("2001:b28:f23d:f001::a").As16()
 	other := netip.MustParseAddr("2606:4700::1111").As16()
-	if !v6InterceptTarget(telegram, 49152) {
+	if !v6InterceptTarget(telegram, 49152, 443) {
 		t.Error("a Telegram IPv6 destination was not taken into the tunnel")
 	}
-	if v6InterceptTarget(other, 49152) {
+	if v6InterceptTarget(other, 49152, 443) {
 		t.Error("a non-Telegram IPv6 destination was taken into the tunnel")
 	}
 	selfDialRegister(49222)
 	defer selfDialExpire(49222)
-	if v6InterceptTarget(telegram, 49222) {
+	if v6InterceptTarget(telegram, 49222, 443) {
 		t.Error("the daemon's own dial was taken into the tunnel")
 	}
 }
@@ -654,5 +654,54 @@ func TestRedirectWindows_NonFirstFragmentsDroppedForTelegram(t *testing.T) {
 	copy(v4Frag[16:20], nonTGV4[:])
 	if isNonFirstIPv4FragmentForTelegram(v4Frag) {
 		t.Fatal("non-Telegram IPv4 fragment must not be dropped")
+	}
+}
+
+func TestSelfDialPortTarget_ScopedToDestination(t *testing.T) {
+	dst1 := netip.MustParseAddrPort("149.154.167.50:443")
+	dst2 := netip.MustParseAddrPort("149.154.175.100:443")
+	const port = uint16(54321)
+	selfDialDelete(port)
+	t.Cleanup(func() { selfDialDelete(port) })
+
+	selfDialRegisterTarget(port, dst1, time.Second)
+	if !isSelfDialPortTarget(port, dst1) {
+		t.Fatal("expected registered (port, dst1) to match")
+	}
+	if isSelfDialPortTarget(port, dst2) {
+		t.Fatal("reused ephemeral port targeting a different Telegram IP must not be treated as self-dial")
+	}
+}
+
+func TestNatGetOrCreate_DropsOrphanNonSYN(t *testing.T) {
+	clearNatTable()
+	t.Cleanup(clearNatTable)
+
+	orig4 := netip.MustParseAddrPort("149.154.167.50:443")
+	flow4 := natFlowKey{srcIP: [4]byte{127, 0, 0, 1}, srcPort: 50001}
+	if got := natGetOrCreate(flow4, orig4, false); got != nil {
+		t.Fatalf("orphaned non-SYN IPv4 packet must not allocate NAT slot, got %+v", got)
+	}
+	if e := natGetOrCreate(flow4, orig4, true); e == nil {
+		t.Fatal("expected SYN packet to allocate IPv4 NAT entry")
+	}
+	if got := natGetOrCreate(flow4, orig4, false); got == nil {
+		t.Fatal("expected subsequent non-SYN packet to reuse established IPv4 NAT entry")
+	}
+
+	orig6 := netip.MustParseAddrPort("[2001:67c:4e8::1]:443")
+	flow6 := natFlowKeyV6{srcIP: [16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, srcPort: 50002}
+	if got := natGetOrCreateV6(flow6, orig6, false); got != nil {
+		t.Fatalf("orphaned non-SYN IPv6 packet must not allocate NAT slot, got %+v", got)
+	}
+}
+
+func TestChooseNATPortRangeMulti_RespectsBothV4AndV6(t *testing.T) {
+	lo, hi, err := chooseNATPortRangeMulti([][2]uint32{{49152, 65535}, {40000, 49151}})
+	if err != nil {
+		t.Fatalf("chooseNATPortRangeMulti: %v", err)
+	}
+	if hi >= 40000 || lo < 1024 || hi <= lo {
+		t.Fatalf("chosen NAT range [%d, %d] overlaps IPv6/IPv4 dynamic ports or violates floor", lo, hi)
 	}
 }

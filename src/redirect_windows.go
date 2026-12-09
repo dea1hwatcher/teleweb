@@ -351,10 +351,10 @@ func parseNetshDynamicPortRange(out string) (start, end uint32, ok bool) {
 	return nums[0], last, true
 }
 
-func queryNetshDynamicPortRange() (uint32, uint32, bool) {
+func queryNetshDynamicPortRangeFamily(family string) (uint32, uint32, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "netsh", "int", "ipv4", "show", "dynamicport", "tcp")
+	cmd := exec.CommandContext(ctx, "netsh", "int", family, "show", "dynamicport", "tcp")
 	setCmdNoWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
@@ -363,11 +363,60 @@ func queryNetshDynamicPortRange() (uint32, uint32, bool) {
 	return parseNetshDynamicPortRange(string(out))
 }
 
+func chooseNATPortRangeMulti(ranges [][2]uint32) (uint16, uint16, error) {
+	const minPool = 1024
+	if len(ranges) == 0 {
+		return natPortDefaultFirst, natPortDefaultLast, nil
+	}
+	disjoint := func(first, last uint32) bool {
+		for _, r := range ranges {
+			s, e := r[0], r[1]
+			if e < s {
+				e = s
+			}
+			if !(last < s || first > e) {
+				return false
+			}
+		}
+		return true
+	}
+	if disjoint(natPortDefaultFirst, natPortDefaultLast) {
+		return natPortDefaultFirst, natPortDefaultLast, nil
+	}
+	maxEnd := uint32(0)
+	minStart := uint32(65535)
+	for _, r := range ranges {
+		s, e := r[0], r[1]
+		if e < s {
+			e = s
+		}
+		if e > maxEnd {
+			maxEnd = e
+		}
+		if s < minStart {
+			minStart = s
+		}
+	}
+	if maxEnd+1+minPool <= 65535 && disjoint(maxEnd+1, 65535) {
+		return uint16(maxEnd + 1), 65535, nil
+	}
+	if minStart >= 1024+minPool+1 && disjoint(1024, minStart-1) {
+		return 1024, uint16(minStart - 1), nil
+	}
+	// Try standard gap between v4 and v6 dynamic ranges if separated
+	for _, r := range ranges {
+		if r[1]+1+minPool <= 65535 && disjoint(r[1]+1, r[1]+1+minPool) {
+			return uint16(r[1] + 1), uint16(r[1] + 1 + minPool), nil
+		}
+	}
+	return 0, 0, fmt.Errorf("no NAT port range disjoint from OS dynamic ranges %v", ranges)
+}
+
 func configureNATPortRange() error {
 	const tcpipParams = `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters`
 	dynStart, dynEnd := uint32(49152), uint32(65535)
 	fromNetsh := false
-	if s, e, ok := queryNetshDynamicPortRange(); ok {
+	if s, e, ok := queryNetshDynamicPortRangeFamily("ipv4"); ok {
 		dynStart, dynEnd = s, e
 		fromNetsh = true
 	}
@@ -382,13 +431,19 @@ func configureNATPortRange() error {
 		}
 		_ = k.Close()
 	}
-	var err error
-	natPortFirst, natPortLast, err = chooseNATPortRange(dynStart, dynEnd)
+	ranges := [][2]uint32{{dynStart, dynEnd}}
+	if s6, e6, ok6 := queryNetshDynamicPortRangeFamily("ipv6"); ok6 {
+		ranges = append(ranges, [2]uint32{s6, e6})
+	}
+	first, last, err := chooseNATPortRangeMulti(ranges)
 	if err != nil {
 		return err
 	}
-	natTable.next = natPortFirst
-	logf("redirector: NAT port pool %d-%d (OS dynamic range %d-%d)", natPortFirst, natPortLast, dynStart, dynEnd)
+	natTable.mu.Lock()
+	natPortFirst, natPortLast = first, last
+	natTable.next = first
+	natTable.mu.Unlock()
+	logf("redirector: NAT port pool %d-%d (OS dynamic ranges %v)", first, last, ranges)
 	return nil
 }
 
@@ -422,10 +477,9 @@ func natGetOrCreate(flow natFlowKey, orig netip.AddrPort, isSYN bool) *natEntry 
 	natTable.mu.Lock()
 	defer natTable.mu.Unlock()
 	if !isSYN {
-		if e := natTable.flows[flow]; e != nil {
-			return e
-		}
-	} else if old := natTable.flows[flow]; old != nil {
+		return natTable.flows[flow]
+	}
+	if old := natTable.flows[flow]; old != nil {
 		// New TCP connection initiated with SYN: purge the stale mapping so
 		// this connection receives a fresh local port and does not collide
 		// with a previous socket in TIME_WAIT.
@@ -445,10 +499,9 @@ func natGetOrCreateV6(flow natFlowKeyV6, orig netip.AddrPort, isSYN bool) *natEn
 	natTable.mu.Lock()
 	defer natTable.mu.Unlock()
 	if !isSYN {
-		if e := natTable.flowsV6[flow]; e != nil {
-			return e
-		}
-	} else if old := natTable.flowsV6[flow]; old != nil {
+		return natTable.flowsV6[flow]
+	}
+	if old := natTable.flowsV6[flow]; old != nil {
 		delete(natTable.ports, old.natPort)
 		delete(natTable.flowsV6, flow)
 	}
@@ -458,6 +511,15 @@ func natGetOrCreateV6(flow natFlowKeyV6, orig netip.AddrPort, isSYN bool) *natEn
 	}
 	natTable.flowsV6[flow] = e
 	return e
+}
+
+func clearNatTable() {
+	natTable.mu.Lock()
+	clear(natTable.flows)
+	clear(natTable.flowsV6)
+	clear(natTable.ports)
+	natTable.next = natPortFirst
+	natTable.mu.Unlock()
 }
 
 func natReturnEntry(port uint16) *natEntry {
@@ -596,11 +658,12 @@ func buildReturnFilterV6() string {
 // v6InterceptTarget reports whether an outbound IPv6 packet belongs to the
 // tunnel: the daemon's own dials are excluded, and a destination outside
 // Telegram's aggregates is handed straight back to the stack.
-func v6InterceptTarget(dst [16]byte, sport uint16) bool {
-	if isSelfDialPort(sport) {
+func v6InterceptTarget(dst [16]byte, sport, dport uint16) bool {
+	ip := netip.AddrFrom16(dst)
+	if isSelfDialPortTarget(sport, netip.AddrPortFrom(ip, dport)) {
 		return false
 	}
-	return isTelegramEndpointV6(netip.AddrFrom16(dst))
+	return isTelegramEndpointV6(ip)
 }
 
 // ------------------------------ Packet parsing -----------------------------
@@ -801,6 +864,7 @@ func v6FromLoopback(p []byte, meta tcpMetaV6, orig netip.AddrPort, client netip.
 
 type wdRedirector struct {
 	mu           sync.Mutex
+	wg           sync.WaitGroup
 	hOut, hRet   uintptr
 	hOut6, hRet6 uintptr
 	running      atomic.Bool
@@ -822,7 +886,10 @@ func (r *wdRedirector) closeV6Handles() {
 	}
 }
 
-func (r *wdRedirector) stopAll() {
+// signalStop closes all WinDivert handles and the janitor stop channel without
+// waiting on worker goroutines, so failure callbacks inside outLoop/retLoop never
+// deadlock waiting for themselves.
+func (r *wdRedirector) signalStop() {
 	r.running.Store(false)
 	r.runningV6.Store(false)
 	r.mu.Lock()
@@ -839,6 +906,12 @@ func (r *wdRedirector) stopAll() {
 			_, _, _ = wdClose.Call(h)
 		}
 	}
+}
+
+func (r *wdRedirector) stopAll() {
+	r.signalStop()
+	r.wg.Wait()
+	clearNatTable()
 }
 
 var (
@@ -988,6 +1061,7 @@ func startRedirector() error {
 	if err := configureNATPortRange(); err != nil {
 		return err
 	}
+	clearNatTable()
 	if err := ensureBFEService(); err != nil {
 		logf("redirector: Base Filtering Engine (BFE) check: %v", err)
 	}
@@ -1011,9 +1085,19 @@ func startRedirector() error {
 	r := &wdRedirector{hOut: hOut, hRet: hRet, stopJanitor: stopCh}
 	r.running.Store(true)
 	activeRedirector = r
-	go r.outLoop()
-	go r.retLoop()
-	go natJanitor(stopCh)
+	r.wg.Add(3)
+	go func() {
+		defer r.wg.Done()
+		r.outLoop()
+	}()
+	go func() {
+		defer r.wg.Done()
+		r.retLoop()
+	}()
+	go func() {
+		defer r.wg.Done()
+		natJanitor(stopCh)
+	}()
 	logf("redirector: WinDivert active; Telegram TCP -> 127.0.0.1:%d", defaultPort)
 
 	// IPv6 rides on its own pair of handles, so a failure here leaves the IPv4
@@ -1041,8 +1125,15 @@ func startRedirector() error {
 			r.hOut6, r.hRet6 = hOut6, hRet6
 			r.runningV6.Store(true)
 			r.mu.Unlock()
-			go r.out6Loop()
-			go r.ret6Loop()
+			r.wg.Add(2)
+			go func() {
+				defer r.wg.Done()
+				r.out6Loop()
+			}()
+			go func() {
+				defer r.wg.Done()
+				r.ret6Loop()
+			}()
 			logf("redirector: Telegram IPv6 -> [::1]:%d; other IPv6 TCP passes through", defaultPort)
 		}
 	} else {
@@ -1128,6 +1219,9 @@ func (r *wdRedirector) runRecvLoop(label string, handle uintptr, active *atomic.
 			continue
 		}
 		consecErr = 0
+		if n <= 0 || n > len(pkt) {
+			continue
+		}
 		p := pkt[:n]
 		if handlePkt(p, &addr) {
 			_ = wdSendPacket(handle, p, &addr)
@@ -1136,7 +1230,7 @@ func (r *wdRedirector) runRecvLoop(label string, handle uintptr, active *atomic.
 }
 
 func (r *wdRedirector) outLoop() {
-	r.runRecvLoop("outLoop", r.hOut, &r.running, r.stopAll, func(p []byte, addr *wdAddr) bool {
+	r.runRecvLoop("outLoop", r.hOut, &r.running, r.signalStop, func(p []byte, addr *wdAddr) bool {
 		m, ok := parseTCPv4(p)
 		if !ok {
 			if isNonFirstIPv4FragmentForTelegram(p) {
@@ -1144,15 +1238,20 @@ func (r *wdRedirector) outLoop() {
 			}
 			return true
 		}
-		if isSelfDialPort(m.sport) {
+		orig := netip.AddrPortFrom(netip.AddrFrom4(m.dstIP), m.dport)
+		if isSelfDialPortTarget(m.sport, orig) {
 			return true
 		}
 		isSYN := (m.flags & (tcpFlagSYN | tcpFlagACK)) == tcpFlagSYN
 		flow := natFlowKey{srcIP: m.srcIP, srcPort: m.sport, dstIP: m.dstIP, dstPort: m.dport}
 		e := natLookupFlow(flow)
 		if e == nil || isSYN {
-			e = natGetOrCreate(flow, netip.AddrPortFrom(netip.AddrFrom4(m.dstIP), m.dport), isSYN)
+			e = natGetOrCreate(flow, orig, isSYN)
 			if e == nil {
+				if !isSYN {
+					// Orphaned non-SYN segment without an active mapping: drop rather than leaking direct.
+					return false
+				}
 				natTable.mu.RLock()
 				flows := len(natTable.ports)
 				natTable.mu.RUnlock()
@@ -1171,7 +1270,7 @@ func (r *wdRedirector) outLoop() {
 }
 
 func (r *wdRedirector) retLoop() {
-	r.runRecvLoop("retLoop", r.hRet, &r.running, r.stopAll, func(p []byte, addr *wdAddr) bool {
+	r.runRecvLoop("retLoop", r.hRet, &r.running, r.signalStop, func(p []byte, addr *wdAddr) bool {
 		m, ok := parseTCPv4(p)
 		if !ok {
 			return true
@@ -1180,13 +1279,10 @@ func (r *wdRedirector) retLoop() {
 			return true
 		}
 		e := natReturnEntry(m.dport)
-		if e == nil {
+		if e == nil || !e.orig.Addr().Is4() {
 			return true
 		}
 		e.touch(m.flags, time.Now().UnixNano())
-		if !e.orig.Addr().Is4() {
-			return true
-		}
 		o := e.orig.Addr().As4()
 		client := e.clientAddr.As4()
 		copy(p[12:16], o[:])
@@ -1227,7 +1323,7 @@ func processOut6(p []byte) v6Verdict {
 		}
 		return v6PassThrough
 	}
-	if !v6InterceptTarget(m.dstIP, m.sport) {
+	if !v6InterceptTarget(m.dstIP, m.sport, m.dport) {
 		return v6PassThrough
 	}
 	isSYN := (m.flags & (tcpFlagSYN | tcpFlagACK)) == tcpFlagSYN
@@ -1237,6 +1333,9 @@ func processOut6(p []byte) v6Verdict {
 		orig := netip.AddrPortFrom(netip.AddrFrom16(m.dstIP), m.dport)
 		e = natGetOrCreateV6(flow, orig, isSYN)
 		if e == nil {
+			if !isSYN {
+				return v6Drop
+			}
 			natTable.mu.RLock()
 			flows := len(natTable.ports)
 			natTable.mu.RUnlock()
