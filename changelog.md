@@ -1,3 +1,19 @@
+### Изменения в v0.3.0:
+
+- **Исправление загрузки медиа при ответе `-404` (`src/relay_ws.go`, `src/relay_ws_test.go`)**:
+  - Убрано подавление MTProto-ошибки `-404 (KEY_NOT_FOUND)` в `pipeWSTunnel`: ответ `-404` передаётся клиенту (`tgnet` / `tdesktop`), чтобы клиент корректно сбрасывал и пересогласовывал истёкшие временные ключи (`HandshakeTypeMediaTemp` / `HandshakeTypeTemp`) вместо бесконечного цикла повторов с невалидным ключом (при сохранении перехвата `-444 Invalid DC` и ремаппинга `siblingDC`).
+  - Добавлен флаг `sawKeyNotFound`, исключающий ложную пенализацию и cooldown здоровых Cloudflare-фронтов при закрытии сокета вслед за `-404`.
+- **Устойчивость сетевого ядра, DNS/DoH и пула соединений (`src/dial_cf.go`, `src/cf_h2.go`, `src/doh.go`, `src/mtproto.go`, `src/route_health.go`, `src/ws_pool.go`)**:
+  - Добавлена фильтрация bogon DNS-ответов и резервный фоллбэк на Cloudflare Anycast (`cfAnycastFallbackAddrs`), ограничены таймауты и отсечение зависших попыток при DoH-сбоях.
+  - Усилены `dialH2Edge` / `dialH2TLS`, раздельный скоринг доменов (`computeDomainRank`), обработка `extractWinningCFHost`, ротация `WsPool` и проверка `resolveInitDCTarget`.
+- **Надёжность Android-рантайма, файрвола и Windows-редиректора (`src/firewall_iptables.go`, `src/android_apps.go`, `src/service_runtime.go`, `src/config.go`, `src/redirect_windows.go`, `src/sys_windows.go`, `src/desktop.go`)**:
+  - Улучшены контроль правил `PREROUTING`/IPv6 в watchdog, блокировки, проверка границ парсинга AXML и кэширование/предвалидация конфигурации и API.
+  - В Windows-слое `selfDialPorts` привязаны к адресу и порту назначения (`selfDialEntry`), исправлены выбор общего диапазона NAT-портов IPv4/IPv6 (`chooseNATPortRangeMulti`), сброс linger на сокетах, HICON в трее и остановка редиректора.
+- **Android WebUI в стиле Material Design 3 / M3 Expressive (`webroot/`, `tests/webui/test_static.js`)**:
+  - WebUI разделён на модульные CSS/JS-файлы (`webroot/css/*.css`, `webroot/js/*.js`) с адаптивной навигацией (Bottom Navigation / Navigation Rail), M3E-прогресс-барами, корректной историей модальных штор, доступностью (`focus-visible`, `visibility: hidden` для закрытых штор, семантические токены) и статическим тестом `test_static.js`.
+- **Модульная структура ядра и инлайн-сборка CI (`src/*.go`, `.github/workflows/`, `package_zip.py`, `build_all.ps1`)**:
+  - Код и тесты разделены по доменным модулям с изоляцией глобального состояния; сборка бинарников встроена в GitHub Actions, усилены проверки shell/packaging-скриптов.
+
 ### Изменения в v0.2.13:
 
 - **Исправление `tls-evasion` при откате `zone_sni` (`src/tls_evasion.go`, `src/main.go`, `src/main_test.go`)**:
