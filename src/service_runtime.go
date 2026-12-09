@@ -27,10 +27,10 @@ func pidAlive() bool {
 	if _, err := os.Stat("/proc"); err == nil {
 		return processHasArg(p, "serve")
 	}
-	return true
+	return verifyTGWSProcessImage(p)
 }
 
-func ensureServer() error {
+func ensureServerUnlocked() error {
 	if pidAlive() {
 		return nil
 	}
@@ -38,6 +38,7 @@ func ensureServer() error {
 	if e != nil {
 		return e
 	}
+	trimLogFileIfLarge(path("daemon.log"), 128*1024)
 	lf, e := os.OpenFile(path("daemon.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if e != nil {
 		return e
@@ -54,6 +55,10 @@ func ensureServer() error {
 	_ = cmd.Process.Release()
 	_ = lf.Close()
 	return nil
+}
+
+func ensureServer() error {
+	return withRuntimeLock(ensureServerUnlocked)
 }
 
 // procCgroupEntry describes one line from /proc/<pid>/cgroup. On Android,
@@ -214,6 +219,11 @@ func protectTargetAppProcesses() {
 		if e != nil || pid <= 1 {
 			continue
 		}
+		if info, err := de.Info(); err == nil {
+			if uid, ok := fileOwnerUID(info); ok && !uidSet[uid] {
+				continue
+			}
+		}
 		uid, ok := processUID(pid)
 		if !ok || !uidSet[uid] {
 			continue
@@ -310,9 +320,9 @@ func processHasArg(pid int, want string) bool {
 	}
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 	if err != nil {
-		// Platforms without procfs (Windows): fall back to a liveness check so
-		// watchdogAlive/stopWatchdog keep working with just the PID file.
-		return isPidAlive(pid)
+		// Platforms without procfs (Windows): verify image belongs to TeleWEB rather
+		// than accepting any reused OS PID.
+		return isPidAlive(pid) && verifyTGWSProcessImage(pid)
 	}
 	for _, arg := range strings.Split(string(b), "\x00") {
 		if arg == want {
@@ -327,7 +337,7 @@ func watchdogAlive() bool {
 	return pid > 1 && isPidAlive(pid) && processHasArg(pid, "watchdog")
 }
 
-func ensureWatchdog() error {
+func ensureWatchdogUnlocked() error {
 	if watchdogAlive() {
 		return nil
 	}
@@ -335,6 +345,7 @@ func ensureWatchdog() error {
 	if err != nil {
 		return err
 	}
+	trimLogFileIfLarge(path("watchdog.log"), 128*1024)
 	lf, err := os.OpenFile(path("watchdog.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -352,6 +363,10 @@ func ensureWatchdog() error {
 	_ = cmd.Process.Release()
 	_ = lf.Close()
 	return nil
+}
+
+func ensureWatchdog() error {
+	return withRuntimeLock(ensureWatchdogUnlocked)
 }
 
 func stopPID(pid int) {
@@ -376,12 +391,19 @@ func stopPID(pid int) {
 	}
 }
 
-func stopWatchdog() {
+func stopWatchdogUnlocked() {
 	pid := readPIDFile("watchdog.pid")
 	if pid > 1 && pid != os.Getpid() && processHasArg(pid, "watchdog") {
 		stopPID(pid)
 	}
 	_ = os.Remove(path("watchdog.pid"))
+}
+
+func stopWatchdog() {
+	_ = withRuntimeLock(func() error {
+		stopWatchdogUnlocked()
+		return nil
+	})
 }
 
 func daemonHealthy() bool {
@@ -421,12 +443,12 @@ func waitForListener(timeout time.Duration) bool {
 // listener answers, otherwise a slow start blackholes Telegram traffic.
 // Callers that need boot-specific retries or extra error cleanup do it
 // around this helper.
-func startRuntime(timeout time.Duration, retries int) error {
-	if err := ensureServer(); err != nil {
+func startRuntimeUnlocked(timeout time.Duration, retries int) error {
+	if err := ensureServerUnlocked(); err != nil {
 		return err
 	}
 	if !waitForListener(timeout) {
-		stopServer()
+		stopServerUnlocked()
 		return fmt.Errorf("tgws failed to listen on port %d", defaultPort)
 	}
 	var lastErr error
@@ -440,26 +462,36 @@ func startRuntime(timeout time.Duration, retries int) error {
 		}
 	}
 	if lastErr != nil {
-		stopServer()
+		stopServerUnlocked()
 		return lastErr
 	}
 	protectTargetAppProcesses()
-	if err := ensureWatchdog(); err != nil {
+	if err := ensureWatchdogUnlocked(); err != nil {
 		logf("runtime: failed to start watchdog: %v", err)
 	}
 	return nil
+}
+
+func startRuntime(timeout time.Duration, retries int) error {
+	return withRuntimeLock(func() error {
+		return startRuntimeUnlocked(timeout, retries)
+	})
 }
 
 // restoreDaemon replaces a dead or unresponsive daemon and reinstalls the
 // redirect rules: stopServer drops stale rules before the listener is
 // replaced, and rules return only once the new listener is up so traffic is
 // never pointed at a port nobody listens on.
-func restoreDaemon() error {
-	stopServer()
-	if err := startRuntime(4*time.Second, 1); err != nil {
+func restoreDaemonUnlocked() error {
+	stopServerUnlocked()
+	if err := startRuntimeUnlocked(4*time.Second, 1); err != nil {
 		return fmt.Errorf("restore daemon: %w", err)
 	}
 	return nil
+}
+
+func restoreDaemon() error {
+	return withRuntimeLock(restoreDaemonUnlocked)
 }
 
 func watchdog() {
@@ -509,9 +541,9 @@ func watchdog() {
 			lastRulesOK = rulesOK
 		}
 		protectProcess(readPIDFile("tgws.pid"))
-		if ip6RulesInstalled.Load() && !ip6RulesFailed.Load() && !ip6RulesHealthy() {
+		if ip6Installed, ip6Failed := readIPv6RuleState(); ip6Installed && !ip6Failed && !ip6RulesHealthy() {
 			logf("watchdog: ip6tables rules reset or corrupted, scheduling restore")
-			ip6RulesFailed.Store(true)
+			recordIPv6RuleState(false, true)
 			ip6LastRetry.Store(0)
 		}
 		retryFailedIPv6Rules()
@@ -538,16 +570,16 @@ func watchdog() {
 // ensureRuntime is intentionally idempotent so the Android service loop can
 // recover from boot races (Telegram package/iptables not ready yet) without
 // restarting a healthy transport on every pass.
-func ensureRuntime() error {
+func ensureRuntimeUnlocked() error {
 	if !readEnabled() {
-		stopWatchdog()
-		stopServer()
+		stopWatchdogUnlocked()
+		stopServerUnlocked()
 		updateModuleDescription("status: disabled ❌")
 		return nil
 	}
 	if !daemonHealthy() {
 		logf("supervisor: daemon/listener missing, restoring")
-		if err := restoreDaemon(); err != nil {
+		if err := restoreDaemonUnlocked(); err != nil {
 			return err
 		}
 	} else if !rulesHealthy() {
@@ -558,13 +590,17 @@ func ensureRuntime() error {
 	}
 	protectProcess(readPIDFile("tgws.pid"))
 	protectTargetAppProcesses()
-	if err := ensureWatchdog(); err != nil {
+	if err := ensureWatchdogUnlocked(); err != nil {
 		return err
 	}
 	return nil
 }
 
-func stopServer() {
+func ensureRuntime() error {
+	return withRuntimeLock(ensureRuntimeUnlocked)
+}
+
+func stopServerUnlocked() {
 	pid := readPIDFile("tgws.pid")
 	if pid > 1 && pid != os.Getpid() {
 		hasProc := false
@@ -576,8 +612,24 @@ func stopServer() {
 		}
 	}
 	_ = os.Remove(path("tgws.pid"))
+	_ = os.Remove(path("status.json"))
 	cleanupRules()
 	if redirectorSupported() {
 		stopRedirector()
 	}
+}
+
+func stopServer() {
+	_ = withRuntimeLock(func() error {
+		stopServerUnlocked()
+		return nil
+	})
+}
+
+func stopAllRuntime() {
+	_ = withRuntimeLock(func() error {
+		stopWatchdogUnlocked()
+		stopServerUnlocked()
+		return nil
+	})
 }

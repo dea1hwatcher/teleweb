@@ -241,6 +241,42 @@ func setReuseAddr(raw syscall.RawConn) error {
 }
 
 func setDialSockOpts(c syscall.RawConn) error { return setReuseAddr(c) }
+func clearDialLinger(net.Conn)                {}
+
+func osProcessMemoryBytes() (current, peak int64) {
+	// Linux /proc reports resident set size and its high-water mark in kB.
+	// Reading our own status file is cheap and avoids spawning `ps` on Android.
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0, 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		var value int64
+		if strings.HasPrefix(line, "VmRSS:") {
+			if _, err := fmt.Sscanf(strings.TrimPrefix(line, "VmRSS:"), "%d", &value); err == nil {
+				current = value * 1024
+			}
+		} else if strings.HasPrefix(line, "VmHWM:") {
+			if _, err := fmt.Sscanf(strings.TrimPrefix(line, "VmHWM:"), "%d", &value); err == nil {
+				peak = value * 1024
+			}
+		}
+	}
+	return current, peak
+}
+
+func fileOwnerUID(fi os.FileInfo) (int, bool) {
+	if fi == nil {
+		return 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, false
+	}
+	return int(st.Uid), true
+}
+
+func verifyTGWSProcessImage(pid int) bool { return isPidAlive(pid) }
 
 // startConsole has no work to do outside Windows: the CLI already has a
 // terminal, or the process was started without one on purpose.
@@ -250,10 +286,16 @@ func setCmdNoWindow(cmd *exec.Cmd) {}
 
 func resetNetworkStack() error {
 	if isAndroidRuntime() {
-		_ = exec.Command("ndc", "resolver", "flushnet", "wlan0").Run()
+		if err := exec.Command("ndc", "resolver", "flushdefaultif").Run(); err == nil {
+			return nil
+		}
+		return exec.Command("ndc", "resolver", "flushnet", "wlan0").Run()
+	}
+	if err := exec.Command("resolvectl", "flush-caches").Run(); err == nil {
 		return nil
 	}
-	_ = exec.Command("resolvectl", "flush-caches").Run()
-	_ = exec.Command("systemd-resolve", "--flush-caches").Run()
-	return nil
+	if err := exec.Command("systemd-resolve", "--flush-caches").Run(); err == nil {
+		return nil
+	}
+	return errors.New("failed to flush system DNS caches (resolvectl/systemd-resolve unavailable)")
 }

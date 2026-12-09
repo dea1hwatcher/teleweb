@@ -648,3 +648,54 @@ func closeTestLogAndRestoreDir(origDir string) {
 	logMu.Unlock()
 	setBaseDir(origDir)
 }
+
+func TestSetConfig_PreValidatesBeforeMutating(t *testing.T) {
+	origBase := getBaseDir()
+	setBaseDir(t.TempDir())
+	t.Cleanup(func() { closeTestLogAndRestoreDir(origBase) })
+
+	if err := writeCFPriority(true); err != nil {
+		t.Fatal(err)
+	}
+	for _, payload := range []string{
+		`{"cmd":"set","cfPriority":false,"customCFWorker":"bad\nworker.dev"}`,
+		`{"cmd":"set","cfPriority":false,"customCFDomain":"web.telegram.org"}`,
+		`{"cmd":"set","cfPriority":false,"dcOverrides":"9=invalid.dc"}`,
+		`{"cmd":"set","cfPriority":false,"tlsEvasion":"broken-mode"}`,
+	} {
+		out, err := executeAPIJSON([]byte(payload))
+		if err == nil && !strings.Contains(string(out), `"ok":false`) {
+			t.Fatalf("payload %s should fail validation, got out=%s", payload, string(out))
+		}
+		if !readCFPriority() {
+			t.Fatalf("payload %s partially mutated cf_priority despite validation error", payload)
+		}
+	}
+}
+
+func TestStatus_DeadPIDClearsActiveTelemetry(t *testing.T) {
+	origBase := getBaseDir()
+	setBaseDir(t.TempDir())
+	t.Cleanup(func() { closeTestLogAndRestoreDir(origBase) })
+
+	stale := Status{
+		Running:    true,
+		Redirector: true,
+		Active:     7,
+		WS:         4,
+		Uptime:     95,
+		PoolHits:   12,
+	}
+	raw, err := json.Marshal(stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path("status.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := status()
+	if got.Running || got.Redirector || got.Active != 0 || got.WS != 0 || got.Uptime != 0 {
+		t.Fatalf("expected dead daemon status() to zero active/redirector/uptime, got %+v", got)
+	}
+}
