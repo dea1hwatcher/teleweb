@@ -93,10 +93,30 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
     }
     $tgz = "$($dir.FullName).tar.gz"
     if (Test-Path $tgz) { Remove-Item $tgz -Force }
-    if ($hasTar) {
-        & $tarExe -czf $tgz -C $DistDir $dir.Name
-    } else {
-        Write-Warning "tar not found; skipping $($dir.Name).tar.gz"
+    $packedTgzWithPy = $false
+    if ($pyCmd) {
+        $pyTarScript = @'
+import os, sys, tarfile
+src, out, root_name = sys.argv[1], sys.argv[2], sys.argv[3]
+with tarfile.open(out, "w:gz") as tf:
+    for root, _, files in os.walk(src):
+        for fname in sorted(files):
+            full = os.path.join(root, fname)
+            rel = os.path.relpath(full, src).replace(os.sep, "/")
+            ti = tf.gettarinfo(full, arcname=f"{root_name}/{rel}")
+            ti.mode = 0o755 if (rel.endswith(".sh") or fname == "tgws") else 0o644
+            with open(full, "rb") as fp:
+                tf.addfile(ti, fp)
+'@
+        $pyTarScript | & $pyCmd.Source - $dir.FullName $tgz $dir.Name
+        if ($LASTEXITCODE -eq 0) { $packedTgzWithPy = $true }
+    }
+    if (-not $packedTgzWithPy) {
+        if ($hasTar) {
+            & $tarExe -czf $tgz -C $DistDir $dir.Name
+        } else {
+            Write-Warning "tar not found; skipping $($dir.Name).tar.gz"
+        }
     }
     Write-Host "packed $($dir.Name)" -ForegroundColor Green
 }
