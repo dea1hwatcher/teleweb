@@ -53,6 +53,10 @@ func originalDestination(c net.Conn) (netip.AddrPort, error) {
 
 func setReuseAddr(raw syscall.RawConn) error  { return nil }
 func setDialSockOpts(c syscall.RawConn) error { return nil }
+func clearDialLinger(net.Conn)                {}
+func osProcessMemoryBytes() (int64, int64)    { return 0, 0 }
+func fileOwnerUID(os.FileInfo) (int, bool)    { return 0, false }
+func verifyTGWSProcessImage(pid int) bool     { return isPidAlive(pid) }
 
 // startConsole has no work to do outside Windows: the CLI already has a
 // terminal, or the process was started without one on purpose.

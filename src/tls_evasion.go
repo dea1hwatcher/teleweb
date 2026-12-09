@@ -144,9 +144,7 @@ func clearTLSEvasionState() {
 	tlsEvasionMu.Lock()
 	clear(tlsEvasionHosts)
 	tlsEvasionMu.Unlock()
-	cfgFileCache.mu.Lock()
-	delete(cfgFileCache.entries, "tls_evasion")
-	cfgFileCache.mu.Unlock()
+	invalidateCfgFileCache("tls_evasion")
 }
 
 func tlsEvasionHostKey(host string, honorFrontingSNI bool) string {
@@ -263,7 +261,8 @@ func escalateTLSEvasion(host string, kind tlsFailureKind) (tlsEvasionProfile, bo
 	if kind != tlsFailReset && kind != tlsFailTimeout {
 		return tlsSplitNone, false
 	}
-	if tlsEvasionModeCached() == tlsEvasionModeOff {
+	mode := tlsEvasionModeCached()
+	if mode == tlsEvasionModeOff {
 		return tlsSplitNone, false
 	}
 	key := strings.ToLower(strings.TrimSpace(host))
@@ -273,7 +272,7 @@ func escalateTLSEvasion(host string, kind tlsFailureKind) (tlsEvasionProfile, bo
 
 	now := time.Now()
 	floor := tlsSplitNone
-	switch tlsEvasionModeCached() {
+	switch mode {
 	case tlsEvasionModeSplit:
 		floor = tlsSplitMidSNI
 	case tlsEvasionModeAggressive:

@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/binary"
 	"net"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -68,5 +69,40 @@ func TestSetDialSockOptsSetsLinger(t *testing.T) {
 	onoff, linger := lingerOf(t, raw)
 	if onoff != 1 || linger != 0 {
 		t.Fatalf("SO_LINGER = {onoff:%d, linger:%d}, want {1, 0}: aborted dials would retransmit SYNs", onoff, linger)
+	}
+}
+
+func TestClearDialLinger_ResetsLinger(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		c, _ := ln.Accept()
+		if c != nil {
+			_ = c.Close()
+		}
+	}()
+
+	d := net.Dialer{
+		Control: func(network, address string, c syscall.RawConn) error {
+			return setDialSockOpts(c)
+		},
+	}
+	conn, err := d.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	clearDialLinger(conn)
+	tc := conn.(*net.TCPConn)
+	raw, err := tc.SyscallConn()
+	if err != nil {
+		t.Fatalf("SyscallConn: %v", err)
+	}
+	if onoff, _ := lingerOf(t, raw); onoff != 0 {
+		t.Fatalf("expected clearDialLinger to reset SO_LINGER onoff=0, got %d", onoff)
 	}
 }

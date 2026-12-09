@@ -596,11 +596,20 @@ type mtprotoPacketFramer struct {
 }
 
 func newMTProtoPacketFramer(initial []byte) (*mtprotoPacketFramer, error) {
+	return newMTProtoPacketFramerWithRaw(initial, true)
+}
+
+func newMTProtoPacketFramerWithRaw(initial []byte, trackRaw bool) (*mtprotoPacketFramer, error) {
 	proto, _, stream, err := decryptMTProtoInit(initial)
 	if err != nil {
 		return nil, err
 	}
-	rawBuf := make([]byte, 0, 64*1024)
+	var rawBuf []byte
+	var initCopy []byte
+	if trackRaw {
+		rawBuf = make([]byte, 0, 64*1024)
+		initCopy = append([]byte(nil), initial...)
+	}
 	plainBuf := make([]byte, 0, 64*1024)
 	return &mtprotoPacketFramer{
 		proto:        proto,
@@ -609,7 +618,7 @@ func newMTProtoPacketFramer(initial []byte) (*mtprotoPacketFramer, error) {
 		plain:        plainBuf,
 		rawStorage:   rawBuf,
 		plainStorage: plainBuf,
-		initial:      append([]byte(nil), initial...),
+		initial:      initCopy,
 	}, nil
 }
 
@@ -691,7 +700,9 @@ func shrinkSliceWithBacking(s, backing []byte) []byte {
 }
 
 func (f *mtprotoPacketFramer) shrinkBuffers() {
-	f.raw = shrinkSliceWithBacking(f.raw, f.rawStorage)
+	if f.rawStorage != nil {
+		f.raw = shrinkSliceWithBacking(f.raw, f.rawStorage)
+	}
 	f.plain = shrinkSliceWithBacking(f.plain, f.plainStorage)
 }
 

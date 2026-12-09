@@ -627,7 +627,7 @@ func TestPipeWSTunnelRoundTrip(t *testing.T) {
 		_ = serverWS.writeFrame(8, nil)
 	}()
 
-	ws, err := websocketUpgradePath(serverConn, "fake-relay.test", "/apiws")
+	ws, _, err := websocketUpgradePathWithReader(serverConn, bufio.NewReader(serverConn), "fake-relay.test", "/apiws", false)
 	if err != nil {
 		t.Fatalf("upgrade failed: %v", err)
 	}

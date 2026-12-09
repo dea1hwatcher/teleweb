@@ -35,7 +35,11 @@ func writeEnabled(v bool) error {
 var cfgFileCache = struct {
 	mu      sync.Mutex
 	entries map[string]cfgFileEntry
-}{entries: map[string]cfgFileEntry{}}
+	gens    map[string]uint64
+}{
+	entries: map[string]cfgFileEntry{},
+	gens:    map[string]uint64{},
+}
 
 type cfgFileEntry struct {
 	sig   uint64
@@ -53,6 +57,7 @@ func cfgFileSig(name string) uint64 {
 func cachedFileRead(name string, load func() any) any {
 	sig := cfgFileSig(name)
 	cfgFileCache.mu.Lock()
+	genBefore := cfgFileCache.gens[name]
 	if e, ok := cfgFileCache.entries[name]; ok && e.sig == sig {
 		v := e.value
 		cfgFileCache.mu.Unlock()
@@ -64,7 +69,9 @@ func cachedFileRead(name string, load func() any) any {
 
 	newSig := cfgFileSig(name)
 	cfgFileCache.mu.Lock()
-	cfgFileCache.entries[name] = cfgFileEntry{sig: newSig, value: v}
+	if cfgFileCache.gens[name] == genBefore {
+		cfgFileCache.entries[name] = cfgFileEntry{sig: newSig, value: v}
+	}
 	cfgFileCache.mu.Unlock()
 	return v
 }
@@ -142,6 +149,7 @@ func readFlag(name string, defaultValue bool) bool {
 
 func invalidateCfgFileCache(name string) {
 	cfgFileCache.mu.Lock()
+	cfgFileCache.gens[name]++
 	delete(cfgFileCache.entries, name)
 	cfgFileCache.mu.Unlock()
 }
@@ -197,6 +205,7 @@ func writeCustomCFDomain(d string) error {
 	if d == "" {
 		_ = os.Remove(path("custom-cf-domain"))
 		invalidateCfgFileCache("custom-cf-domain")
+		invalidateCfgFileCache("cf-domains")
 		bumpAllDomainRankGens()
 		return nil
 	}
@@ -206,9 +215,64 @@ func writeCustomCFDomain(d string) error {
 	err := os.WriteFile(path("custom-cf-domain"), []byte(d+"\n"), 0600)
 	if err == nil {
 		invalidateCfgFileCache("custom-cf-domain")
+		invalidateCfgFileCache("cf-domains")
 		bumpAllDomainRankGens()
 	}
 	return err
+}
+
+func validateWorkerAddress(raw string) (string, error) {
+	w := normalizeWorkerAddress(raw)
+	if w == "" {
+		return "", nil
+	}
+	for _, r := range w {
+		if r <= ' ' || r == 0x7f || r == '#' || r == '@' {
+			return "", fmt.Errorf("invalid worker address %q: contains forbidden characters", raw)
+		}
+	}
+	host := workerHostOnly(w)
+	if host == "" {
+		return "", fmt.Errorf("invalid worker address %q: empty host", raw)
+	}
+	if strings.Contains(host, ":") {
+		return "", fmt.Errorf("invalid worker host %q: explicit port or ':' not allowed", host)
+	}
+	if host != "localhost" && !domainPattern.MatchString(host) {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.Is4() {
+			return "", fmt.Errorf("invalid worker host %q", host)
+		}
+	}
+	return w, nil
+}
+
+func writeCustomCFWorker(w string) error {
+	ensureDir()
+	prevHost := workerHostOnly(readCustomCFWorker())
+	normalized, err := validateWorkerAddress(w)
+	if err != nil {
+		return err
+	}
+	newHost := workerHostOnly(normalized)
+	if normalized == "" {
+		_ = os.Remove(path("custom-cf-worker"))
+		invalidateCfgFileCache("custom-cf-worker")
+	} else {
+		if err := os.WriteFile(path("custom-cf-worker"), []byte(normalized+"\n"), 0600); err != nil {
+			return err
+		}
+		invalidateCfgFileCache("custom-cf-worker")
+	}
+	if prevHost != "" {
+		clearWorkerCooldown(prevHost)
+	}
+	if newHost != "" && newHost != prevHost {
+		clearWorkerCooldown(newHost)
+	}
+	if globalWsPool != nil {
+		globalWsPool.ResetAllBackoffs()
+	}
+	return nil
 }
 
 func normalizeWorkerAddress(w string) string {
@@ -239,32 +303,6 @@ func workerHostOnly(w string) string {
 	return w
 }
 
-func writeCustomCFWorker(w string) error {
-	ensureDir()
-	prevHost := workerHostOnly(readCustomCFWorker())
-	w = normalizeWorkerAddress(w)
-	newHost := workerHostOnly(w)
-	if prevHost != "" {
-		clearWorkerCooldown(prevHost)
-	}
-	if newHost != "" && newHost != prevHost {
-		clearWorkerCooldown(newHost)
-	}
-	if globalWsPool != nil {
-		globalWsPool.ResetAllBackoffs()
-	}
-	if w == "" {
-		_ = os.Remove(path("custom-cf-worker"))
-		invalidateCfgFileCache("custom-cf-worker")
-		return nil
-	}
-	err := os.WriteFile(path("custom-cf-worker"), []byte(w+"\n"), 0600)
-	if err == nil {
-		invalidateCfgFileCache("custom-cf-worker")
-	}
-	return err
-}
-
 func readForceTestDC() bool { return readFlag("force_test_dc", false) }
 
 func writeForceTestDC(v bool) error { return writeFlag("force_test_dc", v) }
@@ -277,16 +315,19 @@ func readDCOverridesRaw() string {
 	return strings.TrimSpace(string(b))
 }
 
+func splitDCOverridePairs(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r' || r == ' ' || r == '\t' || r == ';'
+	})
+}
+
 func readDCOverrides() map[int]string {
 	raw := readDCOverridesRaw()
 	if raw == "" {
 		return nil
 	}
 	out := make(map[int]string)
-	pairs := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == '\n' || r == '\r' || r == ' ' || r == '\t' || r == ';'
-	})
-	for _, pair := range pairs {
+	for _, pair := range splitDCOverridePairs(raw) {
 		parts := strings.SplitN(pair, ":", 2)
 		if len(parts) != 2 {
 			continue
@@ -304,35 +345,48 @@ func readDCOverrides() map[int]string {
 	return out
 }
 
-func writeDCOverrides(raw string) error {
-	ensureDir()
+func validateDCOverrides(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		_ = os.Remove(path("dc-override"))
-		return nil
+		return "", nil
 	}
-	pairs := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == '\n' || r == '\r' || r == ' ' || r == '\t' || r == ';'
-	})
+	pairs := splitDCOverridePairs(raw)
 	var cleaned []string
 	for _, pair := range pairs {
 		parts := strings.SplitN(pair, ":", 2)
 		if len(parts) != 2 {
-			return fmt.Errorf("invalid DC:IP pair format (%s)", pair)
+			return "", fmt.Errorf("invalid DC:IP pair format (%s)", pair)
 		}
 		dc, err := strconv.Atoi(strings.TrimSpace(parts[0]))
 		if err != nil || dc < 1 || dc > 5 {
-			return fmt.Errorf("invalid DC number (1-5): %s", parts[0])
+			return "", fmt.Errorf("invalid DC number (1-5): %s", parts[0])
 		}
 		ipStr := strings.TrimSpace(parts[1])
 		addr, err := netip.ParseAddr(ipStr)
 		if err != nil || !addr.IsValid() || !addr.Is4() {
-			return fmt.Errorf("invalid IPv4 address for DC%d: %s", dc, ipStr)
+			return "", fmt.Errorf("invalid IPv4 address for DC%d: %s", dc, ipStr)
 		}
 		cleaned = append(cleaned, fmt.Sprintf("%d:%s", dc, addr.String()))
 	}
-	content := strings.Join(cleaned, ", ") + "\n"
-	return os.WriteFile(path("dc-override"), []byte(content), 0600)
+	return strings.Join(cleaned, ", "), nil
+}
+
+func writeDCOverrides(raw string) error {
+	ensureDir()
+	formatted, err := validateDCOverrides(raw)
+	if err != nil {
+		return err
+	}
+	if formatted == "" {
+		_ = os.Remove(path("dc-override"))
+		invalidateCfgFileCache("dc-override")
+		return nil
+	}
+	if err := os.WriteFile(path("dc-override"), []byte(formatted+"\n"), 0600); err != nil {
+		return err
+	}
+	invalidateCfgFileCache("dc-override")
+	return nil
 }
 
 func readDC203DirectTCP() bool { return readFlag("dc203_direct_tcp", true) }
@@ -356,14 +410,6 @@ var publicTunnelWorkers = []string{
 }
 
 var publicWorkerSeq atomic.Uint64
-
-func nextPublicWorker() string {
-	if len(publicTunnelWorkers) == 0 {
-		return ""
-	}
-	idx := int(publicWorkerSeq.Add(1) % uint64(len(publicTunnelWorkers)))
-	return publicTunnelWorkers[idx]
-}
 
 // availablePublicWorkers returns public workers in rotated order while skipping
 // workers currently quarantined by HTTP 429/503 or stall cooldowns.

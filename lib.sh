@@ -24,6 +24,22 @@ log_msg() {
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$lvl] $*" >> "$SUPERVISOR_LOG"
 }
 
+# Run command with optional timeout without falling back to an untimed re-execution on timeout.
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
+is_module_enabled() {
+  [ ! -f "$TELEWEB_DIR/enabled" ] && return 0
+  [ "$(cat "$TELEWEB_DIR/enabled" 2>/dev/null | tr -d '\r\n ')" != "0" ]
+}
+
 # Verify if a given PID matches the expected executable/script
 proc_matches() {
   local p="$1"
@@ -57,14 +73,18 @@ acquire_supervisor_lock() {
     fi
     local lp
     lp="$(cat "$LOCK_DIR/pid" 2>/dev/null | tr -d '\r\n ')"
-    if [ -n "$lp" ] && ! proc_matches "$lp" "service.sh"; then
-      log_msg "WARN" "Удаление устаревшей блокировки супервизора (PID $lp не активен)"
-      rm -rf "$LOCK_DIR"
-    else
+    if [ -n "$lp" ] && proc_matches "$lp" "service.sh"; then
       return 1
     fi
+    if [ -z "$lp" ] && [ "$i" -eq 0 ]; then
+      # Brief pause in case a racing starter just created LOCK_DIR before writing pid
+      i=$((i + 1))
+      sleep 1
+      continue
+    fi
+    log_msg "WARN" "Удаление устаревшей блокировки супервизора (PID=${lp:-empty})"
+    rm -rf "$LOCK_DIR"
     i=$((i + 1))
-    sleep 1
   done
   return 1
 }
@@ -244,7 +264,7 @@ wait_for_boot() {
     if [ -f /data/system/packages.list ]; then
       break
     fi
-    if timeout 2 pm path android >/dev/null 2>&1 || pm path android >/dev/null 2>&1; then
+    if run_with_timeout 2 pm path android >/dev/null 2>&1; then
       break
     fi
     sleep 1
@@ -260,8 +280,8 @@ launch_webui() {
     grep -q "io.github.a13e300.ksuwebui" /data/system/packages.list 2>/dev/null && has_ksuwebui=1
     grep -q "com.dergoogler.mmrl.wx" /data/system/packages.list 2>/dev/null && has_mmrl=1
   else
-    (timeout 2 pm path io.github.a13e300.ksuwebui >/dev/null 2>&1 || pm path io.github.a13e300.ksuwebui >/dev/null 2>&1) && has_ksuwebui=1
-    (timeout 2 pm path com.dergoogler.mmrl.wx >/dev/null 2>&1 || pm path com.dergoogler.mmrl.wx >/dev/null 2>&1) && has_mmrl=1
+    run_with_timeout 2 pm path io.github.a13e300.ksuwebui >/dev/null 2>&1 && has_ksuwebui=1
+    run_with_timeout 2 pm path com.dergoogler.mmrl.wx >/dev/null 2>&1 && has_mmrl=1
   fi
 
   if [ "$has_ksuwebui" = "1" ]; then
@@ -279,7 +299,7 @@ check_latency() {
   local targets="1.1.1.1 cloudflare.com dns.google"
   if [ -s "$TELEWEB_DIR/custom-cf-worker" ]; then
     local w
-    w=$(head -n 1 "$TELEWEB_DIR/custom-cf-worker" 2>/dev/null | tr -d '\r\n ' | sed -e 's|^https\?://||' -e 's|[/?].*||')
+    w=$(head -n 1 "$TELEWEB_DIR/custom-cf-worker" 2>/dev/null | tr -d '\r\n ' | sed -E -e 's|^[a-zA-Z]+://||' -e 's|[/?#].*||' -e 's|:[0-9]+$||')
     [ -n "$w" ] && targets="$w $targets"
   fi
 
@@ -307,14 +327,19 @@ check_latency() {
 # Strips schedcls_tether_* from ingress queues so forwarded hotspot traffic
 # is evaluated by iptables PREROUTING/FORWARD rather than bypassed by BPF.
 bpf_tether_offload_detach() {
-  local tc_bin=""
-  for b in /system/bin/tc /system/xbin/tc /data/adb/ap/bin/tc /data/adb/ksu/bin/tc /data/adb/magisk/busybox; do
+  local tc_bin="" tc_busybox=0
+  for b in /system/bin/tc /system/xbin/tc /data/adb/ap/bin/tc /data/adb/ksu/bin/tc; do
     if [ -x "$b" ]; then
       tc_bin="$b"
       break
     fi
   done
-  [ -z "$tc_bin" ] && command -v tc >/dev/null 2>&1 && tc_bin="tc"
+  if [ -z "$tc_bin" ] && command -v tc >/dev/null 2>&1; then
+    tc_bin="tc"
+  elif [ -z "$tc_bin" ] && [ -x /data/adb/magisk/busybox ] && /data/adb/magisk/busybox tc --help >/dev/null 2>&1; then
+    tc_bin="/data/adb/magisk/busybox"
+    tc_busybox=1
+  fi
 
   if [ "$(settings get global tether_offload_disabled 2>/dev/null)" != "1" ]; then
     settings put global tether_offload_disabled 1 2>/dev/null
@@ -335,14 +360,22 @@ bpf_tether_offload_detach() {
       down) continue ;;
     esac
     local out
-    out="$("$tc_bin" filter show dev "$d" ingress 2>/dev/null)"
+    if [ "$tc_busybox" = "1" ]; then
+      out="$("$tc_bin" tc filter show dev "$d" ingress 2>/dev/null)"
+    else
+      out="$("$tc_bin" filter show dev "$d" ingress 2>/dev/null)"
+    fi
     case "$out" in
       *schedcls_tether_*)
         for spec in $(printf '%s\n' "$out" | awk '/schedcls_tether_/ {
             p = ""; r = ""
             for (i = 1; i < NF; i++) { if ($i == "protocol") p = $(i+1); if ($i == "pref") r = $(i+1) }
             if (p != "" && r != "") print p ":" r }' 2>/dev/null | sort -u); do
-          "$tc_bin" filter del dev "$d" ingress protocol "${spec%%:*}" pref "${spec#*:}" 2>/dev/null
+          if [ "$tc_busybox" = "1" ]; then
+            "$tc_bin" tc filter del dev "$d" ingress protocol "${spec%%:*}" pref "${spec#*:}" 2>/dev/null
+          else
+            "$tc_bin" filter del dev "$d" ingress protocol "${spec%%:*}" pref "${spec#*:}" 2>/dev/null
+          fi
         done
         ;;
     esac
@@ -417,7 +450,7 @@ rotate_log_file() {
   if [ "$sz" -gt 524288 ]; then
     local tmp="$f.tmp.$$"
     if tail -n 1000 "$f" > "$tmp" 2>/dev/null; then
-      : > "$f" 2>/dev/null && cat "$tmp" >> "$f" 2>/dev/null || mv -f "$tmp" "$f" 2>/dev/null
+      cp -f "$tmp" "$f" 2>/dev/null || :
     fi
     rm -f "$tmp" 2>/dev/null
   fi
@@ -476,11 +509,11 @@ mobile_net_renew() {
   local lock="$TELEWEB_DIR/rat.lock"
   mkdir -p "$TELEWEB_DIR" 2>/dev/null
 
-  # Clean stale lock left behind if a previous invocation was killed
+  # Clean stale lock left behind if a previous invocation died or left an empty lock
   if [ -d "$lock" ]; then
     local lpid
     lpid="$(cat "$lock/pid" 2>/dev/null | tr -d '\r\n ')"
-    if [ -n "$lpid" ] && [ ! -d "/proc/$lpid" ]; then
+    if [ -z "$lpid" ] || [ ! -d "/proc/$lpid" ]; then
       rm -rf "$lock" 2>/dev/null || true
     fi
   fi
@@ -490,55 +523,61 @@ mobile_net_renew() {
     return 1
   fi
   echo $$ > "$lock/pid"
-  trap '_teleweb_rat_cleanup' EXIT INT TERM
 
-  # Determine active data sub-id / slot
-  local sub=""
-  sub="$(dumpsys connectivity 2>/dev/null | grep -E "SubscriptionIds: " | head -n 1 | sed -n 's/.*SubscriptionIds: {\([0-9][0-9]*\)}.*/\1/p')"
-  [ -z "$sub" ] && sub="$(settings get global multi_sim_data_call 2>/dev/null)"
-  local sims
-  sims="$(content query --uri content://telephony/siminfo --projection _id:sim_id 2>/dev/null)"
-  local slot=""
-  if [ -n "$sub" ]; then
-    slot="$(echo "$sims" | sed -n "s/.*[ ]_id=$sub, sim_id=\([0-9][0-9]*\).*/\1/p" | head -n 1)"
-  fi
-  if [ -z "$slot" ]; then
-    slot="0"
-  fi
+  # Run inside a subshell so EXIT/INT/TERM trap stays scoped and never overwrites caller traps.
+  (
+    trap '_teleweb_rat_cleanup' EXIT INT TERM
 
-  echo "Определение параметров мобильной сети (SIM slot $slot)..."
-  local orig_types
-  orig_types="$(cmd phone get-allowed-network-types-for-users -s "$slot" 2>/dev/null)"
-  if [ -z "$orig_types" ]; then
-    echo "[!] Не удалось получить текущий профиль сети для SIM $slot."
-    rm -rf "$lock" 2>/dev/null || true
-    trap - EXIT INT TERM
-    return 1
-  fi
+    # Determine active data sub-id / slot
+    local sub=""
+    sub="$(dumpsys connectivity 2>/dev/null | grep -E "SubscriptionIds: " | head -n 1 | sed -n 's/.*SubscriptionIds: {\([0-9][0-9]*\)}.*/\1/p')"
+    if [ -z "$sub" ]; then
+      sub="$(settings get global multi_sim_data_call 2>/dev/null | tr -d '\r\n ')"
+    fi
+    case "$sub" in
+      ""|null|*[!0-9]*) sub="" ;;
+    esac
+    local sims
+    sims="$(content query --uri content://telephony/siminfo --projection _id:sim_id 2>/dev/null)"
+    local slot=""
+    if [ -n "$sub" ]; then
+      slot="$(echo "$sims" | sed -n "s/.*[ ]_id=$sub, sim_id=\([0-9][0-9]*\).*/\1/p" | head -n 1)"
+    fi
+    if [ -z "$slot" ]; then
+      slot="0"
+    fi
 
-  echo "Текущий профиль сети: $orig_types"
-  echo "$slot" > "$rb"
-  echo "$orig_types" >> "$rb"
+    echo "Определение параметров мобильной сети (SIM slot $slot)..."
+    local orig_types
+    orig_types="$(cmd phone get-allowed-network-types-for-users -s "$slot" 2>/dev/null)"
+    if [ -z "$orig_types" ]; then
+      echo "[!] Не удалось получить текущий профиль сети для SIM $slot."
+      exit 1
+    fi
 
-  echo "Временное переключение на 2G/GSM для сброса сотовой сессии..."
-  cmd phone set-allowed-network-types-for-users -s "$slot" 32768 >/dev/null 2>&1 || \
-    cmd phone set-allowed-network-types-for-users -s "$slot" "GSM|GPRS|EDGE" >/dev/null 2>&1
+    echo "Текущий профиль сети: $orig_types"
+    echo "$slot" > "$rb"
+    echo "$orig_types" >> "$rb"
 
-  sleep 3
+    echo "Временное переключение на 2G/GSM для сброса сотовой сессии..."
+    cmd phone set-allowed-network-types-for-users -s "$slot" 32768 >/dev/null 2>&1 || \
+      cmd phone set-allowed-network-types-for-users -s "$slot" "GSM|GPRS|EDGE" >/dev/null 2>&1
 
-  echo "Восстановление исходного скоростного профиля сети (LTE/5G)..."
-  if restore_rat_from_backup; then
-    echo "Профиль сети успешно восстановлен! Новый IP получен от базовой станции."
-    targeted_conntrack_flush
-    rm -rf "$lock" 2>/dev/null || true
-    trap - EXIT INT TERM
-    return 0
-  else
-    echo "[!] Внимание: не удалось автоматически подтвердить возврат профиля сети."
-    rm -rf "$lock" 2>/dev/null || true
-    trap - EXIT INT TERM
-    return 1
-  fi
+    sleep 3
+
+    echo "Восстановление исходного скоростного профиля сети (LTE/5G)..."
+    if restore_rat_from_backup; then
+      echo "Профиль сети успешно восстановлен! Новый IP получен от базовой станции."
+      targeted_conntrack_flush
+      exit 0
+    else
+      echo "[!] Внимание: не удалось автоматически подтвердить возврат профиля сети."
+      exit 1
+    fi
+  )
+  local rc=$?
+  rm -rf "$lock" 2>/dev/null || true
+  return "$rc"
 }
 
 # Android Private DNS (DoT) configuration management

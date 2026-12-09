@@ -87,12 +87,18 @@ function Safe-Copy([string]$src, [string]$dst) {
     Copy-Item $src $dst -Force
 }
 
-# Helper: zip directory with forward slashes
+# Helper: zip directory with forward slashes and UNIX permissions
 function Pack-Zip([string]$sourceDir, [string]$zipFile) {
     if (Test-Path $zipFile) { Remove-Item $zipFile -Force }
-    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
-    if ($pyCmd) {
+    $pyExe = $null
+    if (Test-Path $PythonCmd) {
+        $pyExe = $PythonCmd
+    } else {
+        $c = Get-Command $PythonCmd -ErrorAction SilentlyContinue
+        if (-not $c) { $c = Get-Command python3 -ErrorAction SilentlyContinue }
+        if ($c) { $pyExe = $c.Source }
+    }
+    if ($pyExe) {
         $pyScript = @'
 import os, sys, zipfile
 src, out = sys.argv[1], sys.argv[2]
@@ -109,7 +115,7 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
             with open(full, "rb") as fp:
                 zf.writestr(zi, fp.read())
 '@
-        $pyScript | & $pyCmd.Source - $sourceDir $zipFile
+        $pyScript | & $pyExe - $sourceDir $zipFile
         if ($LASTEXITCODE -eq 0) { return }
     }
     $zipStream = [System.IO.File]::Create($zipFile)
@@ -127,6 +133,39 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
     } finally {
         $archive.Dispose()
         $zipStream.Dispose()
+    }
+}
+
+# Helper: tar.gz directory with explicit POSIX executable modes
+function Pack-TarGz([string]$sourceDir, [string]$tarGzFile, [string]$rootName) {
+    if (Test-Path $tarGzFile) { Remove-Item $tarGzFile -Force }
+    $pyExe = $null
+    if (Test-Path $PythonCmd) {
+        $pyExe = $PythonCmd
+    } else {
+        $c = Get-Command $PythonCmd -ErrorAction SilentlyContinue
+        if (-not $c) { $c = Get-Command python3 -ErrorAction SilentlyContinue }
+        if ($c) { $pyExe = $c.Source }
+    }
+    if ($pyExe) {
+        $pyTarScript = @'
+import os, sys, tarfile
+src, out, root_name = sys.argv[1], sys.argv[2], sys.argv[3]
+with tarfile.open(out, "w:gz") as tf:
+    for root, _, files in os.walk(src):
+        for fname in sorted(files):
+            full = os.path.join(root, fname)
+            rel = os.path.relpath(full, src).replace(os.sep, "/")
+            ti = tf.gettarinfo(full, arcname=f"{root_name}/{rel}")
+            ti.mode = 0o755 if (rel.endswith(".sh") or fname == "tgws") else 0o644
+            with open(full, "rb") as fp:
+                tf.addfile(ti, fp)
+'@
+        $pyTarScript | & $pyExe - $sourceDir $tarGzFile $rootName
+        if ($LASTEXITCODE -eq 0) { return }
+    }
+    if ($hasTar) {
+        & $tarExe -czf $tarGzFile -C $DistDir $rootName
     }
 }
 
@@ -182,8 +221,9 @@ if (-not $SkipAndroid) {
         & $PythonCmd $PackScript --skip-build
         if ($LASTEXITCODE -ne 0) { throw "Failed to package module zip" }
 
-        # Stage archive to $DistDir
-        $expectedZipName = "teleweb-$Version-multiarch.zip"
+        # Stage archive to $DistDir (matching package_zip.py single -multiarch suffix)
+        $verBase = $Version -replace '-multiarch$', ''
+        $expectedZipName = "teleweb-$verBase-multiarch.zip"
         $rootZip = Join-Path $RootDir $expectedZipName
         if (Test-Path $rootZip) {
             Move-Item $rootZip (Join-Path $DistDir $expectedZipName) -Force
@@ -244,11 +284,7 @@ if (-not $SkipDesktop) {
         # Archives
         $zip = "$dir.zip"
         Pack-Zip $dir $zip
-        if ($hasTar) {
-            $tgz = "$dir.tar.gz"
-            if (Test-Path $tgz) { Remove-Item $tgz -Force }
-            & $tarExe -czf $tgz -C $DistDir "teleweb-windows-$arch"
-        }
+        Pack-TarGz $dir "$dir.tar.gz" "teleweb-windows-$arch"
         Write-Host "  [OK] Packed teleweb-windows-$arch (.zip / .tar.gz)" -ForegroundColor Green
     }
 
@@ -285,11 +321,7 @@ if (-not $SkipDesktop) {
         # Archives
         $zip = "$dir.zip"
         Pack-Zip $dir $zip
-        if ($hasTar) {
-            $tgz = "$dir.tar.gz"
-            if (Test-Path $tgz) { Remove-Item $tgz -Force }
-            & $tarExe -czf $tgz -C $DistDir "teleweb-linux-$arch"
-        }
+        Pack-TarGz $dir "$dir.tar.gz" "teleweb-linux-$arch"
         Write-Host "  [OK] Packed teleweb-linux-$arch (.zip / .tar.gz)" -ForegroundColor Green
     }
 }

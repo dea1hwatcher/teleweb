@@ -599,23 +599,30 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 	}
 
 	logf("DC%d media=%t Happy Eyeballs winner: %s", dc, isMedia, winningRoute)
-	if strings.HasPrefix(winningRoute, "cf-") {
-		if start := strings.IndexByte(winningRoute, '('); start != -1 {
-			if end := strings.IndexByte(winningRoute[start:], ')'); end != -1 {
-				h := winningRoute[start+1 : start+end]
-				if !cfBalance && h != "" && !strings.HasPrefix(winningRoute, "cf-worker") {
-					cfHostCache.Store(key, h)
-					saveRouteCache(key, h)
-					parts := strings.SplitN(h, ".", 2)
-					if len(parts) == 2 && parts[1] != "" && (!isMedia || getDCDomainAffinity(dc) == "") {
-						setDCDomainAffinity(dc, parts[1])
-					}
-				}
-			}
+	if h := extractWinningCFHost(winningRoute); h != "" && !cfBalance && !strings.HasPrefix(winningRoute, "cf-worker") {
+		cfHostCache.Store(key, h)
+		saveRouteCache(key, h)
+		if _, domain, ok := strings.Cut(h, "."); ok && domain != "" && (!isMedia || getDCDomainAffinity(dc) == "") {
+			setDCDomainAffinity(dc, domain)
 		}
 	}
 
 	return ws, nil
+}
+
+func extractWinningCFHost(winningRoute string) string {
+	if !strings.HasPrefix(winningRoute, "cf-") {
+		return ""
+	}
+	start := strings.IndexByte(winningRoute, '(')
+	if start == -1 {
+		return ""
+	}
+	end := strings.IndexByte(winningRoute[start:], ')')
+	if end <= 1 {
+		return ""
+	}
+	return winningRoute[start+1 : start+end]
 }
 
 const (
@@ -758,7 +765,7 @@ func isCloudflareAnycastFallbackEligible(host string) bool {
 	if strings.HasSuffix(h, ".workers.dev") || strings.HasSuffix(h, ".pages.dev") {
 		return true
 	}
-	if cw := workerHostOnly(readCustomCFWorker()); cw != "" && strings.EqualFold(cw, h) {
+	if cw := workerHostOnly(customCFWorkerCached()); cw != "" && strings.EqualFold(cw, h) {
 		return true
 	}
 	if cd := customCFDomainCached(); cd != "" && (strings.EqualFold(cd, h) || strings.HasSuffix(h, "."+cd)) {
@@ -899,12 +906,15 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 				return nil, ipStr, ctx.Err()
 			}
 			lastErr = e
+			if !didEscalatedSweep && escalatedDuringPass && i == limit-1 && len(ips) > 1 && remainingDialBudget(ctx) >= 700*time.Millisecond {
+				didEscalatedSweep = true
+				escalatedDuringPass = false
+				limit = len(ips) - 1
+				i = -1
+			}
 			continue
 		}
 		setConnSockOpts(raw)
-		if cfg.trackEdgeIP {
-			recordAnyCFTCPWin()
-		}
 		helloID := utls.HelloChrome_Auto
 		if i%2 == 1 || utlsFirefoxCached() {
 			helloID = utls.HelloFirefox_Auto
@@ -971,7 +981,7 @@ func dialCFHost(ctx context.Context, resolver *net.Resolver, host string) (*wsCo
 }
 
 func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string, isMedia bool) (*wsConn, error) {
-	ips, err := resolveCloudflareIPv4(ctx, resolver, host, 1500*time.Millisecond, 0)
+	ips, err := resolveCloudflareIPv4(ctx, resolver, host, 1500*time.Millisecond, 1500*time.Millisecond)
 	if err != nil {
 		return nil, fmt.Errorf("DNS: %w", err)
 	}
@@ -1008,10 +1018,11 @@ func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string
 	if err != nil {
 		if ctx.Err() == nil && !isLocalNetworkDownError(err) {
 			rej := routeHTTPRejection(strings.ToLower(err.Error()))
-			if rej == routeRejectNone && shouldPenalizeRoute(ctx, err) {
+			penalize := shouldPenalizeRoute(ctx, err)
+			if rej == routeRejectNone && penalize {
 				noteRouteHTTPFailure(host, err)
 			}
-			if rej != routeRejectServer {
+			if rej != routeRejectServer && penalize {
 				noteDomainFailureForScope(host, isMedia)
 			}
 		}
@@ -1027,14 +1038,16 @@ func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string
 }
 
 func configuredFrontingSNI() string {
-	b, err := os.ReadFile(path("fronting-sni"))
-	if err == nil {
-		s := strings.TrimSpace(string(b))
-		if s != "" && !strings.EqualFold(s, "none") && !strings.EqualFold(s, "disable") {
-			return s
+	return cachedFileRead("fronting-sni", func() any {
+		b, err := os.ReadFile(path("fronting-sni"))
+		if err == nil {
+			s := strings.TrimSpace(string(b))
+			if s != "" && !strings.EqualFold(s, "none") && !strings.EqualFold(s, "disable") {
+				return s
+			}
 		}
-	}
-	return ""
+		return ""
+	}).(string)
 }
 
 // shouldSkipTLSVerify keeps certificate verification on for every route whose
@@ -1079,20 +1092,8 @@ func frontApexSNI(host string) string {
 	if !isCFFrontHost(h) {
 		return ""
 	}
-	dot := strings.IndexByte(h, '.')
-	if dot <= 3 || dot+1 >= len(h) {
-		return ""
-	}
-	sub := h[3:dot]
-	if dash := strings.IndexByte(sub, '-'); dash >= 0 {
-		if !isASCIIDigits(sub[:dash]) || !isASCIIDigits(sub[dash+1:]) {
-			return ""
-		}
-	} else if !isASCIIDigits(sub) {
-		return ""
-	}
-	base := h[dot+1:]
-	if !strings.Contains(base, ".") {
+	base, ok := stripKWSSubdomain(h)
+	if !ok || !strings.Contains(base, ".") {
 		return ""
 	}
 	return base
@@ -1377,12 +1378,6 @@ func sanitizeLogLine(s string, maxLen int) string {
 
 const maxFront503KeepAliveRetries = 3
 
-func websocketUpgradePath(conn net.Conn, host string, path string) (*wsConn, error) {
-	r := bufio.NewReaderSize(conn, 32*1024)
-	ws, _, err := websocketUpgradePathWithReader(conn, r, host, path, false)
-	return ws, err
-}
-
 func websocketUpgradePathWithReader(conn net.Conn, r *bufio.Reader, host string, path string, allow503Reuse bool) (*wsConn, bool, error) {
 	if path == "" {
 		path = "/apiws"
@@ -1498,7 +1493,7 @@ func dialCFWorker(ctx context.Context, dc int, dstIP, worker string, isTest bool
 		return nil, fmt.Errorf("worker %s (DC%d) is in rate limit cooldown", host, dc)
 	}
 
-	ips, err := resolveCloudflareIPv4(ctx, nil, host, 1500*time.Millisecond, 0)
+	ips, err := resolveCloudflareIPv4(ctx, nil, host, 1500*time.Millisecond, 1500*time.Millisecond)
 	if err != nil {
 		return nil, fmt.Errorf("worker DNS %s: %w", host, err)
 	}
@@ -1590,12 +1585,9 @@ func runCFTestProbe(rawTarget string) (map[string]any, error) {
 		target = trimHTTPTarget(target)
 	}
 
-	hostPart := target
-	if slash := strings.IndexByte(hostPart, '/'); slash != -1 {
-		hostPart = hostPart[:slash]
-	}
-	if idx := strings.IndexByte(hostPart, '?'); idx != -1 {
-		hostPart = hostPart[:idx]
+	hostPart := workerHostOnly(target)
+	if hostPart == "" {
+		hostPart = target
 	}
 	customWorker := readCustomCFWorker()
 	isWorker := strings.Contains(hostPart, "workers.dev") ||
@@ -1703,7 +1695,7 @@ func runCFTestProbe(rawTarget string) (map[string]any, error) {
 	_ = ws.Close()
 	touchTLSEvasionHost(tlsEvasionHostKey(host, honorFrontingSNI))
 	if isWorker && host != "" {
-		clearWorkerCooldown(host)
+		clearWorkerCooldown(host, 2)
 	}
 
 	return map[string]any{

@@ -74,4 +74,18 @@ for (const m of html.matchAll(/\son(?:click|change|input|keydown)="([^"]+)"/g)) 
   }
 }
 
+// Design & a11y invariants from Step 5 remediation.
+const baseCss = fs.readFileSync(path.join(webroot, "css/base.css"), "utf8");
+const appCss = fs.readFileSync(path.join(webroot, "css/app.css"), "utf8");
+assert(/html,\s*body[\s\S]*?font-size:\s*(?:1[5-9]|[2-9]\d)px/.test(baseCss), "html, body root font-size must be >= 15px");
+assert(!/class="sheet-drag"[^>]*onclick=/.test(html), ".sheet-drag must not bind duplicate onclick alongside pointerdown handler");
+assert(/\.slider\s*:?[\s\S]*?:focus-visible|\.hex:focus-visible/.test(appCss), "custom toggle/hex focus-visible ring must be defined in app.css");
+for (const file of jsMatches) {
+  const rel = file[1];
+  const src = fs.readFileSync(path.join(webroot, rel), "utf8");
+  for (const hex of ["#4caf50", "#ff9800", "#f44336"]) {
+    assert(!src.toLowerCase().includes(hex), `${rel} must use semantic CSS status tokens instead of hardcoded ${hex}`);
+  }
+}
+
 console.log(`OK: verified ${cssMatches.length} CSS files, ${jsMatches.length} JS modules, ${symbols.size} SVG symbols, ${htmlIds.size} DOM ids.`);

@@ -13,25 +13,60 @@ import (
 	"time"
 )
 
-// selfDialPorts tracks ports opened by the daemon towards Telegram so WinDivert
-// avoids capturing self-dials. Ports are kept for grace period to absorb late SYN retransmits.
+// selfDialEntry binds an ephemeral source port opened by the daemon to a
+// specific Telegram destination IP:port (or wildcard when zero for legacy callers)
+// with a short grace TTL to absorb SYN retransmits without exempting reused
+// ephemeral ports dialed by Telegram clients.
+type selfDialEntry struct {
+	dst netip.AddrPort
+	exp time.Time
+}
+
 var (
 	selfDialMu    sync.RWMutex
-	selfDialPorts = map[uint16]time.Time{}
+	selfDialPorts = map[uint16][]selfDialEntry{}
 )
 
-const selfDialGrace = 4 * time.Minute
+const selfDialGrace = 15 * time.Second
 
-func selfDialRegister(port uint16) {
+func normalizeSelfDialDst(dst netip.AddrPort) netip.AddrPort {
+	if !dst.IsValid() {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+}
+
+func selfDialRegisterTarget(port uint16, dst netip.AddrPort, ttl time.Duration) {
+	norm := normalizeSelfDialDst(dst)
+	exp := time.Now().Add(ttl)
 	selfDialMu.Lock()
-	selfDialPorts[port] = time.Now().Add(selfDialGrace)
+	entries := selfDialPorts[port]
+	updated := false
+	for i := range entries {
+		if entries[i].dst == norm {
+			entries[i].exp = exp
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		entries = append(entries, selfDialEntry{dst: norm, exp: exp})
+	}
+	selfDialPorts[port] = entries
 	selfDialMu.Unlock()
 }
 
-// selfDialExpire extends the retention of port for a grace period after close,
-// ensuring delayed SYN retransmits from the kernel are not mistaken for client traffic.
+func selfDialRegister(port uint16) {
+	selfDialRegisterTarget(port, netip.AddrPort{}, selfDialGrace)
+}
+
+// selfDialExpire extends the retention of port for a short grace period after close.
 func selfDialExpire(port uint16) {
 	selfDialRegister(port)
+}
+
+func selfDialExpireTarget(port uint16, dst netip.AddrPort) {
+	selfDialRegisterTarget(port, dst, selfDialGrace)
 }
 
 func selfDialDelete(port uint16) {
@@ -40,11 +75,39 @@ func selfDialDelete(port uint16) {
 	selfDialMu.Unlock()
 }
 
-func isSelfDialPort(port uint16) bool {
+func selfDialDeleteTarget(port uint16, dst netip.AddrPort) {
+	norm := normalizeSelfDialDst(dst)
+	selfDialMu.Lock()
+	entries := selfDialPorts[port]
+	kept := entries[:0]
+	for _, e := range entries {
+		if e.dst != norm {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) == 0 {
+		delete(selfDialPorts, port)
+	} else {
+		selfDialPorts[port] = kept
+	}
+	selfDialMu.Unlock()
+}
+
+func isSelfDialPortTarget(port uint16, dst netip.AddrPort) bool {
+	norm := normalizeSelfDialDst(dst)
+	now := time.Now()
 	selfDialMu.RLock()
-	exp, ok := selfDialPorts[port]
+	entries := selfDialPorts[port]
 	selfDialMu.RUnlock()
-	return ok && time.Now().Before(exp)
+	for _, e := range entries {
+		if !now.Before(e.exp) {
+			continue
+		}
+		if !e.dst.IsValid() || e.dst == norm {
+			return true
+		}
+	}
+	return false
 }
 
 func selfDialJanitor(ctx context.Context) {
@@ -56,9 +119,17 @@ func selfDialJanitor(ctx context.Context) {
 			return
 		case now := <-t.C:
 			selfDialMu.Lock()
-			for p, exp := range selfDialPorts {
-				if now.After(exp) {
+			for p, entries := range selfDialPorts {
+				kept := entries[:0]
+				for _, e := range entries {
+					if !now.After(e.exp) {
+						kept = append(kept, e)
+					}
+				}
+				if len(kept) == 0 {
 					delete(selfDialPorts, p)
+				} else {
+					selfDialPorts[p] = kept
 				}
 			}
 			selfDialMu.Unlock()
@@ -69,10 +140,11 @@ func selfDialJanitor(ctx context.Context) {
 type selfPortConn struct {
 	net.Conn
 	port uint16
+	dst  netip.AddrPort
 }
 
 func (s *selfPortConn) Close() error {
-	selfDialExpire(s.port)
+	selfDialExpireTarget(s.port, s.dst)
 	return s.Conn.Close()
 }
 
@@ -125,7 +197,11 @@ func trackedDial(ctx context.Context, network, addr string, timeout time.Duratio
 				return setDialSockOpts(c)
 			},
 		}
-		return d.DialContext(overall, network, addr)
+		c, err := d.DialContext(overall, network, addr)
+		if err == nil {
+			clearDialLinger(c)
+		}
+		return c, err
 	}
 
 	listenNet := "tcp4"
@@ -140,6 +216,17 @@ func trackedDial(ctx context.Context, network, addr string, timeout time.Duratio
 		listenHost = "[::1]:0"
 	}
 
+	dstAP, parseErr := netip.ParseAddrPort(addr)
+	if parseErr != nil {
+		if h, pStr, splitErr := net.SplitHostPort(addr); splitErr == nil {
+			if ip, ipErr := netip.ParseAddr(strings.Trim(h, "[]")); ipErr == nil {
+				if pNum, pErr := net.LookupPort("tcp", pStr); pErr == nil {
+					dstAP = netip.AddrPortFrom(ip.Unmap(), uint16(pNum))
+				}
+			}
+		}
+	}
+
 	for attempt := 0; attempt < 3; attempt++ {
 		l, err := net.Listen(listenNet, listenHost)
 		if err != nil {
@@ -148,7 +235,7 @@ func trackedDial(ctx context.Context, network, addr string, timeout time.Duratio
 		port := uint16(l.Addr().(*net.TCPAddr).Port)
 		_ = l.Close()
 
-		selfDialRegister(port)
+		selfDialRegisterTarget(port, dstAP, 2*time.Minute)
 		d := net.Dialer{
 			Resolver:  systemDNSResolver(),
 			LocalAddr: &net.TCPAddr{Port: int(port)},
@@ -158,16 +245,17 @@ func trackedDial(ctx context.Context, network, addr string, timeout time.Duratio
 		}
 		c, err := d.DialContext(overall, network, addr)
 		if err == nil {
-			return &selfPortConn{Conn: c, port: port}, nil
+			clearDialLinger(c)
+			return &selfPortConn{Conn: c, port: port, dst: dstAP}, nil
 		}
 		if !isLocalAddrInUse(err) {
-			selfDialExpire(port)
+			selfDialExpireTarget(port, dstAP)
 			// Remote endpoint is unreachable/refused/reset; do not retry.
 			return nil, err
 		}
 		// Another process claimed port between l.Close() and DialContext: never
 		// exempt a third party's socket from WinDivert interception.
-		selfDialDelete(port)
+		selfDialDeleteTarget(port, dstAP)
 		if overall.Err() != nil {
 			return nil, err
 		}
@@ -214,8 +302,7 @@ func cmdRun() {
 		select {
 		case sig := <-ch:
 			logf("run: signal %v received, stopping", sig)
-			stopWatchdog()
-			stopServer()
+			stopAllRuntime()
 			fmt.Println("TeleWEB stopped")
 			return
 		case <-tick.C:
@@ -225,16 +312,14 @@ func cmdRun() {
 			}
 			if !readEnabled() {
 				logf("run: external stop detected (enabled=0), shutting down")
-				stopWatchdog()
-				stopServer()
+				stopAllRuntime()
 				fmt.Println("TeleWEB stopped")
 				return
 			}
 			downTicks++
 			if downTicks >= 3 {
 				logf("run: child server unreachable while enabled=1, exiting with error")
-				stopWatchdog()
-				stopServer()
+				stopAllRuntime()
 				os.Exit(1)
 			}
 		}

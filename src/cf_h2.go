@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/tls"
 	"encoding/binary"
@@ -69,19 +68,20 @@ func getH2Client(host string) *http.Client {
 		}
 	}
 
+	tlsCfg := &tls.Config{
+		ServerName: host,
+		RootCAs:    getSystemRootCAs(),
+		// ServerName always equals the dialed host here (no fronting-SNI
+		// override in the H2 path), so certificate verification stays on.
+		InsecureSkipVerify: false,
+		NextProtos:         []string{"h2", "http/1.1"},
+		CurvePreferences:   []tls.CurveID{tls.X25519, tls.CurveP256},
+	}
 	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialH2Target(ctx, network, addr, host)
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialH2TLS(ctx, network, addr, host, tlsCfg)
 		},
-		TLSClientConfig: &tls.Config{
-			ServerName: host,
-			RootCAs:    getSystemRootCAs(),
-			// ServerName always equals the dialed host here (no fronting-SNI
-			// override in the H2 path), so certificate verification stays on.
-			InsecureSkipVerify: false,
-			NextProtos:         []string{"h2", "http/1.1"},
-			CurvePreferences:   []tls.CurveID{tls.X25519, tls.CurveP256},
-		},
+		TLSClientConfig:     tlsCfg,
 		ForceAttemptHTTP2:   true,
 		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 16,
@@ -99,13 +99,37 @@ func getH2Client(host string) *http.Client {
 }
 
 func dialH2Target(ctx context.Context, network, addr, serverHost string) (net.Conn, error) {
+	return dialH2Edge(ctx, network, addr, serverHost, nil)
+}
+
+func dialH2TLS(ctx context.Context, network, addr, serverHost string, tlsCfg *tls.Config) (net.Conn, error) {
+	return dialH2Edge(ctx, network, addr, serverHost, tlsCfg)
+}
+
+func dialH2Edge(ctx context.Context, network, addr, serverHost string, tlsCfg *tls.Config) (net.Conn, error) {
+	handshake := func(raw net.Conn) (net.Conn, error) {
+		setConnSockOpts(raw)
+		wrapped := wrapStdTLSConn(raw, serverHost)
+		if tlsCfg == nil {
+			return wrapped, nil
+		}
+		tc := tls.Client(wrapped, tlsCfg.Clone())
+		hsCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		defer cancel()
+		if err := tc.HandshakeContext(hsCtx); err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		return tc, nil
+	}
+
 	dialHost, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		conn, dialErr := trackedDial(ctx, network, addr, 5*time.Second)
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		return wrapStdTLSConn(conn, serverHost), nil
+		return handshake(conn)
 	}
 	cleanHost := strings.TrimSuffix(strings.TrimSpace(dialHost), ".")
 	if _, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
@@ -113,7 +137,7 @@ func dialH2Target(ctx context.Context, network, addr, serverHost string) (net.Co
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		return wrapStdTLSConn(conn, serverHost), nil
+		return handshake(conn)
 	}
 	ips, dnsErr := resolveCloudflareIPv4(ctx, nil, cleanHost, 1200*time.Millisecond, 1200*time.Millisecond)
 	ordered := orderCFEdgeIPs(ips)
@@ -128,12 +152,13 @@ func dialH2Target(ctx context.Context, network, addr, serverHost string) (net.Co
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		return wrapStdTLSConn(conn, serverHost), nil
+		return handshake(conn)
 	}
 	if len(ordered) > 4 {
 		ordered = ordered[:4]
 	}
 	var lastErr error
+	hostKey := tlsEvasionHostKey(serverHost, false)
 	for _, ip := range ordered {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -146,8 +171,19 @@ func dialH2Target(ctx context.Context, network, addr, serverHost string) (net.Co
 			cfEdgeIPMarkFail(ipStr)
 			continue
 		}
+		resConn, hsErr := handshake(conn)
+		if hsErr != nil {
+			lastErr = hsErr
+			if tlsCfg != nil {
+				if kind := classifyTLSHandshakeErr(hsErr); kind != tlsFailNone {
+					escalateTLSEvasion(hostKey, kind)
+					cfEdgeIPMarkFail(ipStr)
+				}
+			}
+			continue
+		}
 		cfEdgeIPMarkReachable(ipStr)
-		return wrapStdTLSConn(conn, serverHost), nil
+		return resConn, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no reachable edge IP for %s", cleanHost)
@@ -304,33 +340,9 @@ func extractH2MTProtoPayload(proto uint32, packetBody []byte) ([]byte, error) {
 	}
 }
 
-func stripTransportPrefix(proto uint32, packetBody []byte) []byte {
-	payload, err := extractH2MTProtoPayload(proto, packetBody)
-	if err != nil {
-		return nil
-	}
-	return payload
-}
-
 func createClientEncryptor(initial []byte) (cipher.Stream, error) {
-	if len(initial) < 56 {
-		return nil, fmt.Errorf("initial header too short")
-	}
-	// Reverse bytes 8..56 for server->client encryption stream
-	var rev [48]byte
-	for i := 0; i < 48; i++ {
-		rev[i] = initial[8+47-i]
-	}
-	key := rev[:32]
-	iv := rev[32:48]
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	stream := cipher.NewCTR(block, iv)
-	var zero64 [64]byte
-	stream.XORKeyStream(zero64[:], zero64[:])
-	return stream, nil
+	// Server->client AES-256-CTR stream starts at offset 0 (no 64-byte skip).
+	return newMTProtoServerDecryptStream(initial)
 }
 
 // h2Reply carries one HTTP/2 response to the ordered writer. A nil data field
@@ -392,7 +404,7 @@ func (s *h2ReplySequencer) push(seq uint64, body []byte) error {
 		// In-order replies stream immediately without hitting the out-of-order
 		// 4 MiB reorder cap, allowing legitimate 4-16 MiB media frames through.
 		s.next++
-		if body != nil {
+		if len(body) > 0 {
 			if err := s.write(body); err != nil {
 				return err
 			}
@@ -456,14 +468,21 @@ func h2PostPacket(ctx context.Context, client *http.Client, apiURL, host string,
 		return nil
 	}
 
-	// Reject HTML error pages
+	// Reject HTML error pages or invalid MTProto frame alignment cleanly with host cooldown.
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+		markH2HostFail(host)
 		return nil
 	}
 
-	respData, err := io.ReadAll(io.LimitReader(resp.Body, maxWSFrame))
-	if err != nil || len(respData) == 0 || len(respData)%4 != 0 {
+	respData, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxWSFrame)+1))
+	if err != nil || len(respData) > maxWSFrame || len(respData)%4 != 0 {
+		if err == nil && len(respData)%4 != 0 {
+			markH2HostFail(host)
+		}
 		return nil
+	}
+	if len(respData) == 0 {
+		return []byte{} // valid empty HTTP 200 acknowledgement (e.g. msgs_ack); non-nil distinguishes from failure
 	}
 	return respData
 }
@@ -489,7 +508,7 @@ func dispatchH2PostInternal(h2InFlight chan struct{}, bridgeCtx context.Context,
 	bodyCopy := append([]byte(nil), body...)
 	go func() {
 		defer func() { <-h2InFlight }()
-		postCtx, postCancel := context.WithTimeout(bridgeCtx, 15*time.Second)
+		postCtx, postCancel := context.WithTimeout(bridgeCtx, 45*time.Second)
 		defer postCancel()
 		data := h2PostFn(postCtx, client, apiURL, host, bodyCopy)
 		select {
@@ -573,10 +592,11 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 		}
 		_ = headResp.Body.Close()
 
-		// Must negotiate HTTP/2 and return 2xx (status 200..299)
-		if headResp.ProtoMajor < 2 || headResp.StatusCode < 200 || headResp.StatusCode >= 300 {
+		// Must negotiate HTTP/2, return 2xx (status 200..299), and not be a fronted HTML landing page.
+		headCT := strings.ToLower(headResp.Header.Get("Content-Type"))
+		if headResp.ProtoMajor < 2 || headResp.StatusCode < 200 || headResp.StatusCode >= 300 || strings.Contains(headCT, "text/html") {
 			markH2HostFail(selectedHost)
-			logf("H2 media bridge: %s does not support HTTP/2 POST /api (proto=%s, status=%d); falling back to WSS", selectedHost, headResp.Proto, headResp.StatusCode)
+			logf("H2 media bridge: %s does not support HTTP/2 POST /api (proto=%s, status=%d, ct=%q); falling back to WSS", selectedHost, headResp.Proto, headResp.StatusCode, headCT)
 			return false
 		}
 		touchTLSEvasionHost(tlsEvasionHostKey(selectedHost, false))
@@ -585,8 +605,8 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 		h2SuccessMu.Unlock()
 	}
 
-	// 3. Initialize MTProto framer and client encryptor
-	framer, err := newMTProtoPacketFramer(init)
+	// 3. Initialize MTProto framer (without allocating unused raw buffers) and client encryptor
+	framer, err := newMTProtoPacketFramerWithRaw(init, false)
 	if err != nil {
 		return false
 	}
@@ -741,8 +761,12 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 	bufPtr := ioBufPool.Get().(*[]byte)
 	defer ioBufPool.Put(bufPtr)
 	buf := *bufPtr
+	var lastReadDeadline time.Time
 	for {
-		_ = c.SetReadDeadline(time.Now().Add(3 * time.Minute))
+		if now := time.Now(); now.Sub(lastReadDeadline) > 30*time.Second {
+			_ = c.SetReadDeadline(now.Add(3 * time.Minute))
+			lastReadDeadline = now
+		}
 		nr, err := c.Read(buf)
 		if nr > 0 {
 			h2UpBytes.Add(int64(nr))
@@ -753,13 +777,6 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 			framer.plain = append(framer.plain, chunk...)
 			framer.stream.XORKeyStream(framer.plain[prevPlain:], chunk)
 
-			if len(framer.plain) > maxWSFrame {
-				setCloseReason("plain buffer limit")
-				logf("H2 media bridge: buffered plain payload exceeds %d bytes; closing session", maxWSFrame)
-				bridgeCancel()
-				break
-			}
-
 			_, packets, perr := framer.popPackets()
 			if perr != nil {
 				// A framing error means the CTR stream desynchronised: the old
@@ -767,6 +784,12 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 				// the session down -- the MTProto client reconnects on its own.
 				setCloseReason("framing error")
 				logf("H2 media bridge: framing error: %v; closing session", perr)
+				bridgeCancel()
+				break
+			}
+			if len(framer.plain) > maxWSFrame {
+				setCloseReason("plain buffer limit")
+				logf("H2 media bridge: buffered plain payload exceeds %d bytes; closing session", maxWSFrame)
 				bridgeCancel()
 				break
 			}

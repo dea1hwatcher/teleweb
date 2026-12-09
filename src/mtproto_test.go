@@ -642,30 +642,30 @@ func TestFramerShrinkBuffersPreservesPlainWithoutRaw(t *testing.T) {
 func TestStripTransportPrefix(t *testing.T) {
 	// Abridged short length (< 0x7f): 1 byte prefix
 	abridgedShort := []byte{0x02, 1, 2, 3, 4, 5, 6, 7, 8}
-	stripped := stripTransportPrefix(0xEFEFEFEF, abridgedShort)
-	if !bytes.Equal(stripped, []byte{1, 2, 3, 4, 5, 6, 7, 8}) {
-		t.Fatalf("abridged short prefix mismatch: %v", stripped)
+	stripped, err := extractH2MTProtoPayload(0xEFEFEFEF, abridgedShort)
+	if err != nil || !bytes.Equal(stripped, []byte{1, 2, 3, 4, 5, 6, 7, 8}) {
+		t.Fatalf("abridged short prefix mismatch: %v err=%v", stripped, err)
 	}
 
 	// Abridged extended length (>= 0x7f): 4 byte prefix (0x7f, len0, len1, len2)
 	abridgedLong := []byte{0x7f, 0x80, 0x00, 0x00, 10, 20, 30, 40}
-	stripped = stripTransportPrefix(0xEFEFEFEF, abridgedLong)
-	if !bytes.Equal(stripped, []byte{10, 20, 30, 40}) {
-		t.Fatalf("abridged long prefix mismatch: %v", stripped)
+	stripped, err = extractH2MTProtoPayload(0xEFEFEFEF, abridgedLong)
+	if err != nil || !bytes.Equal(stripped, []byte{10, 20, 30, 40}) {
+		t.Fatalf("abridged long prefix mismatch: %v err=%v", stripped, err)
 	}
 
 	// Intermediate: 4 byte little-endian length
 	intermediate := []byte{0x04, 0x00, 0x00, 0x00, 99, 98, 97, 96}
-	stripped = stripTransportPrefix(0xEEEEEEEE, intermediate)
-	if !bytes.Equal(stripped, []byte{99, 98, 97, 96}) {
-		t.Fatalf("intermediate prefix mismatch: %v", stripped)
+	stripped, err = extractH2MTProtoPayload(0xEEEEEEEE, intermediate)
+	if err != nil || !bytes.Equal(stripped, []byte{99, 98, 97, 96}) {
+		t.Fatalf("intermediate prefix mismatch: %v err=%v", stripped, err)
 	}
 
 	// Raw / Unknown
 	raw := []byte{1, 2, 3}
-	stripped = stripTransportPrefix(0x12345678, raw)
-	if !bytes.Equal(stripped, raw) {
-		t.Fatalf("unknown proto mismatch: %v", stripped)
+	stripped, err = extractH2MTProtoPayload(0x12345678, raw)
+	if err != nil || !bytes.Equal(stripped, raw) {
+		t.Fatalf("unknown proto mismatch: %v err=%v", stripped, err)
 	}
 }
 

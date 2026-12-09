@@ -42,7 +42,11 @@ jobs:
             exit 1
           fi
           for s in *.sh; do
-            sh -n "$s"
+            if head -n 1 "$s" | grep -q "bash"; then
+              bash -n "$s"
+            else
+              sh -n "$s"
+            fi
           done
           if [ -f tests/webui/test_static.js ]; then
             node tests/webui/test_static.js
@@ -260,9 +264,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release delete "$TAG" --yes --cleanup-tag=false
+            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md
+            gh release upload "$TAG" dist-release/* --clobber
+          else
+            gh release create "$TAG" dist-release/* --title "$TAG" --notes-file release-notes.md
           fi
-          gh release create "$TAG" dist-release/* --title "$TAG" --notes-file release-notes.md
 
       - name: Update update.json on master
         run: |

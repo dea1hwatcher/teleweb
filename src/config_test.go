@@ -428,15 +428,15 @@ func TestPublicTunnelWorkersRoundRobin(t *testing.T) {
 	}
 	seen := make(map[string]bool)
 	for i := 0; i < len(publicTunnelWorkers)*2; i++ {
-		w := nextPublicWorker()
-		if w == "" {
-			t.Fatal("nextPublicWorker() returned empty string")
+		avail := availablePublicWorkers(2)
+		if len(avail) == 0 || avail[0] == "" {
+			t.Fatal("availablePublicWorkers(2) returned empty slice")
 		}
-		seen[w] = true
+		seen[avail[0]] = true
 	}
 	for _, w := range publicTunnelWorkers {
 		if !seen[w] {
-			t.Errorf("worker %s was not returned by nextPublicWorker", w)
+			t.Errorf("worker %s was not returned as first candidate by availablePublicWorkers", w)
 		}
 	}
 }
@@ -473,5 +473,51 @@ func TestOutboundProxyChangeInvalidatesIdleTransports(t *testing.T) {
 	h2ClientsMu.RUnlock()
 	if remaining != 0 {
 		t.Fatalf("expected H2 client cache to clear on proxy change, got %d entries", remaining)
+	}
+}
+
+func TestConfigInvalidationAndWorkerValidation(t *testing.T) {
+	origBase := getBaseDir()
+	setBaseDir(t.TempDir())
+	t.Cleanup(func() {
+		setBaseDir(origBase)
+	})
+
+	if err := writeCustomCFDomain("alpha.example.com"); err != nil {
+		t.Fatalf("writeCustomCFDomain alpha: %v", err)
+	}
+	if got := cfDomainsCached(); len(got) == 0 || got[0] != "alpha.example.com" {
+		t.Fatalf("cfDomainsCached = %v, want alpha.example.com first", got)
+	}
+	if err := writeCustomCFDomain("beta.example.com"); err != nil {
+		t.Fatalf("writeCustomCFDomain beta: %v", err)
+	}
+	if got := cfDomainsCached(); len(got) == 0 || got[0] != "beta.example.com" {
+		t.Fatalf("cfDomainsCached did not reflect invalidated write: %v", got)
+	}
+
+	if err := writeDCOverrides("2:1.1.1.1"); err != nil {
+		t.Fatalf("writeDCOverrides 1: %v", err)
+	}
+	if m := dcOverridesCached(); m[2] != "1.1.1.1" {
+		t.Fatalf("dcOverridesCached[2] = %q, want 1.1.1.1", m[2])
+	}
+	if err := writeDCOverrides("2:1.0.0.1"); err != nil {
+		t.Fatalf("writeDCOverrides 2: %v", err)
+	}
+	if m := dcOverridesCached(); m[2] != "1.0.0.1" {
+		t.Fatalf("dcOverridesCached[2] = %q, want 1.0.0.1", m[2])
+	}
+
+	if err := writeCustomCFWorker("good.workers.dev"); err != nil {
+		t.Fatalf("writeCustomCFWorker valid: %v", err)
+	}
+	for _, bad := range []string{"bad\nworker.dev", "worker.dev:8443", "bad worker.dev"} {
+		if err := writeCustomCFWorker(bad); err == nil {
+			t.Errorf("writeCustomCFWorker(%q) succeeded, expected rejection", bad)
+		}
+	}
+	if got := readCustomCFWorker(); got != "good.workers.dev" {
+		t.Fatalf("invalid worker overwrite altered saved worker: got %q", got)
 	}
 }
