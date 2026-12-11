@@ -964,3 +964,216 @@
     animation: none;
   }
 }
+
+/* ==========================================================================
+   Routing tab refresh (18.12.2026)
+   Scoped to #page-routing so the shared card/list separator rules and every
+   other tab stay byte-identical. Container boundaries are intentionally kept.
+   ========================================================================== */
+#page-routing .stack { gap: 14px; }
+#page-routing .card.compact-pad { padding: 16px; }
+
+/* Quick profiles: icon over a left-aligned title, like the reference mock */
+#page-routing .preset-grid { gap: 8px; }
+#page-routing .preset-btn {
+  align-items: flex-start;
+  justify-content: flex-start;
+  text-align: left;
+  padding: 12px;
+  min-height: 84px;
+  gap: 0;
+  border: 0;
+  border-radius: var(--shape-large);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+}
+#page-routing .preset-icon {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 6px;
+  border-radius: 9px;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-primary);
+}
+#page-routing .preset-name {
+  font-size: var(--ts-title-small);
+  line-height: var(--lh-title-small);
+  font-weight: var(--w-emph);
+  letter-spacing: var(--tracking-title-small);
+}
+#page-routing .preset-sub {
+  font-size: var(--ts-label-small);
+  line-height: var(--lh-label-small);
+  color: var(--md-sys-color-on-surface-variant);
+  margin-top: 1px;
+}
+
+#page-routing .subhead { color: var(--md-sys-color-on-surface); }
+
+/* RTT card: title and two compact pills on one row, hint underneath */
+#page-routing .rtt-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#page-routing .rtt-head .subhead {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 0.8125rem;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#page-routing .rtt-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  flex-wrap: nowrap;
+}
+#page-routing .rtt-actions .btn.compact {
+  min-height: 40px;
+  padding: 8px 9px;
+  font-size: 0.75rem;
+  line-height: var(--lh-label-medium);
+  letter-spacing: var(--tracking-label-medium);
+}
+#page-routing .rtt-hint {
+  margin: 0;
+  font-size: var(--ts-body-small);
+  line-height: 1.4;
+  color: var(--md-sys-color-on-surface-variant);
+}
+#page-routing .rtt-card .latency-empty { padding: 2px 0 0; }
+
+/* Toggle rows: tighter rhythm, rounder icon wells, same row separators */
+#page-routing .list { gap: 2px; }
+#page-routing .list-item {
+  min-height: 52px;
+  padding: 6px 8px;
+  gap: 12px;
+  background: transparent;
+}
+#page-routing .li-icon {
+  width: 36px;
+  height: 36px;
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
+}
+#page-routing .li-primary {
+  font-size: var(--ts-body-medium);
+  line-height: 1.35;
+  letter-spacing: var(--tracking-body-medium);
+}
+
+/* Address fields: filled boxes, compact labels, no extra chrome */
+#page-routing .group { gap: 10px; }
+#page-routing .field { gap: 4px; }
+#page-routing .field-label {
+  font-size: var(--ts-label-small);
+  line-height: var(--lh-label-small);
+  letter-spacing: var(--tracking-label-small);
+  font-weight: var(--w-medium);
+  padding: 0 2px;
+}
+#page-routing .field-box {
+  min-height: 52px;
+  border-radius: var(--shape-large);
+  border-color: transparent;
+  background: var(--md-sys-color-surface-container);
+}
+#page-routing .field-box:has(input:focus-visible),
+#page-routing .field-box:has(select:focus-visible),
+#page-routing .field-box:focus-within {
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-surface-container);
+  box-shadow: 0 0 0 1px var(--md-sys-color-primary);
+}
+#page-routing #saveConfigBtn { margin-top: 6px; }
+
+/* Traffic summary: total, split bar, two icon tiles */
+#page-routing .traffic-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 2px 2px 0;
+}
+#page-routing .traffic-total {
+  font-size: 2rem;
+  line-height: 2.25rem;
+  font-weight: var(--w-bold);
+  letter-spacing: -0.03em;
+  color: var(--md-sys-color-on-surface);
+  font-variant-numeric: tabular-nums;
+}
+#page-routing .traffic-bar {
+  display: flex;
+  height: 6px;
+  margin: 4px 0 6px;
+  border-radius: var(--shape-full);
+  overflow: hidden;
+  background: var(--md-sys-color-surface-container-high);
+}
+#page-routing .traffic-bar-up {
+  background: var(--md-sys-color-primary);
+  transition: width var(--dur-medium) var(--standard);
+}
+#page-routing .traffic-bar-down {
+  background: color-mix(in srgb, var(--md-sys-color-primary) 55%, transparent);
+  transition: width var(--dur-medium) var(--standard);
+}
+#page-routing .traffic-tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+#page-routing .traffic-tile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: var(--shape-large);
+  background: var(--md-sys-color-surface-container);
+}
+#page-routing .traffic-tile-icon {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--shape-full);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 16%, transparent);
+  color: var(--md-sys-color-primary);
+}
+#page-routing .traffic-tile-icon.down {
+  background: color-mix(in srgb, var(--md-sys-color-tertiary) 18%, transparent);
+  color: var(--md-sys-color-tertiary);
+}
+#page-routing .traffic-tile-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+#page-routing .traffic-tile .stat-num {
+  margin-top: 0;
+  font-size: 1.0625rem;
+  line-height: 1.35;
+  color: var(--md-sys-color-on-surface);
+}
+
+/* Narrow phones: keep the full RTT title, move the two pills to a second row */
+@media (max-width: 380px) {
+  #page-routing .rtt-head { flex-wrap: wrap; row-gap: 8px; }
+  #page-routing .rtt-head .subhead {
+    flex: 1 1 100%;
+    font-size: var(--ts-title-small);
+    white-space: normal;
+    overflow: visible;
+  }
+  #page-routing .rtt-actions { width: 100%; gap: 6px; }
+  #page-routing .rtt-actions .btn.compact { flex: 1 1 0; padding: 8px 10px; }
+}

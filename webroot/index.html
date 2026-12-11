@@ -43,6 +43,10 @@
 <symbol id="i-dns" viewBox="0 -960 960 960"><path d="M200-120q-33 0-56.5-23.5T120-200v-160q0-33 23.5-56.5T200-440h560q33 0 56.5 23.5T840-360v160q0 33-23.5 56.5T760-120H200Zm0-400q-33 0-56.5-23.5T120-600v-160q0-33 23.5-56.5T200-840h560q33 0 56.5 23.5T840-760v160q0 33-23.5 56.5T760-520H200Zm0-80h560v-160H200v160Zm0 400h560v-160H200v160Zm80-440q17 0 28.5-11.5T320-680q0-17-11.5-28.5T280-720q-17 0-28.5 11.5T240-680q0 17 11.5 28.5T280-640Zm0 400q17 0 28.5-11.5T320-280q0-17-11.5-28.5T280-320q-17 0-28.5 11.5T240-280q0 17 11.5 28.5T280-240Z"/></symbol>
 <symbol id="i-hub" viewBox="0 -960 960 960"><path d="M440-280v-160H280v160h160Zm240 0v-160H520v160h160ZM440-520v-160H280v160h160Zm240 0v-160H520v160h160ZM200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h560q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Z"/></symbol>
 <symbol id="i-shield" viewBox="0 -960 960 960"><path d="M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Zm0-84q104-33 172-132t68-220v-189l-240-90-240 90v189q0 121 68 220t172 132Zm0-316Z"/></symbol>
+<symbol id="i-battery" viewBox="0 -960 960 960"><path d="M680-80H280q-33 0-56.5-23.5T200-160v-640q0-33 23.5-56.5T280-880h400q33 0 56.5 23.5T760-800v640q0 33-23.5 56.5T680-80Zm0-80v-640H280v640h400ZM400-200h160v-80H400v80ZM280-360h400v-320H280v320Z"/></symbol>
+<symbol id="i-rocket" viewBox="0 -960 960 960"><path d="M480-80q-33 0-56.5-23.5T400-160v-80l-80-80v-120q0-33 23.5-56.5T400-520h160q33 0 56.5 23.5T640-440v120l-80 80v80q0 33-23.5 56.5T480-80ZM320-640q0-67 47-113.5T480-800q66 0 113 46.5T640-640H320Zm80-240h160v80H400v-80Z"/></symbol>
+<symbol id="i-arrow-up" viewBox="0 -960 960 960"><path d="M440-800v487L216-537l-56 57 320 320 320-320-56-57-224 224v-487h-80Z"/></symbol>
+<symbol id="i-arrow-down" viewBox="0 -960 960 960"><path d="M440-160v-487L216-423l-56-57 320-320 320 320-56 57-224-224v487h-80Z"/></symbol>
 </defs></svg>
 
 <!-- Top App Bar -->
@@ -160,36 +164,40 @@
         <h2 class="subhead subhead-tight">Быстрые профили в 1 клик</h2>
         <div class="preset-grid">
           <button type="button" class="btn text preset-btn state" id="btnPresetEco">
-            <span>🔋 Эко</span>
+            <span class="preset-icon"><svg class="icon s20" aria-hidden="true"><use href="#i-battery"/></svg></span>
+            <span class="preset-name">Эко</span>
             <span class="preset-sub">Батарея</span>
           </button>
           <button type="button" class="btn text preset-btn state" id="btnPresetTurbo">
-            <span>🚀 Турбо</span>
+            <span class="preset-icon"><svg class="icon s20" aria-hidden="true"><use href="#i-rocket"/></svg></span>
+            <span class="preset-name">Турбо</span>
             <span class="preset-sub">H2 Медиа</span>
           </button>
           <button type="button" class="btn text preset-btn state" id="btnPresetBypass">
-            <span>🛡️ Обход</span>
+            <span class="preset-icon"><svg class="icon s20" aria-hidden="true"><use href="#i-shield"/></svg></span>
+            <span class="preset-name">Обход</span>
             <span class="preset-sub">Анти-блок</span>
           </button>
         </div>
       </div>
 
       <!-- Network Latency Diagnostic -->
-      <div class="card compact-pad">
-        <div class="row-between">
+      <div class="card compact-pad rtt-card">
+        <div class="rtt-head">
           <h2 class="subhead subhead-tight">Сеть и задержка (RTT)</h2>
-          <div class="btn-row-gap6">
-            <button type="button" class="btn text compact state" id="btnNetRenew" title="Сменить IP сотовой вышки">
+          <div class="rtt-actions">
+            <button type="button" class="btn outlined compact state" id="btnNetRenew" title="Сменить IP сотовой вышки">
               Сменить IP
             </button>
-            <button type="button" class="btn tonal compact state" id="btnTestLatency">
+            <button type="button" class="btn filled compact state" id="btnTestLatency">
               Замер RTT
             </button>
           </div>
         </div>
+        <p class="rtt-hint">Нажмите «Замер RTT» для проверки пинга или «Сменить IP» для ротации сотового адреса</p>
         <div class="m3e-progress" id="rtt-progress" role="progressbar" aria-label="Замер задержки сети"><div class="m3e-wave"></div></div>
         <div id="latencyResults" class="latency-list">
-          <div class="latency-empty">Нажмите «Замер RTT» для проверки пинга или «Сменить IP» для ротации сотового адреса</div>
+          <div class="latency-empty">Результаты появятся здесь после замера</div>
         </div>
       </div>
 
@@ -279,7 +287,7 @@
       <div class="group">
         <!-- Custom CF Domain (M3 Outlined TextField with persistent label) -->
         <div class="field">
-          <label class="field-label" for="inputCustomDomain">Свой Cloudflare-домен (Фронтинг)</label>
+          <label class="field-label" for="inputCustomDomain">Свой Cloudflare-домен (фронтинг)</label>
           <div class="field-box">
             <svg aria-hidden="true" class="icon s20"><use href="#i-globe"/></svg>
             <input type="text" id="inputCustomDomain" placeholder="Например: cf-front.example.com" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="probeResultDomain" onkeydown="if(event.key==='Enter')$('saveConfigBtn').click()">
@@ -331,7 +339,7 @@
 
         <!-- TLS DPI Evasion Strategy (CircumVolve L5) -->
         <div class="field">
-          <label class="field-label" for="selectTLSEvasion">Обход DPI на TLS-рукопожатии</label>
+          <label class="field-label" for="selectTLSEvasion">Обход DPI на TLS-фронтинге</label>
           <div class="field-box">
             <svg aria-hidden="true" class="icon s20"><use href="#i-shield"/></svg>
             <select id="selectTLSEvasion" onchange="$('saveConfigBtn').click()">
@@ -357,18 +365,28 @@
     <div class="stack">
       <h2 class="subhead">Обработанный трафик Telegram</h2>
       <div class="group">
-        <div class="stats-grid cols-3">
-          <div class="stat-box">
-            <span class="stat-title">Всего</span>
-            <span class="stat-num" id="trafficTotal">0 Б</span>
+        <div class="traffic-summary">
+          <span class="stat-title">Всего</span>
+          <span class="traffic-total" id="trafficTotal">0 Б</span>
+        </div>
+        <div class="traffic-bar" role="img" aria-label="Соотношение отправленного и полученного трафика">
+          <span class="traffic-bar-up" id="trafficBarUp"></span>
+          <span class="traffic-bar-down" id="trafficBarDown"></span>
+        </div>
+        <div class="traffic-tiles">
+          <div class="traffic-tile">
+            <span class="traffic-tile-icon up" aria-hidden="true"><svg class="icon s18"><use href="#i-arrow-up"/></svg></span>
+            <span class="traffic-tile-body">
+              <span class="stat-title">Отправлено</span>
+              <span class="stat-num" id="trafficUp">0 Б</span>
+            </span>
           </div>
-          <div class="stat-box">
-            <span class="stat-title">Отправлено</span>
-            <span class="stat-num" id="trafficUp">0 Б</span>
-          </div>
-          <div class="stat-box">
-            <span class="stat-title">Получено</span>
-            <span class="stat-num" id="trafficDown">0 Б</span>
+          <div class="traffic-tile">
+            <span class="traffic-tile-icon down" aria-hidden="true"><svg class="icon s18"><use href="#i-arrow-down"/></svg></span>
+            <span class="traffic-tile-body">
+              <span class="stat-title">Получено</span>
+              <span class="stat-num" id="trafficDown">0 Б</span>
+            </span>
           </div>
         </div>
       </div>

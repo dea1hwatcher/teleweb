@@ -120,6 +120,19 @@ function render() {
   $("trafficUp").textContent = formatBytes(state.trafficUpBytes);
   $("trafficDown").textContent = formatBytes(state.trafficDownBytes);
 
+  // Split bar: sent vs received. The total is authoritative; fall back to the
+  // sum when an older daemon omits trafficTotalBytes.
+  const barUp = $("trafficBarUp");
+  const barDown = $("trafficBarDown");
+  if (barUp && barDown) {
+    const up = Math.max(0, Number(state.trafficUpBytes) || 0);
+    const down = Math.max(0, Number(state.trafficDownBytes) || 0);
+    const total = Number(state.trafficTotalBytes) || (up + down);
+    const denom = total > 0 ? total : 1;
+    barUp.style.width = (up / denom * 100).toFixed(2) + "%";
+    barDown.style.width = (down / denom * 100).toFixed(2) + "%";
+  }
+
   // Routing Switches & Inputs
   if ($("swCFPriority")) $("swCFPriority").checked = !!(state && state.cfPriority);
   if ($("swCFBalance")) $("swCFBalance").checked = !!(state && state.cfBalance);
