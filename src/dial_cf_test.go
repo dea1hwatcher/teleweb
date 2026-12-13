@@ -1164,3 +1164,51 @@ func TestExtractWinningCFHost_ShortCustomDomain(t *testing.T) {
 		t.Errorf("frontApexSNI(kws2-1.x.co) = %q, want \"x.co\"", got)
 	}
 }
+
+func TestCFDialSem_MediaQuotaPreservesChatSlots(t *testing.T) {
+	var releases []func()
+	defer func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+	}()
+
+	// Saturate background dial quota (2 slots) and media dial quota (4 slots).
+	for i := 0; i < maxBackgroundCFDials; i++ {
+		rel, err := acquireCFDialSlotForScope(withBackgroundDial(context.Background()), false)
+		if err != nil {
+			t.Fatalf("bg acquire #%d failed: %v", i, err)
+		}
+		releases = append(releases, rel)
+	}
+	for i := 0; i < maxMediaCFDials; i++ {
+		rel, err := acquireCFDialSlotForScope(context.Background(), true)
+		if err != nil {
+			t.Fatalf("media acquire #%d failed: %v", i, err)
+		}
+		releases = append(releases, rel)
+	}
+
+	// Next foreground media dial must respect its tight deadline while quota is full.
+	mCtx, mCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer mCancel()
+	if rel, err := acquireCFDialSlotForScope(mCtx, true); !errors.Is(err, context.DeadlineExceeded) {
+		if rel != nil {
+			rel()
+		}
+		t.Fatalf("5th media slot acquire = %v, want context.DeadlineExceeded", err)
+	}
+
+	// Remaining slots (maxConcurrentCFDials - maxBackgroundCFDials - maxMediaCFDials = 2)
+	// must stay immediately available for foreground chat traffic.
+	freeChatSlots := maxConcurrentCFDials - maxBackgroundCFDials - maxMediaCFDials
+	for i := 0; i < freeChatSlots; i++ {
+		cCtx, cCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		rel, err := acquireCFDialSlotForScope(cCtx, false)
+		cCancel()
+		if err != nil {
+			t.Fatalf("chat slot #%d must succeed under full media/background load: %v", i, err)
+		}
+		releases = append(releases, rel)
+	}
+}

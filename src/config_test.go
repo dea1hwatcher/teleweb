@@ -268,8 +268,13 @@ func TestCustomCFWorkerConfig(t *testing.T) {
 }
 
 func TestTestDC_MappingAndConfig(t *testing.T) {
-	tmpDir := t.TempDir()
-	t.Setenv("TELEWEB_DIR", tmpDir)
+	origBase := getBaseDir()
+	setBaseDir(t.TempDir())
+	invalidateCfgFileCache("force_test_dc")
+	t.Cleanup(func() {
+		invalidateCfgFileCache("force_test_dc")
+		closeTestLogAndRestoreDir(origBase)
+	})
 
 	if readForceTestDC() {
 		t.Fatalf("expected false default for force_test_dc")

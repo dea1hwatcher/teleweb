@@ -1403,6 +1403,63 @@ func frontCandidatesForRace(dc int, domains []string, start, max int) []string {
 	return frontCandidatesForRaceForScope(dc, false, domains, start, max)
 }
 
+var (
+	mediaFrontDialsMu sync.Mutex
+	mediaFrontDials   = make(map[string]int)
+)
+
+// trackMediaFrontDial increments the concurrent in-flight handshake count for
+// host's base domain during a media dial attempt and returns a release closure.
+func trackMediaFrontDial(host string) func() {
+	base := extractBaseDomain(host)
+	if base == "" {
+		return func() {}
+	}
+	mediaFrontDialsMu.Lock()
+	mediaFrontDials[base]++
+	mediaFrontDialsMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			mediaFrontDialsMu.Lock()
+			if n := mediaFrontDials[base]; n <= 1 {
+				delete(mediaFrontDials, base)
+			} else {
+				mediaFrontDials[base] = n - 1
+			}
+			mediaFrontDialsMu.Unlock()
+		})
+	}
+}
+
+func snapshotMediaFrontDials(domains []string) []int {
+	mediaFrontDialsMu.Lock()
+	defer mediaFrontDialsMu.Unlock()
+	if len(mediaFrontDials) == 0 {
+		return nil
+	}
+	counts := make([]int, len(domains))
+	for i, d := range domains {
+		counts[i] = mediaFrontDials[extractBaseDomain(d)]
+	}
+	return counts
+}
+
+type tierFrontItem struct {
+	host   string
+	active int
+}
+
+func appendTierHosts(dst []string, items []tierFrontItem, limit int) []string {
+	for _, it := range items {
+		if len(dst) >= limit {
+			break
+		}
+		dst = append(dst, it.host)
+	}
+	return dst
+}
+
 // frontCandidatesForRaceForScope returns up to max usable fronts for the DC and traffic
 // scope (chat vs media), prioritizing verified healthy domains (Tier A sorted/rotated
 // by RTT) while preserving rotation across untested fronts and non-empty fallback.
@@ -1425,6 +1482,11 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 
 	for i, d := range domains {
 		candHosts[i] = frontHost(dc, d)
+	}
+
+	var activeCounts []int
+	if isMedia {
+		activeCounts = snapshotMediaFrontDials(domains)
 	}
 
 	// Batch both state snapshots under a single RLock each instead of 2*N locking roundtrips.
@@ -1465,10 +1527,11 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 		host   string
 		rtt    time.Duration
 		rotIdx int
+		active int
 	}
 	var tierA []tierAItem
-	var tierB []string
-	var tierC []string
+	var tierB []tierFrontItem
+	var tierC []tierFrontItem
 
 	for i := 0; i < n; i++ {
 		idx := (start + i) % n
@@ -1480,14 +1543,18 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 		if cooling[idx] {
 			continue
 		}
+		active := 0
+		if activeCounts != nil {
+			active = activeCounts[idx]
+		}
 		host := candHosts[idx]
 		switch tiers[idx] {
 		case 0:
-			tierA = append(tierA, tierAItem{host: host, rtt: rtts[idx], rotIdx: i})
+			tierA = append(tierA, tierAItem{host: host, rtt: rtts[idx], rotIdx: i, active: active})
 		case 1:
-			tierB = append(tierB, host)
+			tierB = append(tierB, tierFrontItem{host: host, active: active})
 		default:
-			tierC = append(tierC, host)
+			tierC = append(tierC, tierFrontItem{host: host, active: active})
 		}
 	}
 
@@ -1508,6 +1575,23 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 			rot := start % len(tierA)
 			tierA = append(tierA[rot:], tierA[:rot]...)
 		}
+		if isMedia && activeCounts != nil {
+			sort.SliceStable(tierA, func(i, j int) bool {
+				return tierA[i].active < tierA[j].active
+			})
+		}
+	}
+	if isMedia && activeCounts != nil {
+		if len(tierB) > 1 {
+			sort.SliceStable(tierB, func(i, j int) bool {
+				return tierB[i].active < tierB[j].active
+			})
+		}
+		if len(tierC) > 1 {
+			sort.SliceStable(tierC, func(i, j int) bool {
+				return tierC[i].active < tierC[j].active
+			})
+		}
 	}
 
 	rem := max - len(hosts)
@@ -1523,30 +1607,15 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 			hosts = append(hosts, tierA[takenA].host)
 			takenA++
 		}
-		for _, h := range tierB {
-			if len(hosts) >= max {
-				break
-			}
-			hosts = append(hosts, h)
-		}
+		hosts = appendTierHosts(hosts, tierB, max)
 		for ; takenA < len(tierA) && len(hosts) < max; takenA++ {
 			hosts = append(hosts, tierA[takenA].host)
 		}
 	} else {
-		for _, h := range tierB {
-			if len(hosts) >= max {
-				break
-			}
-			hosts = append(hosts, h)
-		}
+		hosts = appendTierHosts(hosts, tierB, max)
 	}
 
-	for _, h := range tierC {
-		if len(hosts) >= max {
-			break
-		}
-		hosts = append(hosts, h)
-	}
+	hosts = appendTierHosts(hosts, tierC, max)
 
 	// When every front is parked, still return one candidate preferring lowest
 	// tier and fastest RTT rather than collapsing to direct-only dials.
@@ -1685,9 +1754,20 @@ func (d *sleepWakeDetector) evaluateDeltas(wallDelta, monoDelta, threshold time.
 	return drift, drift > threshold
 }
 
+var networkEpoch atomic.Uint64
+
+func currentNetworkEpoch() uint64 {
+	return networkEpoch.Load()
+}
+
+func bumpNetworkEpoch() uint64 {
+	return networkEpoch.Add(1)
+}
+
 // resetTransientStateOnWake clears idle sockets and transient route/DNS/edge
 // backoff caches after suspend/Doze wakeup without altering persistent config.
 func resetTransientStateOnWake(reason string) {
+	bumpNetworkEpoch()
 	if reason != "" {
 		logf("power: %s; resetting idle pools and transient cooldowns", reason)
 	}

@@ -238,8 +238,7 @@ func TestApiMain_NewFeaturesConfig(t *testing.T) {
 	tmpDir := t.TempDir()
 	origBase := getBaseDir()
 	setBaseDir(tmpDir)
-	defer func() { setBaseDir(origBase) }()
-	t.Setenv("TELEWEB_DIR", tmpDir)
+	defer func() { closeTestLogAndRestoreDir(origBase) }()
 
 	forceTest := true
 	h2Media := true
