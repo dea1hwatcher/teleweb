@@ -49,7 +49,9 @@ func TestUpdateModuleDescription(t *testing.T) {
 	}
 
 	// Verify currentStatusDesc when disabled
-	t.Setenv("TELEWEB_DIR", tmpDir)
+	origBase := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer func() { closeTestLogAndRestoreDir(origBase) }()
 	_ = writeEnabled(false)
 	desc := currentStatusDesc()
 	if desc != "status: disabled ❌" {
@@ -65,9 +67,9 @@ func TestStealthModeModuleDescription(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	oldBaseDir := baseDir
-	baseDir = tmpDir
-	defer func() { baseDir = oldBaseDir }()
+	oldBaseDir := getBaseDir()
+	setBaseDir(tmpDir)
+	defer func() { closeTestLogAndRestoreDir(oldBaseDir) }()
 
 	t.Setenv("TELEWEB_MOD", tmpDir)
 
