@@ -825,12 +825,14 @@ func TestPipeWSTunnel_MediaResponsive(t *testing.T) {
 		_, _ = clientConn.Write(packet)
 	}()
 
-	// 2. Server responds with 5000 bytes (> 4096 bytes)
+	// 2. Server responds with 5000 bytes (> 4096 bytes) concurrently with
+	// client reads because media streams chunks before frame completion.
 	mediaChunk := make([]byte, 5000)
 	wsServer := &wsConn{conn: serverConn, r: bufio.NewReader(serverConn), host: "srv"}
-	if err := wsServer.writeFrame(2, mediaChunk); err != nil {
-		t.Fatalf("writeFrame error: %v", err)
-	}
+	writeErrCh := make(chan error, 1)
+	go func() {
+		writeErrCh <- wsServer.writeFrame(2, mediaChunk)
+	}()
 
 	// 3. Client reads the response chunk
 	clientBuf := make([]byte, 6000)
@@ -842,6 +844,9 @@ func TestPipeWSTunnel_MediaResponsive(t *testing.T) {
 			t.Fatalf("client read error: %v (read %d)", err, totalRead)
 		}
 		totalRead += n
+	}
+	if err := <-writeErrCh; err != nil {
+		t.Fatalf("writeFrame error: %v", err)
 	}
 
 	if totalRead != len(mediaChunk) {
@@ -1132,18 +1137,22 @@ func TestPipeWSTunnel_MediaIdlePingThenUploadDoesNotStall(t *testing.T) {
 	default:
 	}
 
-	// 2. Now send real >=1KB request; server replies >=4KB promptly
+	// 2. Now send real >=1KB request; server replies >=4KB promptly concurrently with client read
 	sendIntermediate(1500)
 	wsServer := &wsConn{conn: serverConn, r: bufio.NewReader(serverConn), host: "srv"}
 	mediaChunk := make([]byte, 5000)
-	if err := wsServer.writeFrame(2, mediaChunk); err != nil {
-		t.Fatalf("server writeFrame: %v", err)
-	}
+	writeErrCh := make(chan error, 1)
+	go func() {
+		writeErrCh <- wsServer.writeFrame(2, mediaChunk)
+	}()
 
 	replyBuf := make([]byte, 6000)
 	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := io.ReadFull(clientConn, replyBuf[:len(mediaChunk)]); err != nil {
 		t.Fatalf("client ReadFull: %v", err)
+	}
+	if err := <-writeErrCh; err != nil {
+		t.Fatalf("server writeFrame: %v", err)
 	}
 	if globalMediaCircuitBreaker.IsBlocked(2) {
 		t.Fatal("media circuit breaker must remain unblocked after idle ping + responsive transfer")
@@ -1991,4 +2000,261 @@ func TestResolveInitDCTarget_ExplicitTestDC(t *testing.T) {
 	if !parsed || dc != 4 || isTest {
 		t.Fatalf("DC 10004 (no test endpoint): got dc=%d test=%t parsed=%t, want (4, false, false)", dc, isTest, parsed)
 	}
+}
+
+func writeMaskedServerWSHeader(w io.Writer, fin bool, op byte, payloadLen int, mask [4]byte) error {
+	var hdr [14]byte
+	hdr[0] = op & 0x0f
+	if fin {
+		hdr[0] |= 0x80
+	}
+	hLen := 2
+	switch {
+	case payloadLen < 126:
+		hdr[1] = 0x80 | byte(payloadLen)
+	case payloadLen <= 65535:
+		hdr[1] = 0x80 | 126
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(payloadLen))
+		hLen = 4
+	default:
+		hdr[1] = 0x80 | 127
+		binary.BigEndian.PutUint64(hdr[2:10], uint64(payloadLen))
+		hLen = 10
+	}
+	copy(hdr[hLen:hLen+4], mask[:])
+	hLen += 4
+	_, err := w.Write(hdr[:hLen])
+	return err
+}
+
+func TestPipeWSTunnel_MediaStreamsBeforeFINAndControlFrames(t *testing.T) {
+	routeHealthMu.Lock()
+	oldRH := routeHealth
+	routeHealth = map[string]routeHealthState{}
+	routeHealthMu.Unlock()
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	globalMediaCircuitBreaker.Reset()
+	defer func() {
+		globalMediaCircuitBreaker.Reset()
+		routeHealthMu.Lock()
+		routeHealth = oldRH
+		routeHealthMu.Unlock()
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+	}()
+
+	t.Run("StreamsChunksBeforeFINWithMaskedInterleavedPing", func(t *testing.T) {
+		clientConn, proxyClient := net.Pipe()
+		serverConn, proxyServer := net.Pipe()
+		defer clientConn.Close()
+		defer serverConn.Close()
+
+		init := makeObfuscatedInit(t, -2, 0xEEEEEEEE)
+		ws := &wsConn{
+			conn: proxyServer,
+			r:    bufio.NewReader(proxyServer),
+			host: "kws2.stream-test.invalid",
+		}
+
+		tunnelDone := make(chan struct{})
+		go func() {
+			defer close(tunnelDone)
+			pipeWSTunnel(proxyClient, ws, init, 9301, 2, true, "149.154.167.220", false)
+		}()
+
+		const frag1Len = 24576
+		const preTailBytes = 18000
+		const frag2Len = 1024
+		totalMedia := frag1Len + frag2Len
+		expected := make([]byte, totalMedia)
+		for i := range expected {
+			expected[i] = byte((i*7 + 13) % 251)
+		}
+
+		wsServer := &wsConn{conn: serverConn, r: bufio.NewReader(serverConn), host: "srv"}
+		pongCh := make(chan []byte, 1)
+		go func() {
+			for {
+				op, pl, bufPtr, err := wsServer.readFrame()
+				if err != nil {
+					releaseFrame(bufPtr)
+					return
+				}
+				if op == 10 {
+					cp := append([]byte(nil), pl...)
+					select {
+					case pongCh <- cp:
+					default:
+					}
+				}
+				releaseFrame(bufPtr)
+			}
+		}()
+
+		releaseTail := make(chan struct{})
+		serverErr := make(chan error, 1)
+		go func() {
+			mask1 := [4]byte{0x13, 0x57, 0x9b, 0xdf}
+			masked1 := make([]byte, frag1Len)
+			xorMask64(masked1, expected[:frag1Len], mask1)
+
+			if err := writeMaskedServerWSHeader(serverConn, false, 2, frag1Len, mask1); err != nil {
+				serverErr <- err
+				return
+			}
+			// Send only the first 18 KiB before waiting on releaseTail so client must
+			// observe >16 KiB streamed data before Frame 1 or Frame 2 FIN arrives.
+			if err := writeFull(serverConn, masked1[:preTailBytes]); err != nil {
+				serverErr <- err
+				return
+			}
+			<-releaseTail
+			if err := writeFull(serverConn, masked1[preTailBytes:]); err != nil {
+				serverErr <- err
+				return
+			}
+
+			// Interleave masked Ping between fragments and await Pong before continuation.
+			maskPing := [4]byte{0xa1, 0xb2, 0xc3, 0xd4}
+			pingPlain := []byte("ping")
+			pingMasked := make([]byte, len(pingPlain))
+			xorMask64(pingMasked, pingPlain, maskPing)
+			if err := writeMaskedServerWSHeader(serverConn, true, 9, len(pingPlain), maskPing); err != nil {
+				serverErr <- err
+				return
+			}
+			if err := writeFull(serverConn, pingMasked); err != nil {
+				serverErr <- err
+				return
+			}
+
+			mask2 := [4]byte{0x24, 0x68, 0xac, 0xf0}
+			masked2 := make([]byte, frag2Len)
+			xorMask64(masked2, expected[frag1Len:], mask2)
+			if err := writeMaskedServerWSHeader(serverConn, true, 0, frag2Len, mask2); err != nil {
+				serverErr <- err
+				return
+			}
+			serverErr <- writeFull(serverConn, masked2)
+		}()
+
+		got := make([]byte, totalMedia)
+		_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.ReadFull(clientConn, got[:mediaStreamChunkLimit]); err != nil {
+			close(releaseTail)
+			t.Fatalf("expected >=%d B streamed before FIN, err=%v", mediaStreamChunkLimit, err)
+		}
+		if !bytes.Equal(got[:mediaStreamChunkLimit], expected[:mediaStreamChunkLimit]) {
+			close(releaseTail)
+			t.Fatalf("first streamed chunk mismatch before FIN")
+		}
+
+		// Now unblock remaining Frame 1 tail, Ping, and Continuation Frame 2.
+		close(releaseTail)
+		if _, err := io.ReadFull(clientConn, got[mediaStreamChunkLimit:]); err != nil {
+			t.Fatalf("reading remaining fragmented payload failed: %v", err)
+		}
+		if !bytes.Equal(got, expected) {
+			t.Fatalf("reassembled multi-frame masked payload mismatch")
+		}
+
+		select {
+		case pong := <-pongCh:
+			if string(pong) != "ping" {
+				t.Fatalf("interleaved Pong payload = %q, want %q", pong, "ping")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("expected Pong reply to interleaved Ping between fragmented media frames")
+		}
+
+		if err := <-serverErr; err != nil {
+			t.Fatalf("mock server write failed: %v", err)
+		}
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		<-tunnelDone
+	})
+
+	t.Run("LiveChunkProgressDefersStallTimeout", func(t *testing.T) {
+		prevStall := getMediaStallTimeout()
+		setMediaStallTimeout(100 * time.Millisecond)
+		t.Cleanup(func() { setMediaStallTimeout(prevStall) })
+		globalMediaCircuitBreaker.Reset()
+
+		clientConn, proxyClient := net.Pipe()
+		serverConn, proxyServer := net.Pipe()
+		defer clientConn.Close()
+		defer serverConn.Close()
+
+		init := makeObfuscatedInit(t, -2, 0xEEEEEEEE)
+		ws := &wsConn{
+			conn: proxyServer,
+			r:    bufio.NewReader(proxyServer),
+			host: "kws2.drip-test.invalid",
+		}
+
+		go func() {
+			buf := make([]byte, 1024)
+			for {
+				if _, err := serverConn.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+
+		tunnelDone := make(chan struct{})
+		go func() {
+			defer close(tunnelDone)
+			pipeWSTunnel(proxyClient, ws, init, 9302, 2, true, "149.154.167.220", false)
+		}()
+
+		block, err := aes.NewCipher(init[8:40])
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := cipher.NewCTR(block, init[40:56])
+		stream.XORKeyStream(make([]byte, 64), make([]byte, 64))
+		pkt := make([]byte, 4+1500)
+		binary.LittleEndian.PutUint32(pkt[:4], 1500)
+		stream.XORKeyStream(pkt, pkt)
+		_ = clientConn.SetWriteDeadline(time.Now().Add(time.Second))
+		if _, err := clientConn.Write(pkt); err != nil {
+			t.Fatalf("client upload write: %v", err)
+		}
+
+		// Drip three 1 KiB chunks (total 3072 < mediaMinMeaningfulDown=4096) spaced
+		// 45ms apart so total duration (135ms) exceeds mediaStallTimeout (100ms),
+		// proving live downstream progress keeps lastDownNs fresh.
+		chunk := bytes.Repeat([]byte{0x5a}, 1024)
+		wsServer := &wsConn{conn: serverConn, r: bufio.NewReader(serverConn), host: "srv"}
+		writeDone := make(chan error, 1)
+		go func() {
+			for i := 0; i < 3; i++ {
+				time.Sleep(45 * time.Millisecond)
+				if err := wsServer.writeFrame(2, chunk); err != nil {
+					writeDone <- err
+					return
+				}
+			}
+			writeDone <- nil
+		}()
+
+		recv := make([]byte, 3*len(chunk))
+		_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.ReadFull(clientConn, recv); err != nil {
+			t.Fatalf("dripped media relay cut prematurely: %v", err)
+		}
+		if err := <-writeDone; err != nil {
+			t.Fatalf("mock drip write failed: %v", err)
+		}
+		if globalMediaCircuitBreaker.IsBlocked(2) {
+			t.Fatal("media circuit breaker must stay unblocked when chunks arrive continuously")
+		}
+		_ = clientConn.Close()
+		<-tunnelDone
+	})
 }

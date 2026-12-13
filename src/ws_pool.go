@@ -107,6 +107,7 @@ func (p *WsPool) ResetBackoff(dc int, isMedia bool, isTest bool) {
 // ResetAllBackoffs clears consecutive refill delays across every slot when
 // routing configuration or custom worker settings change.
 func (p *WsPool) ResetAllBackoffs() {
+	bumpNetworkEpoch()
 	if p == nil {
 		return
 	}
@@ -224,6 +225,7 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 				return
 			}
 
+			epoch := currentNetworkEpoch()
 			dialCtx, dialCancel := context.WithTimeout(p.ctx, 8*time.Second)
 			// Background refills must not feed the shared route-health table:
 			// they dial speculatively, and a parked front from a refill would
@@ -231,6 +233,12 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 			ws, err := dialTelegramWS(withBackgroundDial(dialCtx), dc, isMedia, isTest)
 			dialCancel()
 
+			if currentNetworkEpoch() != epoch {
+				if ws != nil {
+					_ = ws.Close()
+				}
+				return
+			}
 			if err != nil || ws == nil {
 				// Consecutive failure backoff: scale delay to prevent network/CPU thrashing,
 				// and defer to the earliest CF/worker cooldown expiry if all routes are paused.
@@ -252,7 +260,7 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 			sb.consecutive.Store(0)
 			sb.until.Store(0)
 
-			if int(p.size.Load()) <= 0 || p.ctx.Err() != nil {
+			if currentNetworkEpoch() != epoch || int(p.size.Load()) <= 0 || p.ctx.Err() != nil {
 				_ = ws.Close()
 				return
 			}
@@ -264,7 +272,7 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 			}
 			select {
 			case q <- entry:
-				if int(p.size.Load()) <= 0 || p.ctx.Err() != nil {
+				if currentNetworkEpoch() != epoch || int(p.size.Load()) <= 0 || p.ctx.Err() != nil {
 					p.drainAll()
 					return
 				}

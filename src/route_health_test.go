@@ -2146,3 +2146,80 @@ func TestOrderCFEdgeIPs_PrefixDeprioritizationAndDot99AndPool70s(t *testing.T) {
 		t.Fatalf("wsPoolMaxAge = %v, want 70s", wsPoolMaxAge)
 	}
 }
+
+func TestFrontCandidates_PrefersIdleMediaDomains(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	invalidateCfgFileCache("cf-priority")
+	invalidateCfgFileCache("cf-balance")
+	defer func() {
+		invalidateCfgFileCache("cf-priority")
+		invalidateCfgFileCache("cf-balance")
+		closeTestLogAndRestoreDir(origDir)
+	}()
+
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	oldChatGen := domainChatRankGen.Load()
+	oldMediaGen := domainMediaRankGen.Load()
+	defer func() {
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+		domainChatRankGen.Store(oldChatGen)
+		domainMediaRankGen.Store(oldMediaGen)
+	}()
+
+	dcDomainAffinityMu.Lock()
+	oldAff, hadAff := dcDomainAffinity[2]
+	delete(dcDomainAffinity, 2)
+	dcDomainAffinityMu.Unlock()
+	defer func() {
+		dcDomainAffinityMu.Lock()
+		if hadAff {
+			dcDomainAffinity[2] = oldAff
+		} else {
+			delete(dcDomainAffinity, 2)
+		}
+		dcDomainAffinityMu.Unlock()
+	}()
+
+	domains := []string{"fast-busy.example", "idle-second.example"}
+	// Both domains are healthy Tier-A in both scopes; fast-busy has lower RTT.
+	noteDomainDialRTTForScope("kws2.fast-busy.example", true, 30*time.Millisecond)
+	noteDomainDialRTTForScope("kws2.idle-second.example", true, 90*time.Millisecond)
+	noteDomainDialRTTForScope("kws2.fast-busy.example", false, 30*time.Millisecond)
+	noteDomainDialRTTForScope("kws2.idle-second.example", false, 90*time.Millisecond)
+
+	baseline := frontCandidatesForRaceForScope(2, true, domains, 0, 2)
+	if len(baseline) != 2 || baseline[0] != "kws2.fast-busy.example" {
+		t.Fatalf("baseline media candidates = %v, want fast-busy first", baseline)
+	}
+
+	releaseBusy := trackMediaFrontDial("kws2.fast-busy.example")
+	defer func() {
+		if releaseBusy != nil {
+			releaseBusy()
+		}
+	}()
+
+	mediaWithBusy := frontCandidatesForRaceForScope(2, true, domains, 0, 2)
+	if len(mediaWithBusy) != 2 || mediaWithBusy[0] != "kws2.idle-second.example" || mediaWithBusy[1] != "kws2.fast-busy.example" {
+		t.Fatalf("media candidates with active dial on fast-busy = %v, want [kws2.idle-second.example kws2.fast-busy.example]", mediaWithBusy)
+	}
+
+	// Chat scope must ignore mediaFrontDials contention and retain fastest Tier-A first.
+	chatWithMediaBusy := frontCandidatesForRaceForScope(2, false, domains, 0, 2)
+	if len(chatWithMediaBusy) != 2 || chatWithMediaBusy[0] != "kws2.fast-busy.example" {
+		t.Fatalf("chat candidates = %v, want kws2.fast-busy.example first regardless of media dials", chatWithMediaBusy)
+	}
+
+	releaseBusy()
+	releaseBusy = nil
+	restored := frontCandidatesForRaceForScope(2, true, domains, 0, 2)
+	if len(restored) != 2 || restored[0] != "kws2.fast-busy.example" {
+		t.Fatalf("restored media candidates after dial finish = %v, want kws2.fast-busy.example first", restored)
+	}
+}
