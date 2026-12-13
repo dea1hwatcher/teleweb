@@ -40,6 +40,7 @@ func noteOutboundProxyConfig(proxyURL, noProxy string) {
 	}
 	outboundSigMu.Unlock()
 	if changed {
+		bumpNetworkEpoch()
 		resetDoHIdleConnections()
 		resetH2IdleConnections()
 		if globalWsPool != nil {

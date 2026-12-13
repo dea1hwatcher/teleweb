@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -14,8 +15,9 @@ import (
 )
 
 func TestWsPool_Lifecycle(t *testing.T) {
-	tmpDir := t.TempDir()
-	t.Setenv("TELEWEB_DIR", tmpDir)
+	origBase := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer func() { closeTestLogAndRestoreDir(origBase) }()
 
 	if err := writePoolSize(3); err != nil {
 		t.Fatalf("failed to write pool size: %v", err)
@@ -520,4 +522,124 @@ func TestWsPoolRotate_PreservesHealthyAfterCooling(t *testing.T) {
 		t.Fatalf("expected healthy socket kws2.good-rotate.example after rotate, got %#v", got)
 	}
 	_ = got.Close()
+}
+
+func TestWsPoolRefill_DiscardsStaleEpochOnWake(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	invalidateCfgFileCache("doh_enabled")
+	invalidateCfgFileCache("cf-priority")
+	invalidateCfgFileCache("custom-cf-domain")
+	invalidateCfgFileCache("custom-cf-worker")
+	resetDoHOutage()
+
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	routeHealthMu.Lock()
+	oldRH := routeHealth
+	routeHealth = map[string]routeHealthState{}
+	routeHealthMu.Unlock()
+
+	origPool := globalWsPool
+	p := newWsPool(context.Background(), 1)
+	globalWsPool = p
+	defer func() {
+		p.Close()
+		globalWsPool = origPool
+		directDialFails.clear()
+		resetDoHOutage()
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+		routeHealthMu.Lock()
+		routeHealth = oldRH
+		routeHealthMu.Unlock()
+		invalidateCfgFileCache("doh_enabled")
+		invalidateCfgFileCache("cf-priority")
+		invalidateCfgFileCache("custom-cf-domain")
+		invalidateCfgFileCache("custom-cf-worker")
+		closeTestLogAndRestoreDir(origDir)
+	}()
+
+	if err := writeFlag("doh_enabled", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCFPriority(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCustomCFDomain("midwake.invalid"); err != nil {
+		t.Fatal(err)
+	}
+	// Block direct DC2 fallbacks so dialTelegramWS relies strictly on the CF front.
+	if pref := preferredIngressForDC(2); pref != "" {
+		directDialMarkFail(pref)
+	}
+	for _, cip := range candidateIngressesForDC(2) {
+		directDialMarkFail(cip)
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	reqArrived := make(chan struct{})
+	releaseResp := make(chan struct{})
+	var notifyOnce sync.Once
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 512)
+				_, _ = conn.Read(buf)
+				notifyOnce.Do(func() { close(reqArrived) })
+				<-releaseResp
+				_, _ = conn.Write([]byte("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+			}(c)
+		}
+	}()
+
+	dohEndpointsMu.Lock()
+	origEndpoints := append([]string(nil), dohEndpoints...)
+	dohEndpoints = []string{"http://" + ln.Addr().String() + "/dns-query"}
+	dohEndpointsMu.Unlock()
+	defer func() {
+		dohEndpointsMu.Lock()
+		dohEndpoints = origEndpoints
+		dohEndpointsMu.Unlock()
+	}()
+
+	p.Refill(2, false, false)
+	select {
+	case <-reqArrived:
+	case <-time.After(3 * time.Second):
+		close(releaseResp)
+		t.Fatal("timed out waiting for Refill to enter DoH dial")
+	}
+
+	// Simulate suspend/wake reset mid-dial, then let the pre-wake dial fail.
+	resetTransientStateOnWake("test-refill-mid-wake")
+	close(releaseResp)
+	p.refillWg.Wait()
+
+	sb := p.getSlotBackoff(poolSlot{dc: 2, isMedia: false, isTest: false})
+	if sb.consecutive.Load() != 0 || sb.until.Load() != 0 {
+		t.Fatalf("stale pre-wake Refill failure poisoned slot backoff: consecutive=%d until=%d", sb.consecutive.Load(), sb.until.Load())
+	}
+	if p.IdleCount() != 0 {
+		t.Fatalf("expected 0 idle pool sockets, got %d", p.IdleCount())
+	}
+	if domainIsDegradedForScope("midwake.invalid", false) {
+		t.Fatal("stale pre-wake dial failure degraded midwake.invalid in new epoch")
+	}
+	if isDoHInCooldown() {
+		t.Fatal("stale pre-wake DoH failure triggered outage cooldown in new epoch")
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,7 +53,6 @@ func TestDoH_ParsingAndCache(t *testing.T) {
 	oldBase := getBaseDir()
 	tmpDir := t.TempDir()
 	setBaseDir(tmpDir)
-	t.Setenv("TELEWEB_DIR", tmpDir)
 	invalidateCfgFileCache("doh_enabled")
 	dohCache.Delete("kws2.test.invalid")
 	t.Cleanup(func() {
@@ -175,7 +175,6 @@ func TestDoHOutageCooldown(t *testing.T) {
 	oldBase := getBaseDir()
 	tmpDir := t.TempDir()
 	setBaseDir(tmpDir)
-	t.Setenv("TELEWEB_DIR", tmpDir)
 	invalidateCfgFileCache("doh_enabled")
 	t.Cleanup(func() {
 		invalidateCfgFileCache("doh_enabled")
@@ -324,7 +323,6 @@ func TestResolveDoHRace_RejectsBogonAndPicksPublic(t *testing.T) {
 	oldBase := getBaseDir()
 	tmpDir := t.TempDir()
 	setBaseDir(tmpDir)
-	t.Setenv("TELEWEB_DIR", tmpDir)
 	invalidateCfgFileCache("doh_enabled")
 	origEndpoints := getDoHEndpoints()
 	resetDoHOutage()
@@ -448,7 +446,6 @@ func TestResolveHostIPv4_BogonFilterAndAnycastFallback(t *testing.T) {
 	oldBase := getBaseDir()
 	tmpDir := t.TempDir()
 	setBaseDir(tmpDir)
-	t.Setenv("TELEWEB_DIR", tmpDir)
 	invalidateCfgFileCache("doh_enabled")
 	invalidateCfgFileCache("custom-cf-worker")
 	invalidateCfgFileCache("custom-cf-domain")
@@ -667,4 +664,144 @@ func TestDialDoHConn_RespectsTightDeadline(t *testing.T) {
 	if time.Since(start) > 500*time.Millisecond {
 		t.Fatalf("dialDoHConn exceeded ctx deadline bound: took %v", time.Since(start))
 	}
+}
+
+func TestResolveDoHRace_DiscardsStaleEpochOnWake(t *testing.T) {
+	saved := map[any]any{}
+	dohCache.Range(func(k, v any) bool {
+		saved[k] = v
+		dohCache.Delete(k)
+		return true
+	})
+	resetDoHOutage()
+	origPool := globalWsPool
+	globalWsPool = nil
+	defer func() {
+		globalWsPool = origPool
+		resetDoHOutage()
+		dohCache.Range(func(k, _ any) bool { dohCache.Delete(k); return true })
+		for k, v := range saved {
+			dohCache.Store(k, v)
+		}
+	}()
+
+	var returnError bool
+	var mu sync.Mutex
+	var reqArrived chan struct{}
+	var releaseResp chan struct{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		arrived := reqArrived
+		rel := releaseResp
+		fail := returnError
+		mu.Unlock()
+		close(arrived)
+		<-rel
+
+		if fail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		var b dnsmessage.Builder
+		wire := buildTestWireAnswer(t, "stale-epoch.test.invalid", [4]byte{1, 2, 3, 4}, &b)
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(wire)
+	}))
+	defer srv.Close()
+
+	dohEndpointsMu.Lock()
+	origEndpoints := append([]string(nil), dohEndpoints...)
+	dohEndpoints = []string{srv.URL + "/dns-query"}
+	dohEndpointsMu.Unlock()
+	defer func() {
+		dohEndpointsMu.Lock()
+		dohEndpoints = origEndpoints
+		dohEndpointsMu.Unlock()
+	}()
+
+	// 1. In-flight DoH answer completing after wake must not populate dohCache.
+	mu.Lock()
+	returnError = false
+	reqArrived = make(chan struct{})
+	releaseResp = make(chan struct{})
+	mu.Unlock()
+
+	type resPair struct {
+		ips []netip.Addr
+		err error
+	}
+	resCh := make(chan resPair, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		ips, err := resolveDoHRace(ctx, "stale-epoch.test.invalid")
+		resCh <- resPair{ips: ips, err: err}
+	}()
+
+	<-reqArrived
+	resetTransientStateOnWake("test-doh-success-wake")
+	close(releaseResp)
+
+	got := <-resCh
+	if !errors.Is(got.err, errNetworkEpochChanged) || len(got.ips) != 0 {
+		t.Fatalf("resolveDoHRace after wake = (%v, %v), want errNetworkEpochChanged", got.ips, got.err)
+	}
+	if _, cached := dohCache.Load("stale-epoch.test.invalid"); cached {
+		t.Fatal("stale-epoch DoH response must not populate dohCache")
+	}
+
+	// 2. In-flight 503 failure completing after wake must not trigger DoH outage cooldown.
+	mu.Lock()
+	returnError = true
+	reqArrived = make(chan struct{})
+	releaseResp = make(chan struct{})
+	mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		ips, err := resolveDoHRace(ctx, "stale-epoch-err.test.invalid")
+		resCh <- resPair{ips: ips, err: err}
+	}()
+
+	<-reqArrived
+	resetTransientStateOnWake("test-doh-failure-wake")
+	close(releaseResp)
+
+	gotErr := <-resCh
+	if !errors.Is(gotErr.err, errNetworkEpochChanged) {
+		t.Fatalf("failed DoH after wake = %v, want errNetworkEpochChanged", gotErr.err)
+	}
+	if isDoHInCooldown() {
+		t.Fatal("pre-wake DoH 503 must not mark DoH outage cooldown in new epoch")
+	}
+}
+
+func buildTestWireAnswer(t *testing.T, host string, ip [4]byte, _ *dnsmessage.Builder) []byte {
+	t.Helper()
+	name := dnsmessage.MustNewName(host + ".")
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0, Response: true, RCode: dnsmessage.RCodeSuccess})
+	b.EnableCompression()
+	if err := b.StartQuestions(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Question(dnsmessage.Question{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.StartAnswers(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AResource(
+		dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 120},
+		dnsmessage.AResource{A: ip},
+	); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire
 }

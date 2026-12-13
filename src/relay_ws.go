@@ -974,10 +974,14 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 					return
 				case <-ticker.C:
 					since := mediaPendingSince.Load()
+					lastProgress := since
+					if downNs := lastDownNs.Load(); downNs > lastProgress {
+						lastProgress = downNs
+					}
 					if since > 0 &&
 						mediaPendingUp.Load() >= mediaMinPendingUp &&
 						mediaPendingDown.Load() < mediaMinMeaningfulDown &&
-						time.Since(time.Unix(0, since)) >= stallDur {
+						time.Since(time.Unix(0, lastProgress)) >= stallDur {
 						host := ""
 						if ws != nil {
 							host = ws.host
@@ -1030,14 +1034,31 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 	go func() {
 		defer wg.Done()
 		var lastReadDeadline time.Time
+		var lastReadTimeout time.Duration
 		var lastWriteDeadline time.Time
 		var frontProofRecorded bool
 		for {
-			if now := time.Now(); now.Sub(lastReadDeadline) > 30*time.Second {
-				_ = ws.conn.SetReadDeadline(now.Add(10 * time.Minute))
-				lastReadDeadline = now
+			readTimeout := 10 * time.Minute
+			if isMedia && (ws.streamFrameLeft > 0 || ws.streamFragmented) {
+				readTimeout = mediaMidFrameReadTimeout
 			}
-			op, payload, bufPtr, readErr := ws.readFrame()
+			now := time.Now()
+			if readTimeout != lastReadTimeout || now.Sub(lastReadDeadline) > 30*time.Second {
+				_ = ws.conn.SetReadDeadline(now.Add(readTimeout))
+				lastReadDeadline = now
+				lastReadTimeout = readTimeout
+			}
+			var (
+				op      byte
+				payload []byte
+				bufPtr  *[]byte
+				readErr error
+			)
+			if isMedia {
+				op, payload, bufPtr, readErr = ws.readMediaStreamChunk(atomic.LoadInt64(&downBytes) == 0)
+			} else {
+				op, payload, bufPtr, readErr = ws.readFrame()
+			}
 			if readErr != nil {
 				if !strings.Contains(readErr.Error(), "use of closed network connection") {
 					if !sawKeyNotFound.Load() {
@@ -1053,8 +1074,10 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 			case 2:
 				if len(payload) > 0 {
 					// Intercept 4-byte MTProto transport error from DC (e.g. -444 Invalid DC),
-					// including obfuscated2-encrypted first frames.
-					if atomic.LoadInt64(&downBytes) == 0 {
+					// including obfuscated2-encrypted first frames. Only inspect complete
+					// WebSocket messages so a partial 4-byte read from a large frame is
+					// never misclassified as a standalone transport error.
+					if atomic.LoadInt64(&downBytes) == 0 && (!isMedia || (ws.streamFrameLeft == 0 && !ws.streamFragmented)) {
 						code, matched := detectMTProtoTransportError(payload, initProto, s2cDecStream)
 						s2cDecStream = nil
 						if matched && code == -444 {
@@ -1166,6 +1189,30 @@ type wsConn struct {
 	fragOpcode byte
 	fragData   []byte
 	isWorker   bool
+
+	// Streaming state used exclusively by media tunnels so chunks up to 16 KiB
+	// reach the client immediately without waiting for FIN.
+	streamFrameLeft  uint64
+	streamOp         byte
+	streamMask       [4]byte
+	streamMasked     bool
+	streamMaskOffset uint64
+	streamFragmented bool
+	streamMsgBytes   uint64
+	streamErr        error
+}
+
+const (
+	mediaStreamChunkLimit    = 16 * 1024
+	mediaMidFrameReadTimeout = 45 * time.Second
+)
+
+type wsFrameHeader struct {
+	fin    bool
+	op     byte
+	masked bool
+	length uint64
+	mask   [4]byte
 }
 
 func pipeTCPToWSCount(src net.Conn, ws *wsConn, initial []byte, counter *int64, activity *atomic.Int64, onWrite ...func(n int)) error {
@@ -1300,7 +1347,8 @@ func (w *wsConn) writeFrame(op byte, p []byte) error {
 	if _, e := rand.Read(hBuf[hLen : hLen+4]); e != nil {
 		return e
 	}
-	mask := hBuf[hLen : hLen+4]
+	var maskArr [4]byte
+	copy(maskArr[:], hBuf[hLen:hLen+4])
 	hLen += 4
 
 	var frame []byte
@@ -1314,19 +1362,7 @@ func (w *wsConn) writeFrame(op byte, p []byte) error {
 	}
 	copy(frame[:hLen], hBuf[:hLen])
 	payload := frame[hLen:totalLen]
-
-	var m8 [8]byte
-	m8[0], m8[1], m8[2], m8[3] = mask[0], mask[1], mask[2], mask[3]
-	m8[4], m8[5], m8[6], m8[7] = mask[0], mask[1], mask[2], mask[3]
-	m64 := binary.NativeEndian.Uint64(m8[:])
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		w64 := binary.NativeEndian.Uint64(p[i:])
-		binary.NativeEndian.PutUint64(payload[i:], w64^m64)
-	}
-	for ; i < n; i++ {
-		payload[i] = p[i] ^ mask[i&3]
-	}
+	xorMask64(payload, p, maskArr)
 
 	// Large media frames on a slow uplink can take well over 10s to flush;
 	// scale the deadline with payload size so healthy transfers are not cut.
@@ -1364,39 +1400,187 @@ func releaseFrame(bufPtr *[]byte) {
 	}
 }
 
-func (w *wsConn) readFrame() (byte, []byte, *[]byte, error) {
+func xorMask64(dst, src []byte, mask [4]byte) {
+	n := len(src)
+	var m8 [8]byte
+	m8[0], m8[1], m8[2], m8[3] = mask[0], mask[1], mask[2], mask[3]
+	m8[4], m8[5], m8[6], m8[7] = mask[0], mask[1], mask[2], mask[3]
+	m64 := binary.NativeEndian.Uint64(m8[:])
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		w64 := binary.NativeEndian.Uint64(src[i:])
+		binary.NativeEndian.PutUint64(dst[i:], w64^m64)
+	}
+	for ; i < n; i++ {
+		dst[i] = src[i] ^ mask[i&3]
+	}
+}
+
+func rotateMask4(mask [4]byte, offset uint64) [4]byte {
+	shift := offset & 3
+	if shift == 0 {
+		return mask
+	}
+	var out [4]byte
+	for i := 0; i < 4; i++ {
+		out[i] = mask[(uint64(i)+shift)&3]
+	}
+	return out
+}
+
+func (w *wsConn) readFrameHeader() (wsFrameHeader, error) {
+	var h [2]byte
+	if _, err := io.ReadFull(w.r, h[:]); err != nil {
+		return wsFrameHeader{}, err
+	}
+	if h[0]&0x70 != 0 {
+		return wsFrameHeader{}, errors.New("unexpected WebSocket extension bits")
+	}
+	hdr := wsFrameHeader{
+		fin:    h[0]&0x80 != 0,
+		op:     h[0] & 0x0f,
+		masked: h[1]&0x80 != 0,
+		length: uint64(h[1] & 0x7f),
+	}
+	if hdr.length == 126 {
+		var x [2]byte
+		if _, err := io.ReadFull(w.r, x[:]); err != nil {
+			return wsFrameHeader{}, err
+		}
+		hdr.length = uint64(binary.BigEndian.Uint16(x[:]))
+	} else if hdr.length == 127 {
+		var x [8]byte
+		if _, err := io.ReadFull(w.r, x[:]); err != nil {
+			return wsFrameHeader{}, err
+		}
+		hdr.length = binary.BigEndian.Uint64(x[:])
+	}
+	if hdr.length > maxWSFrame {
+		return wsFrameHeader{}, fmt.Errorf("WebSocket frame exceeds %d bytes", maxWSFrame)
+	}
+	if hdr.op >= 8 && (!hdr.fin || hdr.length > 125) {
+		return wsFrameHeader{}, errors.New("invalid WebSocket control frame")
+	}
+	if hdr.masked {
+		if _, err := io.ReadFull(w.r, hdr.mask[:]); err != nil {
+			return wsFrameHeader{}, err
+		}
+	}
+	return hdr, nil
+}
+
+func (w *wsConn) readControlPayload(hdr wsFrameHeader) (byte, []byte, *[]byte, error) {
+	bufPtr := frameBufPool.Get().(*[]byte)
+	p := (*bufPtr)[:int(hdr.length)]
+	if _, err := io.ReadFull(w.r, p); err != nil {
+		frameBufPool.Put(bufPtr)
+		return 0, nil, nil, err
+	}
+	if hdr.masked {
+		xorMask64(p, p, hdr.mask)
+	}
+	return hdr.op, p, bufPtr, nil
+}
+
+// readMediaStreamChunk reads the next WebSocket control frame or up to 16 KiB
+// of an incoming data frame so media transfers stream before FIN arrives.
+func (w *wsConn) readMediaStreamChunk(requireCompleteSmall bool) (byte, []byte, *[]byte, error) {
 	for {
-		var h [2]byte
-		if _, err := io.ReadFull(w.r, h[:]); err != nil {
+		if w.streamErr != nil {
+			err := w.streamErr
+			w.streamErr = nil
+			if w.streamFrameLeft > 0 && errors.Is(err, io.EOF) {
+				return 0, nil, nil, io.ErrUnexpectedEOF
+			}
 			return 0, nil, nil, err
 		}
-		fin, op, masked := h[0]&0x80 != 0, h[0]&0x0f, h[1]&0x80 != 0
-		n := uint64(h[1] & 0x7f)
-		if n == 126 {
-			var x [2]byte
-			if _, err := io.ReadFull(w.r, x[:]); err != nil {
+		if w.streamFrameLeft == 0 {
+			hdr, err := w.readFrameHeader()
+			if err != nil {
 				return 0, nil, nil, err
 			}
-			n = uint64(binary.BigEndian.Uint16(x[:]))
-		} else if n == 127 {
-			var x [8]byte
-			if _, err := io.ReadFull(w.r, x[:]); err != nil {
-				return 0, nil, nil, err
+			// Control frames may interleave between fragmented data frames without
+			// perturbing the active fragment or message byte cursor.
+			if hdr.op >= 8 {
+				return w.readControlPayload(hdr)
 			}
-			n = binary.BigEndian.Uint64(x[:])
-		}
-		if n > maxWSFrame {
-			return 0, nil, nil, fmt.Errorf("WebSocket frame exceeds %d bytes", maxWSFrame)
-		}
-		if op >= 8 && (!fin || n > 125) {
-			return 0, nil, nil, errors.New("invalid WebSocket control frame")
-		}
-		var mask [4]byte
-		if masked {
-			if _, err := io.ReadFull(w.r, mask[:]); err != nil {
-				return 0, nil, nil, err
+			switch hdr.op {
+			case 1, 2:
+				if w.streamFragmented {
+					return 0, nil, nil, errors.New("new data frame before fragmented message completed")
+				}
+				w.streamMsgBytes = 0
+				w.streamOp = hdr.op
+			case 0:
+				if !w.streamFragmented {
+					return 0, nil, nil, errors.New("unexpected continuation frame")
+				}
+			default:
+				return 0, nil, nil, fmt.Errorf("unsupported WebSocket opcode %d", hdr.op)
+			}
+			if hdr.length > maxWSFrame-w.streamMsgBytes {
+				return 0, nil, nil, errors.New("fragmented WebSocket message too large")
+			}
+			w.streamMsgBytes += hdr.length
+			w.streamFragmented = !hdr.fin
+			w.streamFrameLeft = hdr.length
+			w.streamMasked = hdr.masked
+			w.streamMask = hdr.mask
+			w.streamMaskOffset = 0
+			if hdr.length == 0 {
+				continue
 			}
 		}
+
+		want := mediaStreamChunkLimit
+		if w.streamFrameLeft < uint64(want) {
+			want = int(w.streamFrameLeft)
+		}
+		bufPtr := frameBufPool.Get().(*[]byte)
+		p := (*bufPtr)[:want]
+		var (
+			n       int
+			readErr error
+		)
+		if requireCompleteSmall && w.streamFrameLeft <= 23 {
+			n, readErr = io.ReadFull(w.r, p)
+		} else {
+			n, readErr = w.r.Read(p)
+		}
+		if n > 0 {
+			chunk := p[:n]
+			if w.streamMasked {
+				xorMask64(chunk, chunk, rotateMask4(w.streamMask, w.streamMaskOffset))
+				w.streamMaskOffset += uint64(n)
+			}
+			w.streamFrameLeft -= uint64(n)
+			if readErr != nil {
+				w.streamErr = readErr
+			}
+			return w.streamOp, chunk, bufPtr, nil
+		}
+		frameBufPool.Put(bufPtr)
+		if readErr == nil {
+			readErr = io.ErrUnexpectedEOF
+		}
+		if w.streamFrameLeft > 0 && errors.Is(readErr, io.EOF) {
+			return 0, nil, nil, io.ErrUnexpectedEOF
+		}
+		return 0, nil, nil, readErr
+	}
+}
+
+func (w *wsConn) readFrame() (byte, []byte, *[]byte, error) {
+	for {
+		hdr, err := w.readFrameHeader()
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		// Control frames may be interleaved with fragmented data messages.
+		if hdr.op >= 8 {
+			return w.readControlPayload(hdr)
+		}
+		n := hdr.length
 		var p []byte
 		var bufPtr *[]byte
 		if n <= 64*1024 {
@@ -1411,16 +1595,10 @@ func (w *wsConn) readFrame() (byte, []byte, *[]byte, error) {
 			}
 			return 0, nil, nil, err
 		}
-		if masked {
-			for i := range p {
-				p[i] ^= mask[i&3]
-			}
+		if hdr.masked {
+			xorMask64(p, p, hdr.mask)
 		}
-		// Control frames may be interleaved with fragmented data messages.
-		if op >= 8 {
-			return op, p, bufPtr, nil
-		}
-		switch op {
+		switch hdr.op {
 		case 1, 2:
 			if w.fragOpcode != 0 {
 				if bufPtr != nil {
@@ -1428,10 +1606,10 @@ func (w *wsConn) readFrame() (byte, []byte, *[]byte, error) {
 				}
 				return 0, nil, nil, errors.New("new data frame before fragmented message completed")
 			}
-			if fin {
-				return op, p, bufPtr, nil
+			if hdr.fin {
+				return hdr.op, p, bufPtr, nil
 			}
-			w.fragOpcode, w.fragData = op, append([]byte(nil), p...)
+			w.fragOpcode, w.fragData = hdr.op, append([]byte(nil), p...)
 			if bufPtr != nil {
 				frameBufPool.Put(bufPtr)
 			}
@@ -1452,7 +1630,7 @@ func (w *wsConn) readFrame() (byte, []byte, *[]byte, error) {
 			if bufPtr != nil {
 				frameBufPool.Put(bufPtr)
 			}
-			if fin {
+			if hdr.fin {
 				outOp, out := w.fragOpcode, w.fragData
 				w.fragOpcode, w.fragData = 0, nil
 				return outOp, out, nil, nil
@@ -1461,7 +1639,7 @@ func (w *wsConn) readFrame() (byte, []byte, *[]byte, error) {
 			if bufPtr != nil {
 				frameBufPool.Put(bufPtr)
 			}
-			return 0, nil, nil, fmt.Errorf("unsupported WebSocket opcode %d", op)
+			return 0, nil, nil, fmt.Errorf("unsupported WebSocket opcode %d", hdr.op)
 		}
 	}
 }
