@@ -230,6 +230,7 @@ func raceCandidates(ctx context.Context, candidates []dialCandidate, stagger tim
 		return ws, candidates[0].name, err
 	}
 
+	epoch := currentNetworkEpoch()
 	raceCtx, cancelAll := context.WithCancel(ctx)
 	defer cancelAll()
 
@@ -240,12 +241,26 @@ func raceCandidates(ctx context.Context, candidates []dialCandidate, stagger tim
 	}
 
 	resCh := make(chan raceRes, len(candidates))
+	drainRest := func(rem int) {
+		if rem <= 0 {
+			return
+		}
+		go func() {
+			for i := 0; i < rem; i++ {
+				r := <-resCh
+				if r.ws != nil {
+					_ = r.ws.Close()
+				}
+			}
+		}()
+	}
+
 	nextIdx := 0
 	active := 0
 	var errorsSeen []string
 
 	startNext := func() bool {
-		if nextIdx >= len(candidates) || active >= maxParallel {
+		if currentNetworkEpoch() != epoch || nextIdx >= len(candidates) || active >= maxParallel {
 			return false
 		}
 		c := candidates[nextIdx]
@@ -266,19 +281,15 @@ func raceCandidates(ctx context.Context, candidates []dialCandidate, stagger tim
 	for active > 0 || nextIdx < len(candidates) {
 		select {
 		case <-raceCtx.Done():
-			if active > 0 {
-				go func(rem int) {
-					for i := 0; i < rem; i++ {
-						r := <-resCh
-						if r.ws != nil {
-							_ = r.ws.Close()
-						}
-					}
-				}(active)
-			}
+			drainRest(active)
 			return nil, "", raceCtx.Err()
 
 		case <-timer.C:
+			if currentNetworkEpoch() != epoch {
+				cancelAll()
+				drainRest(active)
+				return nil, "", errNetworkEpochChanged
+			}
 			if active < maxParallel && nextIdx < len(candidates) {
 				startNext()
 			}
@@ -288,18 +299,17 @@ func raceCandidates(ctx context.Context, candidates []dialCandidate, stagger tim
 
 		case res := <-resCh:
 			active--
+			if currentNetworkEpoch() != epoch {
+				if res.ws != nil {
+					_ = res.ws.Close()
+				}
+				cancelAll()
+				drainRest(active)
+				return nil, "", errNetworkEpochChanged
+			}
 			if res.err == nil && res.ws != nil {
 				cancelAll()
-				if active > 0 {
-					go func(rem int) {
-						for i := 0; i < rem; i++ {
-							r := <-resCh
-							if r.ws != nil {
-								_ = r.ws.Close()
-							}
-						}
-					}(active)
-				}
+				drainRest(active)
 				return res.ws, res.cand.name, nil
 			}
 			errorsSeen = append(errorsSeen, fmt.Sprintf("%s: %v", res.cand.name, res.err))
@@ -330,6 +340,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 }
 
 func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*wsConn, error) {
+	epoch := currentNetworkEpoch()
 	hosts := wsHostsForDC(dc, isMedia)
 	if len(hosts) == 0 {
 		return nil, fmt.Errorf("unknown DC: %d", dc)
@@ -387,7 +398,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 		candWorker := dialCandidate{
 			name: fmt.Sprintf("cf-worker (%s)", workerHost),
 			dial: func(c context.Context) (*wsConn, error) {
-				return dialCFWorker(c, dc, dst, workerHost, isTest)
+				return dialCFWorkerForScope(c, dc, dst, workerHost, isTest, isMedia)
 			},
 		}
 		if cfPriority {
@@ -569,7 +580,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 					candPubWorker := dialCandidate{
 						name: fmt.Sprintf("cf-worker (%s)", w),
 						dial: func(c context.Context) (*wsConn, error) {
-							return dialCFWorker(c, dc, dst, w, false)
+							return dialCFWorkerForScope(c, dc, dst, w, false, isMedia)
 						},
 					}
 					workerCands = append(workerCands, candPubWorker)
@@ -596,6 +607,12 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 	ws, winningRoute, err := raceCandidates(ctx, candidates, 250*time.Millisecond, 3)
 	if err != nil {
 		return nil, err
+	}
+	if currentNetworkEpoch() != epoch {
+		if ws != nil {
+			_ = ws.Close()
+		}
+		return nil, errNetworkEpochChanged
 	}
 
 	logf("DC%d media=%t Happy Eyeballs winner: %s", dc, isMedia, winningRoute)
@@ -628,19 +645,32 @@ func extractWinningCFHost(winningRoute string) string {
 const (
 	maxConcurrentCFDials = 8
 	maxBackgroundCFDials = 2
+	maxMediaCFDials      = 4
 )
 
 var (
-	cfDialSem   = make(chan struct{}, maxConcurrentCFDials)
-	bgCFDialSem = make(chan struct{}, maxBackgroundCFDials)
+	cfDialSem      = make(chan struct{}, maxConcurrentCFDials)
+	bgCFDialSem    = make(chan struct{}, maxBackgroundCFDials)
+	mediaCFDialSem = make(chan struct{}, maxMediaCFDials)
 )
 
 func acquireCFDialSlot(ctx context.Context) (func(), error) {
-	bgAcquired := false
+	return acquireCFDialSlotForScope(ctx, false)
+}
+
+// acquireCFDialSlotForScope bounds total concurrent Cloudflare handshakes while
+// isolating background pool refills (bgCFDialSem) and foreground media dials
+// (mediaCFDialSem) so burst downloads cannot starve urgent chat connects.
+func acquireCFDialSlotForScope(ctx context.Context, isMedia bool) (func(), error) {
+	var subSem chan struct{}
 	if isBackgroundDial(ctx) {
+		subSem = bgCFDialSem
+	} else if isMedia {
+		subSem = mediaCFDialSem
+	}
+	if subSem != nil {
 		select {
-		case bgCFDialSem <- struct{}{}:
-			bgAcquired = true
+		case subSem <- struct{}{}:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -649,13 +679,13 @@ func acquireCFDialSlot(ctx context.Context) (func(), error) {
 	case cfDialSem <- struct{}{}:
 		return func() {
 			<-cfDialSem
-			if bgAcquired {
-				<-bgCFDialSem
+			if subSem != nil {
+				<-subSem
 			}
 		}, nil
 	case <-ctx.Done():
-		if bgAcquired {
-			<-bgCFDialSem
+		if subSem != nil {
+			<-subSem
 		}
 		return nil, ctx.Err()
 	}
@@ -980,12 +1010,18 @@ func dialCFHost(ctx context.Context, resolver *net.Resolver, host string) (*wsCo
 	return dialCFHostForScope(ctx, resolver, host, false)
 }
 
+var errNetworkEpochChanged = errors.New("network epoch changed during dial")
+
 func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string, isMedia bool) (*wsConn, error) {
+	epoch := currentNetworkEpoch()
+	if isMedia {
+		defer trackMediaFrontDial(host)()
+	}
 	ips, err := resolveCloudflareIPv4(ctx, resolver, host, 1500*time.Millisecond, 1500*time.Millisecond)
 	if err != nil {
 		return nil, fmt.Errorf("DNS: %w", err)
 	}
-	release, err := acquireCFDialSlot(ctx)
+	release, err := acquireCFDialSlotForScope(ctx, isMedia)
 	if err != nil {
 		return nil, err
 	}
@@ -1004,7 +1040,7 @@ func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string
 				return false
 			}
 			rej := routeHTTPRejection(strings.ToLower(e.Error()))
-			if !escalated && rej != routeRejectNone && shouldPenalizeRoute(ctx, e) {
+			if !escalated && rej != routeRejectNone && currentNetworkEpoch() == epoch && shouldPenalizeRoute(ctx, e) {
 				noteRouteHTTPFailure(host, e)
 			}
 			// A rejected route will reject the next IP the same way: stop
@@ -1016,6 +1052,9 @@ func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string
 		},
 	})
 	if err != nil {
+		if currentNetworkEpoch() != epoch {
+			return nil, errNetworkEpochChanged
+		}
 		if ctx.Err() == nil && !isLocalNetworkDownError(err) {
 			rej := routeHTTPRejection(strings.ToLower(err.Error()))
 			penalize := shouldPenalizeRoute(ctx, err)
@@ -1027,6 +1066,10 @@ func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string
 			}
 		}
 		return nil, err
+	}
+	if currentNetworkEpoch() != epoch {
+		_ = ws.Close()
+		return nil, errNetworkEpochChanged
 	}
 	clearRouteHealth(host)
 	touchTLSEvasionHost(tlsEvasionHostKey(host, true))
@@ -1479,6 +1522,11 @@ func buildWorkerTarget(rawWorker, defaultPath, dstIP string, dc int) (host, reqP
 }
 
 func dialCFWorker(ctx context.Context, dc int, dstIP, worker string, isTest bool) (*wsConn, error) {
+	return dialCFWorkerForScope(ctx, dc, dstIP, worker, isTest, false)
+}
+
+func dialCFWorkerForScope(ctx context.Context, dc int, dstIP, worker string, isTest, isMedia bool) (*wsConn, error) {
+	epoch := currentNetworkEpoch()
 	worker = strings.TrimSpace(worker)
 	if worker == "" {
 		return nil, errors.New("worker is not configured")
@@ -1502,7 +1550,7 @@ func dialCFWorker(ctx context.Context, dc int, dstIP, worker string, isTest bool
 	// share cfDialSem: without this, a custom worker plus fronts plus a
 	// warm H2 pool could open far more concurrent Cloudflare handshakes than
 	// the 429 budget the cap was introduced to protect.
-	release, err := acquireCFDialSlot(ctx)
+	release, err := acquireCFDialSlotForScope(ctx, isMedia)
 	if err != nil {
 		return nil, err
 	}
@@ -1518,13 +1566,13 @@ func dialCFWorker(ctx context.Context, dc int, dstIP, worker string, isTest bool
 		onFailure: func(e error, _ bool) bool {
 			var rle *RateLimitError
 			if errors.As(e, &rle) {
-				if shouldPenalizeRoute(ctx, e) {
+				if currentNetworkEpoch() == epoch && shouldPenalizeRoute(ctx, e) {
 					markWorkerRateLimit(host, dc, rle)
 				}
 				return true
 			}
 			if routeHTTPRejection(strings.ToLower(e.Error())) == routeRejectForbidden {
-				if shouldPenalizeRoute(ctx, e) {
+				if currentNetworkEpoch() == epoch && shouldPenalizeRoute(ctx, e) {
 					markWorkerCooldownDC(host, 0, 5*time.Minute)
 				}
 				return true
@@ -1536,8 +1584,15 @@ func dialCFWorker(ctx context.Context, dc int, dstIP, worker string, isTest bool
 		},
 	})
 	if err == nil {
+		if currentNetworkEpoch() != epoch {
+			_ = ws.Close()
+			return nil, errNetworkEpochChanged
+		}
 		clearWorkerCooldown(host, dc)
 		return ws, nil
+	}
+	if currentNetworkEpoch() != epoch {
+		return nil, errNetworkEpochChanged
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()

@@ -207,6 +207,7 @@ func writeCustomCFDomain(d string) error {
 		invalidateCfgFileCache("custom-cf-domain")
 		invalidateCfgFileCache("cf-domains")
 		bumpAllDomainRankGens()
+		bumpNetworkEpoch()
 		return nil
 	}
 	if !domainPattern.MatchString(d) || strings.HasSuffix(d, ".web.telegram.org") || d == "web.telegram.org" {
@@ -217,6 +218,7 @@ func writeCustomCFDomain(d string) error {
 		invalidateCfgFileCache("custom-cf-domain")
 		invalidateCfgFileCache("cf-domains")
 		bumpAllDomainRankGens()
+		bumpNetworkEpoch()
 	}
 	return err
 }
@@ -271,6 +273,8 @@ func writeCustomCFWorker(w string) error {
 	}
 	if globalWsPool != nil {
 		globalWsPool.ResetAllBackoffs()
+	} else {
+		bumpNetworkEpoch()
 	}
 	return nil
 }

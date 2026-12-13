@@ -19,8 +19,13 @@ import (
 )
 
 func TestH2Media_ConfigAndReplyEncoding(t *testing.T) {
-	tmpDir := t.TempDir()
-	t.Setenv("TELEWEB_DIR", tmpDir)
+	origBase := getBaseDir()
+	setBaseDir(t.TempDir())
+	invalidateCfgFileCache("h2_media_enabled")
+	t.Cleanup(func() {
+		invalidateCfgFileCache("h2_media_enabled")
+		closeTestLogAndRestoreDir(origBase)
+	})
 
 	if readH2MediaEnabled() {
 		t.Fatalf("expected false default for h2_media_enabled")
@@ -311,7 +316,11 @@ func TestH2Preflight_RejectsNon2xxAndFallsBack(t *testing.T) {
 	origLog := logFile
 	logFile = nil
 	logMu.Unlock()
+	invalidateCfgFileCache("h2_media_enabled")
+	invalidateCfgFileCache("cf-domains")
 	defer func() {
+		invalidateCfgFileCache("h2_media_enabled")
+		invalidateCfgFileCache("cf-domains")
 		setBaseDir(origBase)
 		logMu.Lock()
 		if logFile != nil && logFile != origLog {
@@ -320,7 +329,6 @@ func TestH2Preflight_RejectsNon2xxAndFallsBack(t *testing.T) {
 		logFile = origLog
 		logMu.Unlock()
 	}()
-	t.Setenv("TELEWEB_DIR", tmpDir)
 
 	if err := os.WriteFile(path("h2_media_enabled"), []byte("1"), 0600); err != nil {
 		t.Fatal(err)

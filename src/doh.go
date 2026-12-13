@@ -371,6 +371,7 @@ func resolveDoHRace(ctx context.Context, host string) ([]netip.Addr, error) {
 	}
 
 	// 2. Parallel race across RFC 8484 endpoints
+	epoch := currentNetworkEpoch()
 	client := getDoHClient()
 	type raceResult struct {
 		ips []netip.Addr
@@ -441,6 +442,9 @@ func resolveDoHRace(ctx context.Context, host string) ([]netip.Addr, error) {
 	select {
 	case res, ok := <-results:
 		if ok && len(res.ips) > 0 {
+			if currentNetworkEpoch() != epoch {
+				return nil, errNetworkEpochChanged
+			}
 			markDoHSuccess()
 			ttlSec := res.ttl
 			if ttlSec < 60 {
@@ -459,6 +463,9 @@ func resolveDoHRace(ctx context.Context, host string) ([]netip.Addr, error) {
 		return nil, ctx.Err()
 	}
 
+	if currentNetworkEpoch() != epoch {
+		return nil, errNetworkEpochChanged
+	}
 	markDoHOutage()
 	return nil, fmt.Errorf("all DoH endpoints failed for %s", host)
 }
