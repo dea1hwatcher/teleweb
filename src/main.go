@@ -75,6 +75,12 @@ var (
 			return &b
 		},
 	}
+	smallIOBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 4*1024)
+			return &b
+		},
+	}
 	frameBufPool = sync.Pool{
 		New: func() any {
 			b := make([]byte, 64*1024+14)
