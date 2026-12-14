@@ -599,6 +599,8 @@ func newMTProtoPacketFramer(initial []byte) (*mtprotoPacketFramer, error) {
 	return newMTProtoPacketFramerWithRaw(initial, true)
 }
 
+const mtprotoFramerInitCap = 4 * 1024
+
 func newMTProtoPacketFramerWithRaw(initial []byte, trackRaw bool) (*mtprotoPacketFramer, error) {
 	proto, _, stream, err := decryptMTProtoInit(initial)
 	if err != nil {
@@ -607,10 +609,10 @@ func newMTProtoPacketFramerWithRaw(initial []byte, trackRaw bool) (*mtprotoPacke
 	var rawBuf []byte
 	var initCopy []byte
 	if trackRaw {
-		rawBuf = make([]byte, 0, 64*1024)
+		rawBuf = make([]byte, 0, mtprotoFramerInitCap)
 		initCopy = append([]byte(nil), initial...)
 	}
-	plainBuf := make([]byte, 0, 64*1024)
+	plainBuf := make([]byte, 0, mtprotoFramerInitCap)
 	return &mtprotoPacketFramer{
 		proto:        proto,
 		stream:       stream,
@@ -714,23 +716,38 @@ func (f *mtprotoPacketFramer) shrinkBuffers() {
 // frames. This is the single framing loop shared by both transports, which
 // previously carried two divergent copies.
 func (f *mtprotoPacketFramer) popPackets() (frames, packets [][]byte, err error) {
+	return f.popPacketsMode(true, true)
+}
+
+func (f *mtprotoPacketFramer) popPacketsMode(wantFrames, wantPackets bool) (frames, packets [][]byte, err error) {
+	popped := false
 	for {
 		n, ready, err := f.nextPacketSize()
 		if err != nil {
+			if popped {
+				f.shrinkBuffers()
+			}
 			return frames, packets, err
 		}
 		if !ready {
+			if popped {
+				f.shrinkBuffers()
+			}
 			return frames, packets, nil
 		}
-		if len(f.raw) >= n {
-			frames = append(frames, f.raw[:n])
-		} else {
-			frames = append(frames, nil)
+		popped = true
+		if wantFrames {
+			if len(f.raw) >= n {
+				frames = append(frames, f.raw[:n])
+			} else {
+				frames = append(frames, nil)
+			}
 		}
-		packets = append(packets, f.plain[:n])
+		if wantPackets {
+			packets = append(packets, f.plain[:n])
+		}
 		f.raw = f.raw[min(n, len(f.raw)):]
 		f.plain = f.plain[n:]
-		f.shrinkBuffers()
 	}
 }
 
@@ -742,7 +759,7 @@ func (f *mtprotoPacketFramer) feed(encrypted []byte, ws *wsConn) error {
 	f.plain = append(f.plain, encrypted...)
 	f.stream.XORKeyStream(f.plain[prevPlain:], encrypted)
 	f.raw = append(f.raw, encrypted...)
-	frames, _, err := f.popPackets()
+	frames, _, err := f.popPacketsMode(true, false)
 	if err != nil {
 		return err
 	}

@@ -2258,3 +2258,28 @@ func TestPipeWSTunnel_MediaStreamsBeforeFINAndControlFrames(t *testing.T) {
 		<-tunnelDone
 	})
 }
+
+func TestAdaptiveRelayReader_StartsSmallPromotesOnceAndReleases(t *testing.T) {
+	r := newAdaptiveRelayReader()
+	defer r.release()
+
+	if len(r.buf()) != 4*1024 || r.promoted {
+		t.Fatalf("initial adaptive buffer = %d promoted=%t, want 4096 promoted=false", len(r.buf()), r.promoted)
+	}
+	// Partial reads (<4 KiB) keep the lightweight 4 KiB buffer.
+	r.growIfFull(128)
+	if len(r.buf()) != 4*1024 || r.promoted {
+		t.Fatalf("partial read unexpectedly promoted buffer: len=%d promoted=%t", len(r.buf()), r.promoted)
+	}
+	// First full 4 KiB read promotes to the 32 KiB ioBufPool buffer.
+	r.growIfFull(4 * 1024)
+	if len(r.buf()) != 32*1024 || !r.promoted {
+		t.Fatalf("full read buffer = %d promoted=%t, want 32768 promoted=true", len(r.buf()), r.promoted)
+	}
+	// Subsequent calls stay a no-op once promoted.
+	bufPtr := r.ptr
+	r.growIfFull(32 * 1024)
+	if r.ptr != bufPtr || len(r.buf()) != 32*1024 {
+		t.Fatal("already promoted reader must retain its 32 KiB buffer")
+	}
+}
