@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -704,4 +705,36 @@ func TestChooseNATPortRangeMulti_RespectsBothV4AndV6(t *testing.T) {
 	if hi >= 40000 || lo < 1024 || hi <= lo {
 		t.Fatalf("chosen NAT range [%d, %d] overlaps IPv6/IPv4 dynamic ports or violates floor", lo, hi)
 	}
+}
+
+func TestWinDivertConflictCoexistenceHelpers(t *testing.T) {
+	for _, match := range []string{"winws.exe", "WINWS2.EXE", `C:\zapret\bin\WinWs.exe`, "goodbyedpi.exe", "GoodByeDPI64.exe"} {
+		if !isThirdPartyWinDivertProcess(match) {
+			t.Errorf("isThirdPartyWinDivertProcess(%q) = false, want true", match)
+		}
+	}
+	for _, nonMatch := range []string{"", "teleweb.exe", "byedpi.exe", "ciadpi.exe", "winws_installer.exe", "svchost.exe"} {
+		if isThirdPartyWinDivertProcess(nonMatch) {
+			t.Errorf("isThirdPartyWinDivertProcess(%q) = true, want false", nonMatch)
+		}
+	}
+
+	if !canAttemptWinDivertUnload(fwpEInUse, false, false) {
+		t.Fatal("expected FWP_E_IN_USE with no third-party driver user to allow one-shot unload")
+	}
+	if !canAttemptWinDivertUnload(fmt.Errorf("wrapped: %w", fwpEAlreadyExists), false, false) {
+		t.Fatal("expected FWP_E_ALREADY_EXISTS with no third-party driver user to allow one-shot unload")
+	}
+	if canAttemptWinDivertUnload(fwpEInUse, true, false) {
+		t.Fatal("must NOT unload WinDivert service when another WinDivert bypass is running")
+	}
+	if canAttemptWinDivertUnload(fwpEInUse, false, true) {
+		t.Fatal("must NOT unload WinDivert service more than once per wdOpenHandle call")
+	}
+	if canAttemptWinDivertUnload(syscall.Errno(577), false, false) {
+		t.Fatal("non-WFP-conflict error (577 invalid image hash) must not attempt driver unload")
+	}
+
+	// Verify live Toolhelp32 snapshot helper runs safely without admin rights.
+	_ = hasOtherWinDivertBypassRunning()
 }

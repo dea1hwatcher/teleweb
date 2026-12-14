@@ -485,12 +485,7 @@ func updateModuleDescription(statusText string) {
 		out += "\n"
 	}
 
-	tmp := propPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(out), 0644); err == nil {
-		if err := os.Rename(tmp, propPath); err == nil {
-			lastWrittenDesc = fullDesc
-		} else {
-			_ = os.Remove(tmp)
-		}
+	if err := writeFileAtomic(propPath, []byte(out), 0644); err == nil {
+		lastWrittenDesc = fullDesc
 	}
 }

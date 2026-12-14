@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"gioui.org/app"
 	"gioui.org/op"
@@ -157,8 +158,38 @@ func TestSetupSystemTray(t *testing.T) {
 		t.Fatal("trayHwnd is 0!")
 	}
 
-	// Post tray click message; must handle smoothly without stalling
+	// Post tray click and TaskbarCreated restore messages; must handle smoothly without stalling.
 	procPostMessage.Call(hwnd, wmUserTray, 1, wmLButtonUp)
+	if taskbarName, err := windows.UTF16PtrFromString("TaskbarCreated"); err == nil {
+		if msgID, _, _ := procRegisterWindowMessage.Call(uintptr(unsafe.Pointer(taskbarName))); msgID != 0 {
+			procPostMessage.Call(hwnd, msgID, 0, 0)
+		}
+	}
+}
+
+func TestShouldRestoreTrayIcon(t *testing.T) {
+	const taskbarMsg = uint32(0xC042)
+	const validHwnd = uintptr(0x1234)
+
+	if !shouldRestoreTrayIcon(uintptr(taskbarMsg), taskbarMsg, validHwnd) {
+		t.Fatal("expected true when msg matches non-zero taskbarCreatedMsg and valid hwnd")
+	}
+	if shouldRestoreTrayIcon(0, 0, validHwnd) {
+		t.Fatal("WM_NULL (0) must never trigger tray restoration when registration returned 0")
+	}
+	if shouldRestoreTrayIcon(uintptr(taskbarMsg), taskbarMsg, 0) {
+		t.Fatal("zero hwnd must not trigger tray restoration")
+	}
+	if shouldRestoreTrayIcon(wmUserTray, taskbarMsg, validHwnd) {
+		t.Fatal("unrelated message must not trigger tray restoration")
+	}
+	// On 64-bit platforms, non-zero upper 32 bits must not alias low 32-bit message ID.
+	if ^uintptr(0) > 0xffffffff {
+		hiMsg := (uintptr(1) << 32) | uintptr(taskbarMsg)
+		if shouldRestoreTrayIcon(hiMsg, taskbarMsg, validHwnd) {
+			t.Fatal("message with non-zero upper bits must not match uint32 TaskbarCreated")
+		}
+	}
 }
 
 func TestApplyWindowsDarkThemeNoHwnd(t *testing.T) {
