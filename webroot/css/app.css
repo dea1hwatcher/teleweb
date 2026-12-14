@@ -966,96 +966,128 @@
 }
 
 /* ==========================================================================
-   Routing tab refresh (18.12.2026)
-   Scoped to #page-routing so the shared card/list separator rules and every
-   other tab stay byte-identical. Container boundaries are intentionally kept.
+   Routing tab & responsive bar (aligned to reference + container dividers)
    ========================================================================== */
-#page-routing .stack { gap: 14px; }
-#page-routing .card.compact-pad { padding: 16px; }
+@media (max-width: 400px) {
+  .app-bar {
+    padding-left: calc(14px + var(--left-inset));
+    gap: 2px;
+  }
+  .app-bar .title {
+    font-size: clamp(1.125rem, 4.9vw, 1.375rem);
+  }
+  .bar-actions {
+    gap: 0;
+  }
+  .mode-pill-body {
+    padding: 0 10px;
+    gap: 5px;
+  }
+}
 
-/* Quick profiles: icon over a left-aligned title, like the reference mock */
-#page-routing .preset-grid { gap: 8px; }
+#page-routing {
+  gap: 16px;
+}
+#page-routing .stack {
+  gap: 14px;
+}
+#page-routing .card,
+#page-routing .group {
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
+}
+#page-routing .card.compact-pad {
+  padding: 16px;
+}
+
+/* Quick profiles: outlined tiles with icon over left-aligned title + sub */
+#page-routing .preset-grid {
+  gap: 8px;
+}
 #page-routing .preset-btn {
   align-items: flex-start;
   justify-content: flex-start;
   text-align: left;
   padding: 12px;
-  min-height: 84px;
+  min-height: 82px;
   gap: 0;
-  border: 0;
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 72%, transparent);
   border-radius: var(--shape-large);
-  background: var(--md-sys-color-surface-container);
+  background: color-mix(in srgb, var(--md-sys-color-surface-container) 55%, transparent);
   color: var(--md-sys-color-on-surface);
 }
 #page-routing .preset-icon {
-  width: 30px;
-  height: 30px;
-  display: grid;
-  place-items: center;
-  margin-bottom: 6px;
-  border-radius: 9px;
-  background: var(--md-sys-color-surface-container-high);
-  color: var(--md-sys-color-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 8px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+#page-routing .preset-tilt {
+  transform: rotate(45deg);
 }
 #page-routing .preset-name {
   font-size: var(--ts-title-small);
   line-height: var(--lh-title-small);
   font-weight: var(--w-emph);
   letter-spacing: var(--tracking-title-small);
+  color: var(--md-sys-color-on-surface);
 }
 #page-routing .preset-sub {
   font-size: var(--ts-label-small);
   line-height: var(--lh-label-small);
   color: var(--md-sys-color-on-surface-variant);
-  margin-top: 1px;
+  margin-top: 2px;
 }
 
-#page-routing .subhead { color: var(--md-sys-color-on-surface); }
-
-/* RTT card: title and two compact pills on one row, hint underneath */
-#page-routing .rtt-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-#page-routing .rtt-head .subhead {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 0.8125rem;
-  line-height: 1.25;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+/* RTT card: title on row 1, equal-width icon pills on row 2, hint underneath */
+#page-routing .rtt-card {
+  gap: 12px;
 }
 #page-routing .rtt-actions {
   display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 10px;
 }
-#page-routing .rtt-actions .btn.compact {
-  min-height: 40px;
-  padding: 8px 9px;
-  font-size: 0.75rem;
-  line-height: var(--lh-label-medium);
-  letter-spacing: var(--tracking-label-medium);
+#page-routing .rtt-actions .btn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 48px;
+  padding: 8px 12px;
+  font-size: var(--ts-label-large);
+  line-height: var(--lh-label-large);
+  white-space: nowrap;
 }
-#page-routing .rtt-hint {
-  margin: 0;
-  font-size: var(--ts-body-small);
-  line-height: 1.4;
-  color: var(--md-sys-color-on-surface-variant);
+#page-routing .rtt-actions .btn.outlined {
+  border-color: var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface);
 }
-#page-routing .rtt-card .latency-empty { padding: 2px 0 0; }
+#page-routing .rtt-card .latency-empty {
+  text-align: left;
+  padding: 0;
+  line-height: 1.45;
+}
 
-/* Toggle rows: tighter rhythm, rounder icon wells, same row separators */
-#page-routing .list { gap: 2px; }
-#page-routing .list-item {
-  min-height: 52px;
-  padding: 6px 8px;
-  gap: 12px;
+/* Switch list: single rounded container card with hairline dividers between rows */
+#page-routing .list {
+  gap: 0;
+  padding: 4px 0;
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
+  border-radius: var(--shape-card);
+  overflow: hidden;
+}
+#page-routing .list > .list-item {
+  min-height: 56px;
+  padding: 8px 16px;
+  gap: 14px;
   background: transparent;
+  border-radius: 0;
+}
+#page-routing .list > .list-item:not(:last-child) {
+  border-bottom: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 48%, transparent);
+}
+#page-routing .list > .list-item:where(:first-child, :last-child, :only-child, :active) {
+  border-radius: 0;
 }
 #page-routing .li-icon {
   width: 36px;
@@ -1069,75 +1101,112 @@
   letter-spacing: var(--tracking-body-medium);
 }
 
-/* Address fields: filled boxes, compact labels, no extra chrome */
-#page-routing .group { gap: 10px; }
-#page-routing .field { gap: 4px; }
+/* Address fields: true M3 Outlined fields with notched top label */
+#page-routing .group {
+  gap: 12px;
+}
+#page-routing .field {
+  position: relative;
+  padding-top: 8px;
+  gap: 0;
+}
 #page-routing .field-label {
+  position: absolute;
+  top: 0;
+  left: 12px;
+  z-index: 2;
+  max-width: calc(100% - 24px);
+  padding: 0 4px;
+  background: var(--md-sys-color-surface-container-low);
   font-size: var(--ts-label-small);
-  line-height: var(--lh-label-small);
-  letter-spacing: var(--tracking-label-small);
+  line-height: 16px;
+  letter-spacing: 0.015em;
   font-weight: var(--w-medium);
-  padding: 0 2px;
+  color: var(--md-sys-color-on-surface-variant);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 #page-routing .field-box {
-  min-height: 52px;
+  min-height: 54px;
+  padding: 6px 6px 4px 14px;
   border-radius: var(--shape-large);
-  border-color: transparent;
-  background: var(--md-sys-color-surface-container);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 85%, transparent);
+  background: transparent;
+}
+#page-routing .field-box input,
+#page-routing .field-box select {
+  font-size: 0.9375rem;
 }
 #page-routing .field-box:has(input:focus-visible),
 #page-routing .field-box:has(select:focus-visible),
 #page-routing .field-box:focus-within {
   border-color: var(--md-sys-color-primary);
-  background: var(--md-sys-color-surface-container);
+  background: transparent;
   box-shadow: 0 0 0 1px var(--md-sys-color-primary);
 }
-#page-routing #saveConfigBtn { margin-top: 6px; }
+#page-routing .field:has(:focus-visible) .field-label,
+#page-routing .field:focus-within .field-label {
+  color: var(--md-sys-color-primary);
+}
+#page-routing .select-chevron {
+  color: var(--md-sys-color-on-surface-variant);
+}
+#page-routing .field-support {
+  padding: 6px 4px 0;
+}
+#page-routing #saveConfigBtn {
+  margin-top: 4px;
+}
 
-/* Traffic summary: total, split bar, two icon tiles */
+/* Traffic summary: total, split bar, two outlined icon tiles */
 #page-routing .traffic-summary {
   display: flex;
   flex-direction: column;
-  gap: 0;
-  padding: 2px 2px 0;
+  gap: 2px;
+  padding: 0 2px;
 }
 #page-routing .traffic-total {
   font-size: 2rem;
   line-height: 2.25rem;
-  font-weight: var(--w-bold);
-  letter-spacing: -0.03em;
+  font-weight: var(--w-emph);
+  letter-spacing: -0.02em;
   color: var(--md-sys-color-on-surface);
   font-variant-numeric: tabular-nums;
 }
 #page-routing .traffic-bar {
   display: flex;
-  height: 6px;
-  margin: 4px 0 6px;
+  gap: 2px;
+  height: 8px;
+  margin: 2px 0 6px;
   border-radius: var(--shape-full);
   overflow: hidden;
   background: var(--md-sys-color-surface-container-high);
 }
 #page-routing .traffic-bar-up {
   background: var(--md-sys-color-primary);
+  border-radius: var(--shape-full) 0 0 var(--shape-full);
   transition: width var(--dur-medium) var(--standard);
 }
 #page-routing .traffic-bar-down {
-  background: color-mix(in srgb, var(--md-sys-color-primary) 55%, transparent);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 50%, transparent);
+  border-radius: 0 var(--shape-full) var(--shape-full) 0;
   transition: width var(--dur-medium) var(--standard);
 }
 #page-routing .traffic-tiles {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  gap: 10px;
 }
 #page-routing .traffic-tile {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 10px 12px;
+  padding: 12px;
   border-radius: var(--shape-large);
-  background: var(--md-sys-color-surface-container);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 65%, transparent);
+  background: color-mix(in srgb, var(--md-sys-color-surface-container) 55%, transparent);
 }
 #page-routing .traffic-tile-icon {
   width: 34px;
@@ -1160,20 +1229,10 @@
 }
 #page-routing .traffic-tile .stat-num {
   margin-top: 0;
-  font-size: 1.0625rem;
+  font-size: clamp(0.95rem, 4.2vw, 1.0625rem);
   line-height: 1.35;
   color: var(--md-sys-color-on-surface);
-}
-
-/* Narrow phones: keep the full RTT title, move the two pills to a second row */
-@media (max-width: 380px) {
-  #page-routing .rtt-head { flex-wrap: wrap; row-gap: 8px; }
-  #page-routing .rtt-head .subhead {
-    flex: 1 1 100%;
-    font-size: var(--ts-title-small);
-    white-space: normal;
-    overflow: visible;
-  }
-  #page-routing .rtt-actions { width: 100%; gap: 6px; }
-  #page-routing .rtt-actions .btn.compact { flex: 1 1 0; padding: 8px 10px; }
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
