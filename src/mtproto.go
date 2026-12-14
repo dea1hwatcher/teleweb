@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -79,21 +80,40 @@ var (
 		"149.154.167.41": 2, "149.154.167.43": 4, "149.154.167.50": 2, "149.154.167.51": 2, "149.154.167.52": 2, "149.154.167.91": 4, "149.154.167.92": 4,
 		"149.154.167.99": 2, "149.154.167.118": 4, "149.154.167.151": 2, "149.154.167.220": 2, "149.154.167.222": 2,
 		"149.154.167.223": 2, "149.154.167.255": 4, "149.154.162.123": 2, "149.154.164.250": 4, "149.154.165.111": 4, "149.154.166.120": 4,
-		"149.154.166.121": 4, "149.154.175.52": 1, "149.154.175.102": 3, "149.154.174.100": 1, "149.154.170.100": 5,
+		"149.154.166.121": 4, "149.154.175.52": 1, "149.154.175.102": 3, "149.154.174.100": 1, "149.154.174.200": 1, "149.154.175.209": 1,
+		"149.154.170.100": 5, "149.154.170.200": 5, "149.154.170.96": 5, "149.154.171.236": 5, "149.154.171.237": 5,
 		"149.154.171.5": 5, "91.108.56.100": 5, "91.108.56.102": 5, "91.108.56.118": 5, "91.108.56.128": 5, "91.108.56.151": 5,
 		cdn203IP: 203,
 	}
 
 	// sharedIngressIPs are endpoints that appear in more than one DC's
-	// candidate list. 149.154.174.100 is listed for both DC1 and DC3, so for
-	// them the destination IP says nothing authoritative about the DC and the
-	// tag parsed from the init header must win (a DC3 session to that ingress
-	// used to be re-labelled DC1 and rejected by the far side).
+	// candidate or WebSocket front list. Endpoints like 149.154.174.100,
+	// 149.154.174.200, and 149.154.175.209 serve both DC1 and DC3, so the
+	// destination IP says nothing authoritative about the DC and the tag parsed
+	// from the init header must win (a DC3 session to that ingress used to be
+	// re-labelled DC1 and rejected by the far side).
 	sharedIngressIPs = func() map[string]bool {
 		count := map[string]int{}
-		for _, spec := range dcSpecs {
-			for _, ip := range spec.candidates {
-				count[ip]++
+		allDCs := map[int]bool{}
+		for dc := range dcSpecs {
+			allDCs[dc] = true
+		}
+		for dc := range dcWSFronts {
+			allDCs[dc] = true
+		}
+		for dc := range allDCs {
+			seenForDC := map[string]bool{}
+			for _, ip := range dcSpecs[dc].candidates {
+				if ip != "" && !seenForDC[ip] {
+					seenForDC[ip] = true
+					count[ip]++
+				}
+			}
+			for _, front := range dcWSFronts[dc] {
+				if front.ip != "" && !seenForDC[front.ip] {
+					seenForDC[front.ip] = true
+					count[front.ip]++
+				}
 			}
 		}
 		shared := make(map[string]bool)
@@ -510,6 +530,129 @@ func wsHostsForDC(dc int, isMedia bool) []string {
 		return []string{alternate, primary}
 	}
 	return []string{primary, alternate}
+}
+
+// wsDirectHostNamesForDC returns the WebSocket hostnames suitable for a direct
+// Telegram WebSocket dial. Ordinary sessions must never try `-1` media hosts
+// (which reject normal auth key exchanges with -444), while media sessions try
+// `-1` first and fall back to the main cluster hostname.
+func wsDirectHostNamesForDC(dc int, isMedia bool) []string {
+	if dc < 1 || dc > 5 {
+		return nil
+	}
+	primary := fmt.Sprintf("kws%d.web.telegram.org", dc)
+	if !isMedia {
+		return []string{primary}
+	}
+	return []string{fmt.Sprintf("kws%d-1.web.telegram.org", dc), primary}
+}
+
+type wsFrontSpec struct {
+	ip        string
+	chatHost  string
+	mediaHost string
+}
+
+type directWSEndpoint struct {
+	ip   string
+	host string
+}
+
+// dcWSFronts lists Telegram's actual TLS/WSS frontends paired with the Host
+// header each IP serves. Native MTProto DC IPs (such as dcSpecs[dc].workerDst)
+// do not speak TLS/WebSocket and are kept separate from this table.
+var dcWSFronts = map[int][]wsFrontSpec{
+	1: {
+		{ip: "149.154.174.100", chatHost: "kws1.web.telegram.org", mediaHost: "kws1-1.web.telegram.org"},
+		{ip: "149.154.174.200", chatHost: "zws1.web.telegram.org", mediaHost: "zws1-1.web.telegram.org"},
+		{ip: "149.154.175.209", chatHost: "pluto.web.telegram.org", mediaHost: "pluto-1.web.telegram.org"},
+	},
+	2: {
+		{ip: "149.154.167.220", chatHost: "kws2.web.telegram.org", mediaHost: "kws2-1.web.telegram.org"},
+		{ip: "149.154.167.99", chatHost: "kws2.web.telegram.org", mediaHost: "kws2-1.web.telegram.org"},
+	},
+	3: {
+		{ip: "149.154.174.100", chatHost: "kws3.web.telegram.org", mediaHost: "kws3-1.web.telegram.org"},
+		{ip: "149.154.174.200", chatHost: "zws3.web.telegram.org", mediaHost: "zws3-1.web.telegram.org"},
+		{ip: "149.154.175.209", chatHost: "aurora.web.telegram.org", mediaHost: "aurora-1.web.telegram.org"},
+	},
+	4: {
+		{ip: "149.154.167.220", chatHost: "kws4.web.telegram.org", mediaHost: "kws4-1.web.telegram.org"},
+		{ip: "149.154.167.99", chatHost: "kws4.web.telegram.org", mediaHost: "kws4-1.web.telegram.org"},
+	},
+	5: {
+		{ip: "149.154.170.100", chatHost: "kws5.web.telegram.org", mediaHost: "kws5-1.web.telegram.org"},
+		{ip: "149.154.170.200", chatHost: "zws5.web.telegram.org", mediaHost: "zws5-1.web.telegram.org"},
+		{ip: "149.154.170.96", chatHost: "flora.web.telegram.org", mediaHost: "flora-1.web.telegram.org"},
+	},
+}
+
+func appendUniqueDirectEndpoint(dst []directWSEndpoint, seen map[directWSEndpoint]bool, ep directWSEndpoint) []directWSEndpoint {
+	if ep.ip == "" || ep.host == "" || seen[ep] {
+		return dst
+	}
+	seen[ep] = true
+	return append(dst, ep)
+}
+
+func directWSEndpointsForDC(dc int, isMedia, isTest bool, extraDNS ...directWSEndpoint) []directWSEndpoint {
+	var out []directWSEndpoint
+	seen := make(map[directWSEndpoint]bool, 8)
+	hosts := wsDirectHostNamesForDC(dc, isMedia)
+	if isTest {
+		if testIP := dcSpecs[dc].testIP; testIP != "" {
+			for _, h := range hosts {
+				out = appendUniqueDirectEndpoint(out, seen, directWSEndpoint{ip: testIP, host: h})
+			}
+		}
+		return out
+	}
+	if overrides := dcOverridesCached(); len(overrides) > 0 {
+		if ip, ok := overrides[dc]; ok && ip != "" {
+			for _, h := range hosts {
+				out = appendUniqueDirectEndpoint(out, seen, directWSEndpoint{ip: ip, host: h})
+			}
+			return out
+		}
+	}
+	fronts := dcWSFronts[dc]
+	if isMedia {
+		for _, f := range fronts {
+			out = appendUniqueDirectEndpoint(out, seen, directWSEndpoint{ip: f.ip, host: f.mediaHost})
+		}
+	}
+	for _, f := range fronts {
+		out = appendUniqueDirectEndpoint(out, seen, directWSEndpoint{ip: f.ip, host: f.chatHost})
+	}
+	for _, ep := range extraDNS {
+		if !isMedia && strings.Contains(ep.host, "-1.") {
+			continue
+		}
+		out = appendUniqueDirectEndpoint(out, seen, ep)
+	}
+	return out
+}
+
+func directWSCheckIPsForDC(dc int) []string {
+	if overrides := dcOverridesCached(); len(overrides) > 0 {
+		if ip, ok := overrides[dc]; ok && ip != "" {
+			return []string{ip}
+		}
+	}
+	fronts := dcWSFronts[dc]
+	if len(fronts) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(fronts))
+	out := make([]string, 0, len(fronts))
+	for _, f := range fronts {
+		if f.ip == "" || seen[f.ip] {
+			continue
+		}
+		seen[f.ip] = true
+		out = append(out, f.ip)
+	}
+	return out
 }
 
 // cdn203IP is the CDN203 endpoint, shared by the worker ?dst= target and the
