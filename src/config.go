@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 func readEnabled() bool {
@@ -147,6 +149,71 @@ func readFlag(name string, defaultValue bool) bool {
 	return value == "1"
 }
 
+var atomicWriteLocks [32]sync.Mutex
+
+func atomicWriteMutexFor(dst string) *sync.Mutex {
+	clean := filepath.Clean(dst)
+	var h uint32 = 2166136261
+	for i := 0; i < len(clean); i++ {
+		h ^= uint32(clean[i])
+		h *= 16777619
+	}
+	return &atomicWriteLocks[h%uint32(len(atomicWriteLocks))]
+}
+
+// writeFileAtomic writes data to dst atomically via a unique temporary file in
+// the same directory, synced to disk and chmodded before renaming over dst.
+func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
+	mu := atomicWriteMutexFor(dst)
+	mu.Lock()
+	defer mu.Unlock()
+
+	dir := filepath.Dir(dst)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if len(data) > 0 {
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	for attempt := 0; ; attempt++ {
+		err = os.Rename(tmp, dst)
+		if err == nil {
+			break
+		}
+		if attempt >= 3 {
+			return err
+		}
+		if info, serr := os.Stat(dst); serr == nil && info.IsDir() {
+			return err
+		}
+		time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+	}
+	cleanup = false
+	return nil
+}
+
 func invalidateCfgFileCache(name string) {
 	cfgFileCache.mu.Lock()
 	cfgFileCache.gens[name]++
@@ -160,7 +227,7 @@ func writeFlag(name string, v bool) error {
 	if v {
 		value = "1\n"
 	}
-	err := os.WriteFile(path(name), []byte(value), 0600)
+	err := writeFileAtomic(path(name), []byte(value), 0600)
 	if err == nil {
 		invalidateCfgFileCache(name)
 	}
@@ -213,7 +280,7 @@ func writeCustomCFDomain(d string) error {
 	if !domainPattern.MatchString(d) || strings.HasSuffix(d, ".web.telegram.org") || d == "web.telegram.org" {
 		return fmt.Errorf("invalid domain: %s", d)
 	}
-	err := os.WriteFile(path("custom-cf-domain"), []byte(d+"\n"), 0600)
+	err := writeFileAtomic(path("custom-cf-domain"), []byte(d+"\n"), 0600)
 	if err == nil {
 		invalidateCfgFileCache("custom-cf-domain")
 		invalidateCfgFileCache("cf-domains")
@@ -260,7 +327,7 @@ func writeCustomCFWorker(w string) error {
 		_ = os.Remove(path("custom-cf-worker"))
 		invalidateCfgFileCache("custom-cf-worker")
 	} else {
-		if err := os.WriteFile(path("custom-cf-worker"), []byte(normalized+"\n"), 0600); err != nil {
+		if err := writeFileAtomic(path("custom-cf-worker"), []byte(normalized+"\n"), 0600); err != nil {
 			return err
 		}
 		invalidateCfgFileCache("custom-cf-worker")
@@ -386,7 +453,7 @@ func writeDCOverrides(raw string) error {
 		invalidateCfgFileCache("dc-override")
 		return nil
 	}
-	if err := os.WriteFile(path("dc-override"), []byte(formatted+"\n"), 0600); err != nil {
+	if err := writeFileAtomic(path("dc-override"), []byte(formatted+"\n"), 0600); err != nil {
 		return err
 	}
 	invalidateCfgFileCache("dc-override")

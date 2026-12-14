@@ -129,13 +129,65 @@ func explainWinDivertError(err error) error {
 			return fmt.Errorf("WinDivertOpen failed (ERROR_SERVICE_MARKED_FOR_DELETE 1072): WinDivert service is marked for deletion; please wait or restart TeleWEB: %w", err)
 		case 1753:
 			return fmt.Errorf("WinDivertOpen failed (ERROR_EPT_S_NOT_REGISTERED 1753): RPC endpoint mapper error (Base Filtering Engine not ready): %w", err)
-		case 0x80320009:
+		case uint32(fwpEAlreadyExists):
 			return fmt.Errorf("WinDivertOpen failed (FWP_E_ALREADY_EXISTS 0x80320009): WFP filter conflict with another filtering software: %w", err)
-		case 0x8032000A:
+		case uint32(fwpEInUse):
 			return fmt.Errorf("WinDivertOpen failed (FWP_E_IN_USE 0x8032000A): WFP filter object is still in use by Windows. Wait a few seconds or reboot: %w", err)
 		}
 	}
 	return fmt.Errorf("WinDivertOpen failed: %v (administrator rights and WinDivert.dll/.sys required)", err)
+}
+
+const (
+	fwpEAlreadyExists = syscall.Errno(0x80320009)
+	fwpEInUse         = syscall.Errno(0x8032000A)
+)
+
+func isThirdPartyWinDivertProcess(exeName string) bool {
+	// Normalize both Windows and forward slashes cleanly regardless of build host.
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(exeName), "\\", "/")))
+	switch base {
+	case "winws.exe", "winws2.exe", "goodbyedpi.exe", "goodbyedpi64.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasOtherWinDivertBypassRunning() bool {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil || snap == windows.InvalidHandle {
+		return false
+	}
+	defer windows.CloseHandle(snap)
+
+	selfPID := uint32(os.Getpid())
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if err := windows.Process32First(snap, &pe); err != nil {
+		return false
+	}
+	for {
+		if pe.ProcessID != selfPID && isThirdPartyWinDivertProcess(windows.UTF16ToString(pe.ExeFile[:])) {
+			return true
+		}
+		if err := windows.Process32Next(snap, &pe); err != nil {
+			break
+		}
+	}
+	return false
+}
+
+func shouldRecoverWinDivertOpenError(err error) bool {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	return errno == fwpEAlreadyExists || errno == fwpEInUse
+}
+
+func canAttemptWinDivertUnload(err error, otherBypassRunning, alreadyTriedUnload bool) bool {
+	return !alreadyTriedUnload && !otherBypassRunning && shouldRecoverWinDivertOpenError(err)
 }
 
 func wdOpenHandle(filter string) (uintptr, error) {
@@ -148,6 +200,7 @@ func wdOpenHandle(filter string) (uintptr, error) {
 	// uintptr leaves garbage in the high half and WinDivertOpen rejects it
 	// with ERROR_INVALID_PARAMETER.
 	const maxRetries = 4
+	unloadedStale := false
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		var h uintptr
 		var callErr error
@@ -166,6 +219,13 @@ func wdOpenHandle(filter string) (uintptr, error) {
 				time.Sleep(500 * time.Millisecond)
 				continue
 			}
+		}
+		if attempt < maxRetries-1 && canAttemptWinDivertUnload(callErr, hasOtherWinDivertBypassRunning(), unloadedStale) {
+			unloadedStale = true
+			logf("redirector: WinDivertOpen hit %v with no other WinDivert bypass running; stopping stale WinDivert driver and retrying", callErr)
+			tryUnloadWinDivertService()
+			time.Sleep(600 * time.Millisecond)
+			continue
 		}
 		return 0, explainWinDivertError(callErr)
 	}
@@ -1144,6 +1204,10 @@ func startRedirector() error {
 }
 
 func tryUnloadWinDivertService() {
+	if hasOtherWinDivertBypassRunning() {
+		logf("redirector: keeping WinDivert kernel service loaded (another WinDivert bypass is active)")
+		return
+	}
 	// Attempt to stop the WinDivert service gracefully so the Windows kernel
 	// unloads the driver and unlocks the .sys file from disk.
 	if m, err := mgr.Connect(); err == nil {
