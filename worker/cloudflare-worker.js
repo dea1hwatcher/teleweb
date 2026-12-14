@@ -26,7 +26,24 @@ const TELEGRAM_PORT = 443;
 const CONNECT_TIMEOUT_MS = 3000;
 const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 const MAX_PENDING_MESSAGES = 512;
+const WORKER_VERSION = "2026-12-14";
 const UTF8_ENCODER = new TextEncoder();
+
+function extractBinaryFrame(data) {
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    const blob = data;
+    return { size: blob.size, read: async () => new Uint8Array(await blob.arrayBuffer()) };
+  }
+  if (data instanceof ArrayBuffer) {
+    const copy = new Uint8Array(data.slice(0));
+    return { size: copy.byteLength, read: async () => copy };
+  }
+  if (ArrayBuffer.isView(data)) {
+    const copy = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+    return { size: copy.byteLength, read: async () => copy };
+  }
+  return null;
+}
 
 function timingSafeEqualString(a, b) {
   const bytesA = UTF8_ENCODER.encode(String(a));
@@ -64,7 +81,10 @@ export default {
       return new Response("not found", { status: 404 });
     }
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-      return new Response("expected a websocket upgrade", { status: 426 });
+      return new Response(`expected a websocket upgrade\nTeleWEB Worker ${WORKER_VERSION}\n`, {
+        status: 426,
+        headers: { "X-Teleweb-Worker": WORKER_VERSION },
+      });
     }
     const expectedToken = typeof env?.TELEWEB_TOKEN === "string" ? env.TELEWEB_TOKEN.trim() : "";
     if (expectedToken) {
@@ -130,24 +150,16 @@ export default {
     let pending = Promise.resolve();
     let pendingBytes = 0;
     let pendingMessages = 0;
+    let uploaded = 0;
 
     server.addEventListener("message", (event) => {
       if (closed) return;
-      const data = event.data;
-      const blob = typeof Blob !== "undefined" && data instanceof Blob;
-      if (!blob && !(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) {
+      const frame = extractBinaryFrame(event.data);
+      if (!frame) {
         shutdown(1003, "binary messages required");
         return;
       }
-      // Copy synchronously: the message buffer may be detached once the
-      // event handler returns, while `pending` writes it later. A view
-      // would forward truncated bytes and desynchronise the MTProto CTR
-      // stream. The Blob branch already materialises its copy in the
-      // async callback.
-      const chunk = blob ? null : data instanceof ArrayBuffer
-        ? new Uint8Array(data.slice(0))
-        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
-      const size = blob ? data.size : chunk.byteLength;
+      const size = frame.size;
       if (pendingBytes + size > MAX_PENDING_BYTES || pendingMessages >= MAX_PENDING_MESSAGES) {
         shutdown(1009, "Telegram write queue full");
         return;
@@ -157,9 +169,12 @@ export default {
       pending = pending
         .then(async () => {
           if (closed) return;
-          const bytes = chunk || new Uint8Array(await data.arrayBuffer());
+          const bytes = await frame.read();
           await writer.ready;
-          if (!closed) await writer.write(bytes);
+          if (!closed) {
+            await writer.write(bytes);
+            uploaded += bytes.byteLength;
+          }
         })
         .catch(() => shutdown(1011, "Telegram write failed"))
         .finally(() => {
@@ -173,16 +188,25 @@ export default {
 
     (async () => {
       const reader = upstream.readable.getReader();
+      let downloaded = 0;
       try {
         for (;;) {
           const { value, done } = await reader.read();
           if (done) break;
-          server.send(value);
+          if (value && value.byteLength > 0) {
+            downloaded += value.byteLength;
+            server.send(value);
+          }
         }
       } catch {
         shutdown(1011, "Telegram read failed");
       } finally {
         reader.releaseLock();
+      }
+      if (downloaded === 0 && !closed) {
+        console.warn(`Telegram ${destination} closed TCP before replying (client sent ${uploaded} bytes)`);
+        shutdown(1011, "Telegram closed before replying");
+        return;
       }
       shutdown();
     })();

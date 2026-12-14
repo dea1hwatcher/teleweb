@@ -542,6 +542,29 @@ func handleCDN203(c net.Conn, orig netip.AddrPort, init []byte, id int64) {
 			return
 		}
 	}
+
+	// Last-resort direct WebSocket over port 80 strictly to pinned CDN203 IP.
+	// Plaintext HTTP Upgrade carries no Origin/Telegram hostname, while MTProto
+	// inside remains Obfuscated2-encrypted.
+	dst80 := net.JoinHostPort(cdn203IP, "80")
+	if !cdn203BlockedRecently(dst80) {
+		ctx80, cancel80 := context.WithTimeout(context.Background(), 4*time.Second)
+		ws, err := dialCDN203PlainWS(ctx80, dst80)
+		cancel80()
+		if err == nil {
+			atomic.AddInt64(&wsCount, 1)
+			defer atomic.AddInt64(&wsCount, -1)
+			cdn203MarkReachable(dst80)
+			logf("conn #%d %s -> CDN203 (%s) via plaintext port 80 WebSocket fallback", id, orig, dst80)
+			defer ws.Close()
+			pipeWSTunnel(c, ws, init, id, 203, true, orig.Addr().String(), false)
+			return
+		}
+		if !isNeutralError(err) {
+			cdn203MarkFail(dst80)
+		}
+		logf("conn #%d CDN203: port 80 WebSocket fallback (%s) failed: %v", id, dst80, err)
+	}
 }
 
 // startIdleWatchdog closes the connection through onIdle once no bytes have
@@ -1131,6 +1154,9 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 				age := time.Since(startedAt)
 				if down == 0 || (wsCode != 0 && wsCode != 1000 && wsCode != 1001) {
 					logf("conn #%d DC%d WSS closed by %s: %s (age=%s up=%d down=%d)", id, dc, ws.host, detail, age.Round(time.Millisecond), up, down)
+				}
+				if ws != nil && ws.isWorker && wsCode == 1003 && strings.Contains(strings.ToLower(detail), "binary messages required") {
+					logf("conn #%d DC%d worker %s closed with 1003 (%s); redeploy worker/cloudflare-worker.js in Cloudflare Dashboard", id, dc, ws.host, detail)
 				}
 				if !sawKeyNotFound.Load() {
 					reportEarlyClose(routeKey(dc, isMedia), ws.host, fmt.Errorf("%s", detail), age, up, down)
