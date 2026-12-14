@@ -528,5 +528,5 @@ func writePoolSize(sz int) error {
 			globalWsPool.drainAll()
 		}
 	}
-	return os.WriteFile(path("pool_size"), []byte(strconv.Itoa(sz)), 0600)
+	return writeFileAtomic(path("pool_size"), []byte(strconv.Itoa(sz)), 0600)
 }

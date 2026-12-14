@@ -485,13 +485,7 @@ func writeStatus() {
 	if err != nil {
 		return
 	}
-	tmp := path("status.json.tmp")
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, path("status.json")); err != nil {
-		_ = os.Remove(tmp)
-	}
+	_ = writeFileAtomic(path("status.json"), b, 0600)
 }
 
 func executeAPICommand(q apiRequest) (any, error) {

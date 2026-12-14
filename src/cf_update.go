@@ -85,13 +85,7 @@ func saveRemoteCFDomainsCache(domains []string) {
 	}
 	ensureDir()
 	content := strings.Join(domains, "\n") + "\n"
-	tmp := path("cf-domains.remote.tmp")
-	if err := os.WriteFile(tmp, []byte(content), 0600); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, path("cf-domains.remote")); err != nil {
-		_ = os.Remove(tmp)
-	}
+	_ = writeFileAtomic(path("cf-domains.remote"), []byte(content), 0600)
 }
 
 func fetchCFDomainsFromURL(ctx context.Context, client *http.Client, targetURL string) ([]string, error) {
