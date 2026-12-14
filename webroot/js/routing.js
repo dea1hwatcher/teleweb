@@ -140,6 +140,16 @@ if ($("btnPresetBypass")) {
   });
 }
 
+function setBtnLabel(btn, text) {
+  if (!btn) return;
+  const lbl = btn.querySelector(".btn-label");
+  if (lbl) {
+    lbl.textContent = text;
+  } else {
+    btn.textContent = text;
+  }
+}
+
 // Network Latency Measurement Handler
 if ($("btnTestLatency")) {
   $("btnTestLatency").addEventListener("click", async () => {
@@ -149,7 +159,7 @@ if ($("btnTestLatency")) {
     if (!container) return;
     haptic(12);
     btn.disabled = true;
-    btn.textContent = "Замер…";
+    setBtnLabel(btn, "Замер…");
     if (prog) prog.classList.add("active");
     container.innerHTML = '<div class="latency-running">Выполняется замер RTT до узлов…</div>';
 
@@ -221,7 +231,7 @@ if ($("btnTestLatency")) {
     } finally {
       if (prog) prog.classList.remove("active");
       btn.disabled = false;
-      btn.textContent = "Замер RTT";
+      setBtnLabel(btn, "Замер RTT");
     }
   });
 }
@@ -232,7 +242,7 @@ if ($("btnNetRenew")) {
     const prog = $("rtt-progress");
     haptic(15);
     btn.disabled = true;
-    btn.textContent = "Смена IP…";
+    setBtnLabel(btn, "Смена IP…");
     if (prog) prog.classList.add("active");
     toast("Запрос смены IP от вышки сотовой связи…");
     try {
@@ -257,7 +267,7 @@ if ($("btnNetRenew")) {
     } finally {
       if (prog) prog.classList.remove("active");
       btn.disabled = false;
-      btn.textContent = "Сменить IP";
+      setBtnLabel(btn, "Сменить IP");
     }
   });
 }
