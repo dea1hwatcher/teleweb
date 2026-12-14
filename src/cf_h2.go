@@ -758,15 +758,15 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 	}()
 
 	// Read loop from client
-	bufPtr := ioBufPool.Get().(*[]byte)
-	defer ioBufPool.Put(bufPtr)
-	buf := *bufPtr
+	r := newAdaptiveRelayReader()
+	defer r.release()
 	var lastReadDeadline time.Time
 	for {
 		if now := time.Now(); now.Sub(lastReadDeadline) > 30*time.Second {
 			_ = c.SetReadDeadline(now.Add(3 * time.Minute))
 			lastReadDeadline = now
 		}
+		buf := r.buf()
 		nr, err := c.Read(buf)
 		if nr > 0 {
 			h2UpBytes.Add(int64(nr))
@@ -777,7 +777,8 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 			framer.plain = append(framer.plain, chunk...)
 			framer.stream.XORKeyStream(framer.plain[prevPlain:], chunk)
 
-			_, packets, perr := framer.popPackets()
+			_, packets, perr := framer.popPacketsMode(false, true)
+			r.growIfFull(nr)
 			if perr != nil {
 				// A framing error means the CTR stream desynchronised: the old
 				// loop silently swallowed it and kept decrypting garbage. Tear

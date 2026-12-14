@@ -826,3 +826,75 @@ func TestMTProtoReqPQMultiAndResPQValidation(t *testing.T) {
 		t.Fatal("wrong constructor must fail matchesResPQ")
 	}
 }
+
+func TestFramer_StartsCompactAndGrowsOnDemand(t *testing.T) {
+	init := make([]byte, 64)
+	for i := 0; i < 56; i++ {
+		init[i] = byte(i + 1)
+	}
+	block, err := aes.NewCipher(init[8:40])
+	if err != nil {
+		t.Fatal(err)
+	}
+	iv := make([]byte, 16)
+	copy(iv, init[40:56])
+	ctr := cipher.NewCTR(block, iv)
+	ctr.XORKeyStream(make([]byte, 56), make([]byte, 56))
+	plainTail := make([]byte, 8)
+	binary.LittleEndian.PutUint32(plainTail[:4], 0xEEEEEEEE)
+	binary.LittleEndian.PutUint16(plainTail[4:6], 2)
+	ctr.XORKeyStream(init[56:], plainTail)
+
+	f, err := newMTProtoPacketFramerWithRaw(init, true)
+	if err != nil {
+		t.Fatalf("newMTProtoPacketFramerWithRaw: %v", err)
+	}
+	if cap(f.rawStorage) != mtprotoFramerInitCap || cap(f.plainStorage) != mtprotoFramerInitCap {
+		t.Fatalf("expected %d B initial framer capacity, got raw=%d plain=%d", mtprotoFramerInitCap, cap(f.rawStorage), cap(f.plainStorage))
+	}
+
+	clientStream := cipher.NewCTR(block, init[40:56])
+	clientStream.XORKeyStream(make([]byte, 64), make([]byte, 64))
+
+	// Small chat packet (64B payload) must stay inside the initial 4 KiB backing.
+	smallPlain := make([]byte, 4+64)
+	binary.LittleEndian.PutUint32(smallPlain[:4], 64)
+	smallEnc := make([]byte, len(smallPlain))
+	clientStream.XORKeyStream(smallEnc, smallPlain)
+
+	f.plain = append(f.plain, smallEnc...)
+	f.stream.XORKeyStream(f.plain, smallEnc)
+	f.raw = append(f.raw, smallEnc...)
+	frames, packets, err := f.popPacketsMode(true, false)
+	if err != nil {
+		t.Fatalf("popPacketsMode small: %v", err)
+	}
+	if len(frames) != 1 || len(packets) != 0 {
+		t.Fatalf("want 1 frame and 0 packets when wantPackets=false, got %d / %d", len(frames), len(packets))
+	}
+	if cap(f.raw) != mtprotoFramerInitCap || cap(f.plain) != mtprotoFramerInitCap {
+		t.Fatalf("small chat packet expanded backing unnecessarily: rawCap=%d plainCap=%d", cap(f.raw), cap(f.plain))
+	}
+
+	// Large >128 KiB burst grows dynamically and shrinks back to 4 KiB once drained.
+	const bigLen = 140 * 1024
+	bigPlain := make([]byte, 4+bigLen)
+	binary.LittleEndian.PutUint32(bigPlain[:4], bigLen)
+	bigEnc := make([]byte, len(bigPlain))
+	clientStream.XORKeyStream(bigEnc, bigPlain)
+
+	prev := len(f.plain)
+	f.plain = append(f.plain, bigEnc...)
+	f.stream.XORKeyStream(f.plain[prev:], bigEnc)
+	f.raw = append(f.raw, bigEnc...)
+	frames, _, err = f.popPacketsMode(true, false)
+	if err != nil {
+		t.Fatalf("popPacketsMode large: %v", err)
+	}
+	if len(frames) != 1 || len(frames[0]) != 4+bigLen {
+		t.Fatalf("unexpected large frame count/len: %d", len(frames))
+	}
+	if cap(f.raw) != mtprotoFramerInitCap || cap(f.plain) != mtprotoFramerInitCap {
+		t.Fatalf("expected drain to shrink capacity back to %d, got rawCap=%d plainCap=%d", mtprotoFramerInitCap, cap(f.raw), cap(f.plain))
+	}
+}
