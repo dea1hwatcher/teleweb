@@ -643,3 +643,186 @@ func TestWsPoolRefill_DiscardsStaleEpochOnWake(t *testing.T) {
 		t.Fatal("stale pre-wake DoH failure triggered outage cooldown in new epoch")
 	}
 }
+
+func TestWsPoolRefill_ReplenishesSlotConsumedMidDial(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer closeTestLogAndRestoreDir(origDir)
+
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	routeHealthMu.Lock()
+	oldRH := routeHealth
+	routeHealth = map[string]routeHealthState{}
+	routeHealthMu.Unlock()
+	defer func() {
+		directDialFails.clear()
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+		routeHealthMu.Lock()
+		routeHealth = oldRH
+		routeHealthMu.Unlock()
+	}()
+
+	var dialSeq atomic.Int32
+	firstDialStarted := make(chan struct{})
+	releaseFirstDial := make(chan struct{})
+	var peerConns []net.Conn
+	var peersMu sync.Mutex
+	defer func() {
+		peersMu.Lock()
+		for _, c := range peerConns {
+			_ = c.Close()
+		}
+		peersMu.Unlock()
+	}()
+
+	p := newWsPool(context.Background(), 2)
+	p.dialFunc = func(ctx context.Context, dc int, isMedia, isTest bool) (*wsConn, error) {
+		n := dialSeq.Add(1)
+		if n == 1 {
+			close(firstDialStarted)
+			<-releaseFirstDial
+		}
+		a, b := net.Pipe()
+		peersMu.Lock()
+		peerConns = append(peerConns, b)
+		peersMu.Unlock()
+		return &wsConn{conn: a, host: "kws2.pool-replenish.invalid"}, nil
+	}
+	defer p.Close()
+
+	// Pre-seed 1 connection so initial Refill computes needed = 2 - 1 = 1.
+	seedA, seedB := net.Pipe()
+	defer seedB.Close()
+	q, _ := p.getQueue(poolSlot{dc: 2, isMedia: false, isTest: false})
+	q <- &poolEntry{
+		ws:        &wsConn{conn: seedA, host: "kws2.pool-replenish.invalid"},
+		createdAt: time.Now(),
+		domain:    "pool-replenish.invalid",
+		rankGen:   domainChatRankGen.Load(),
+	}
+
+	p.Refill(2, false, false)
+	<-firstDialStarted
+
+	// Concurrent Get() consumes the seeded socket while dial #1 is still in flight;
+	// its Refill() sees rf=1 and returns early.
+	got := p.Get(2, false, false)
+	if got == nil {
+		close(releaseFirstDial)
+		t.Fatal("expected Get() to pop the seeded socket")
+	}
+	_ = got.Close()
+
+	close(releaseFirstDial)
+	p.refillWg.Wait()
+
+	if idle := p.IdleCount(); idle != 2 {
+		t.Fatalf("expected Refill to replenish consumed slot up to pool size 2, got IdleCount=%d (dials=%d)", idle, dialSeq.Load())
+	}
+}
+
+func TestWsPoolRefill_RechecksCooldownBeforeNextBatchSlot(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	invalidateCfgFileCache("cf-domains")
+	invalidateCfgFileCache("custom-cf-worker")
+	defer func() {
+		directDialFails.clear()
+		invalidateCfgFileCache("cf-domains")
+		invalidateCfgFileCache("custom-cf-worker")
+		closeTestLogAndRestoreDir(origDir)
+	}()
+
+	domainHealthMu.Lock()
+	oldDH := domainHealth
+	domainHealth = map[string]domainHealthEntry{}
+	domainHealthMu.Unlock()
+	routeHealthMu.Lock()
+	oldRH := routeHealth
+	routeHealth = map[string]routeHealthState{}
+	routeHealthMu.Unlock()
+	key := routeKey(2, false)
+	oldCached, hadCached := cfHostCache.Load(key)
+	cfHostCache.Delete(key)
+	defer func() {
+		if hadCached {
+			cfHostCache.Store(key, oldCached)
+		} else {
+			cfHostCache.Delete(key)
+		}
+		directDialFails.clear()
+		domainHealthMu.Lock()
+		domainHealth = oldDH
+		domainHealthMu.Unlock()
+		routeHealthMu.Lock()
+		routeHealth = oldRH
+		routeHealthMu.Unlock()
+	}()
+
+	const testDom = "cooldown-recheck.invalid"
+	const testWorker = "cooldown-worker.invalid"
+	if err := os.WriteFile(path("cf-domains"), []byte(testDom+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	invalidateCfgFileCache("cf-domains")
+	prevWorker := readCustomCFWorker()
+	if err := writeCustomCFWorker(testWorker); err != nil {
+		t.Fatal(err)
+	}
+	clearWorkerCooldown(testWorker, 2)
+	markWorkerCooldownDC(testWorker, 2, 2*time.Minute)
+	cfHostCache.Delete(routeKey(2, false))
+	t.Cleanup(func() {
+		clearWorkerCooldown(testWorker, 2)
+		_ = writeCustomCFWorker(prevWorker)
+		cfHostCache.Delete(routeKey(2, false))
+	})
+	if pref := preferredIngressForDC(2); pref != "" {
+		directDialMarkFail(pref)
+	}
+	for _, cip := range candidateIngressesForDC(2) {
+		directDialMarkFail(cip)
+	}
+
+	var dialCount atomic.Int32
+	var peerConns []net.Conn
+	var peersMu sync.Mutex
+	defer func() {
+		peersMu.Lock()
+		for _, c := range peerConns {
+			_ = c.Close()
+		}
+		peersMu.Unlock()
+	}()
+
+	p := newWsPool(context.Background(), 2)
+	p.dialFunc = func(ctx context.Context, dc int, isMedia, isTest bool) (*wsConn, error) {
+		n := dialCount.Add(1)
+		if n == 1 {
+			// Simulate all routes entering cooldown during the first dial of a batch.
+			parkFront(frontHost(dc, testDom), 2*time.Minute, "mid-batch cooldown", nil)
+		}
+		a, b := net.Pipe()
+		peersMu.Lock()
+		peerConns = append(peerConns, b)
+		peersMu.Unlock()
+		return &wsConn{conn: a, host: frontHost(dc, testDom)}, nil
+	}
+	defer p.Close()
+
+	p.Refill(2, false, false)
+	p.refillWg.Wait()
+
+	if got := dialCount.Load(); got != 1 {
+		t.Fatalf("expected Refill to recheck cooldown before slot #2 and stop at 1 dial, got %d dials", got)
+	}
+	sb := p.getSlotBackoff(poolSlot{dc: 2, isMedia: false, isTest: false})
+	if sb.until.Load() == 0 {
+		t.Fatal("expected mid-batch cooldown detection to set slot backoff deadline")
+	}
+}

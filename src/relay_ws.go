@@ -611,51 +611,31 @@ func pipeTCPToTCP(c, remote net.Conn, id int64, dc int, onFinish func(up, down i
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() {
+	pump := func(src, dst net.Conn, sessBytes, totalBytes *int64) {
 		defer wg.Done()
-		bufPtr := ioBufPool.Get().(*[]byte)
-		defer ioBufPool.Put(bufPtr)
-		buf := *bufPtr
+		r := newAdaptiveRelayReader()
+		defer r.release()
 		for {
-			nr, err := c.Read(buf)
+			buf := r.buf()
+			nr, err := src.Read(buf)
 			if nr > 0 {
 				lastActivity.Store(time.Now().UnixNano())
-				if ew := writeFull(remote, buf[:nr]); ew != nil {
+				if ew := writeFull(dst, buf[:nr]); ew != nil {
 					closeBoth()
 					return
 				}
-				atomic.AddInt64(&upBytes, int64(nr))
-				atomic.AddInt64(&trafficUpBytes, int64(nr))
+				atomic.AddInt64(sessBytes, int64(nr))
+				atomic.AddInt64(totalBytes, int64(nr))
+				r.growIfFull(nr)
 			}
 			if err != nil {
-				directionDone(err, remote)
+				directionDone(err, dst)
 				return
 			}
 		}
-	}()
-
-	go func() {
-		defer wg.Done()
-		bufPtr := ioBufPool.Get().(*[]byte)
-		defer ioBufPool.Put(bufPtr)
-		buf := *bufPtr
-		for {
-			nr, err := remote.Read(buf)
-			if nr > 0 {
-				lastActivity.Store(time.Now().UnixNano())
-				if ew := writeFull(c, buf[:nr]); ew != nil {
-					closeBoth()
-					return
-				}
-				atomic.AddInt64(&downBytes, int64(nr))
-				atomic.AddInt64(&trafficDownBytes, int64(nr))
-			}
-			if err != nil {
-				directionDone(err, c)
-				return
-			}
-		}
-	}()
+	}
+	go pump(c, remote, &upBytes, &trafficUpBytes)
+	go pump(remote, c, &downBytes, &trafficDownBytes)
 	wg.Wait()
 	if onFinish != nil {
 		onFinish(atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
@@ -1127,6 +1107,7 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 					}
 					atomic.AddInt64(&downBytes, int64(len(payload)))
 					atomic.AddInt64(&trafficDownBytes, int64(len(payload)))
+					s2cDecStream = nil
 					if !frontProofRecorded && !sawKeyNotFound.Load() && ws != nil && !ws.isWorker && isCFFrontHost(ws.host) {
 						proofThreshold := int64(32)
 						if isMedia {
@@ -1215,15 +1196,51 @@ type wsFrameHeader struct {
 	mask   [4]byte
 }
 
+// adaptiveRelayReader starts with a compact 4 KiB buffer so idle and chat
+// connections stay lightweight, promoting once to a pooled 32 KiB buffer on
+// the first full read during bulk uploads.
+type adaptiveRelayReader struct {
+	ptr      *[]byte
+	promoted bool
+}
+
+func newAdaptiveRelayReader() adaptiveRelayReader {
+	return adaptiveRelayReader{ptr: smallIOBufPool.Get().(*[]byte)}
+}
+
+func (a *adaptiveRelayReader) buf() []byte {
+	return *a.ptr
+}
+
+func (a *adaptiveRelayReader) growIfFull(n int) {
+	if !a.promoted && a.ptr != nil && n == len(*a.ptr) {
+		smallIOBufPool.Put(a.ptr)
+		a.ptr = ioBufPool.Get().(*[]byte)
+		a.promoted = true
+	}
+}
+
+func (a *adaptiveRelayReader) release() {
+	if a.ptr == nil {
+		return
+	}
+	if a.promoted {
+		ioBufPool.Put(a.ptr)
+	} else {
+		smallIOBufPool.Put(a.ptr)
+	}
+	a.ptr = nil
+}
+
 func pipeTCPToWSCount(src net.Conn, ws *wsConn, initial []byte, counter *int64, activity *atomic.Int64, onWrite ...func(n int)) error {
 	framer, err := newMTProtoPacketFramer(initial)
 	if err != nil {
 		return err
 	}
-	bufPtr := ioBufPool.Get().(*[]byte)
-	defer ioBufPool.Put(bufPtr)
-	buf := *bufPtr
+	r := newAdaptiveRelayReader()
+	defer r.release()
 	for {
+		buf := r.buf()
 		n, readErr := src.Read(buf)
 		if n > 0 {
 			if activity != nil {
@@ -1239,6 +1256,7 @@ func pipeTCPToWSCount(src net.Conn, ws *wsConn, initial []byte, counter *int64, 
 			if err := framer.feed(buf[:n], ws); err != nil {
 				return err
 			}
+			r.growIfFull(n)
 		}
 		if readErr != nil {
 			return readErr
