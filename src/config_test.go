@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -524,5 +525,81 @@ func TestConfigInvalidationAndWorkerValidation(t *testing.T) {
 	}
 	if got := readCustomCFWorker(); got != "good.workers.dev" {
 		t.Fatalf("invalid worker overwrite altered saved worker: got %q", got)
+	}
+}
+
+func TestWriteFileAtomic(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "cfg.txt")
+
+	if err := writeFileAtomic(dst, []byte("alpha\n"), 0600); err != nil {
+		t.Fatalf("initial writeFileAtomic error: %v", err)
+	}
+	b, err := os.ReadFile(dst)
+	if err != nil || string(b) != "alpha\n" {
+		t.Fatalf("initial read = (%q, %v), want (%q, nil)", b, err, "alpha\n")
+	}
+
+	if err := writeFileAtomic(dst, []byte("beta\n"), 0644); err != nil {
+		t.Fatalf("overwrite writeFileAtomic error: %v", err)
+	}
+	b, err = os.ReadFile(dst)
+	if err != nil || string(b) != "beta\n" {
+		t.Fatalf("overwrite read = (%q, %v), want (%q, nil)", b, err, "beta\n")
+	}
+
+	// Empty data write should succeed cleanly without leaving temp files.
+	if err := writeFileAtomic(dst, nil, 0600); err != nil {
+		t.Fatalf("empty writeFileAtomic error: %v", err)
+	}
+	b, err = os.ReadFile(dst)
+	if err != nil || len(b) != 0 {
+		t.Fatalf("empty read = (%q, %v), want empty", b, err)
+	}
+
+	// Failed rename (destination is an existing directory) must clean up temp file.
+	dirTarget := filepath.Join(dir, "occupied-dir")
+	if err := os.MkdirAll(filepath.Join(dirTarget, "keep"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(dirTarget, []byte("cannot-replace"), 0600); err == nil {
+		t.Fatalf("writeFileAtomic over directory unexpectedly succeeded")
+	}
+
+	// Concurrent writers to the same file must never drop or corrupt contents or leak temp files.
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload := "1\n"
+			if id%2 == 0 {
+				payload = "0\n"
+			}
+			if err := writeFileAtomic(dst, []byte(payload), 0600); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent writeFileAtomic error: %v", err)
+	}
+	b, err = os.ReadFile(dst)
+	if err != nil || (string(b) != "0\n" && string(b) != "1\n") {
+		t.Fatalf("post-concurrent read = (%q, %v), want 0\\n or 1\\n", b, err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("leftover temp file %q after writeFileAtomic", e.Name())
+		}
 	}
 }

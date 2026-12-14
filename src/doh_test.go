@@ -558,6 +558,25 @@ func TestResolveHostIPv4_BogonFilterAndAnycastFallback(t *testing.T) {
 				t.Fatalf("resolveCloudflareIPv4(%s) = %v, want %v", host, cfIPs, cfAnycastFallbackAddrs)
 			}
 		}
+		for _, addr := range cfAnycastFallbackAddrs {
+			if !isUsablePublicIPv4(addr) {
+				t.Fatalf("cfAnycastFallbackAddrs contains non-usable IPv4: %s", addr)
+			}
+		}
+		wantReserve := map[string]bool{
+			"8.6.112.6": false,
+			"8.47.69.6": false,
+		}
+		for _, addr := range cfAnycastFallbackAddrs {
+			if _, ok := wantReserve[addr.String()]; ok {
+				wantReserve[addr.String()] = true
+			}
+		}
+		for ip, found := range wantReserve {
+			if !found {
+				t.Fatalf("reserve Cloudflare anycast IP %s missing from cfAnycastFallbackAddrs", ip)
+			}
+		}
 
 		expired, expCancel := context.WithTimeout(context.Background(), time.Nanosecond)
 		defer expCancel()

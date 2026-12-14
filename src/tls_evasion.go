@@ -129,7 +129,7 @@ func writeTLSEvasionMode(raw string) error {
 		return fmt.Errorf("invalid tls_evasion mode: %q", raw)
 	}
 	ensureDir()
-	if err := os.WriteFile(path("tls_evasion"), []byte(mode+"\n"), 0600); err != nil {
+	if err := writeFileAtomic(path("tls_evasion"), []byte(mode+"\n"), 0600); err != nil {
 		return err
 	}
 	clearTLSEvasionState()

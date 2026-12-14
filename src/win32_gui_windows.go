@@ -33,32 +33,34 @@ var (
 	procCloseHandle     = kernel32.NewProc("CloseHandle")
 	procGetModuleHandle = kernel32.NewProc("GetModuleHandleW")
 
-	procFindWindow               = user32.NewProc("FindWindowW")
-	procShowWindow               = user32.NewProc("ShowWindow")
-	procShowWindowAsync          = user32.NewProc("ShowWindowAsync")
-	procSetFgWindow              = user32.NewProc("SetForegroundWindow")
-	procLoadIcon                 = user32.NewProc("LoadIconW")
-	procDestroyIcon              = user32.NewProc("DestroyIcon")
-	procCreateIconFromResourceEx = user32.NewProc("CreateIconFromResourceEx")
-	procDefWindowProc            = user32.NewProc("DefWindowProcW")
-	procRegisterClassEx          = user32.NewProc("RegisterClassExW")
-	procCreateWindowEx           = user32.NewProc("CreateWindowExW")
-	procDestroyWindow            = user32.NewProc("DestroyWindow")
-	procGetMessage               = user32.NewProc("GetMessageW")
-	procTranslateMessage         = user32.NewProc("TranslateMessage")
-	procDispatchMessage          = user32.NewProc("DispatchMessageW")
-	procPostQuitMessage          = user32.NewProc("PostQuitMessage")
-	procPostMessage              = user32.NewProc("PostMessageW")
-	procGetCursorPos             = user32.NewProc("GetCursorPos")
-	procCreatePopupMenu          = user32.NewProc("CreatePopupMenu")
-	procAppendMenu               = user32.NewProc("AppendMenuW")
-	procTrackPopupMenuEx         = user32.NewProc("TrackPopupMenuEx")
-	procDestroyMenu              = user32.NewProc("DestroyMenu")
-	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
-	procEnumWindows              = user32.NewProc("EnumWindows")
-	procIsWindow                 = user32.NewProc("IsWindow")
-	procIsWindowVisible          = user32.NewProc("IsWindowVisible")
-	procGetWindowTextW           = user32.NewProc("GetWindowTextW")
+	procFindWindow                  = user32.NewProc("FindWindowW")
+	procShowWindow                  = user32.NewProc("ShowWindow")
+	procShowWindowAsync             = user32.NewProc("ShowWindowAsync")
+	procSetFgWindow                 = user32.NewProc("SetForegroundWindow")
+	procLoadIcon                    = user32.NewProc("LoadIconW")
+	procDestroyIcon                 = user32.NewProc("DestroyIcon")
+	procCreateIconFromResourceEx    = user32.NewProc("CreateIconFromResourceEx")
+	procDefWindowProc               = user32.NewProc("DefWindowProcW")
+	procRegisterClassEx             = user32.NewProc("RegisterClassExW")
+	procCreateWindowEx              = user32.NewProc("CreateWindowExW")
+	procDestroyWindow               = user32.NewProc("DestroyWindow")
+	procGetMessage                  = user32.NewProc("GetMessageW")
+	procTranslateMessage            = user32.NewProc("TranslateMessage")
+	procDispatchMessage             = user32.NewProc("DispatchMessageW")
+	procPostQuitMessage             = user32.NewProc("PostQuitMessage")
+	procPostMessage                 = user32.NewProc("PostMessageW")
+	procGetCursorPos                = user32.NewProc("GetCursorPos")
+	procCreatePopupMenu             = user32.NewProc("CreatePopupMenu")
+	procAppendMenu                  = user32.NewProc("AppendMenuW")
+	procTrackPopupMenuEx            = user32.NewProc("TrackPopupMenuEx")
+	procDestroyMenu                 = user32.NewProc("DestroyMenu")
+	procGetWindowThreadProcessId    = user32.NewProc("GetWindowThreadProcessId")
+	procEnumWindows                 = user32.NewProc("EnumWindows")
+	procIsWindow                    = user32.NewProc("IsWindow")
+	procIsWindowVisible             = user32.NewProc("IsWindowVisible")
+	procGetWindowTextW              = user32.NewProc("GetWindowTextW")
+	procRegisterWindowMessage       = user32.NewProc("RegisterWindowMessageW")
+	procChangeWindowMessageFilterEx = user32.NewProc("ChangeWindowMessageFilterEx")
 
 	procShellNotifyIcon = shell32.NewProc("Shell_NotifyIconW")
 	procShellExecute    = shell32.NewProc("ShellExecuteW")
@@ -394,6 +396,7 @@ func acquireSingleInstance() (func(), bool) {
 
 const (
 	wmUserTray      = 0x0400 + 101
+	msgfltAllow     = 1
 	nimAdd          = 0
 	nimModify       = 1
 	nimDelete       = 2
@@ -419,6 +422,10 @@ func setupSystemTray(title string, onToggle func(), onQuit func()) func() {
 	ready := make(chan struct{})
 	go func() {
 		runtime.LockOSThread()
+		taskbarMsgName, _ := windows.UTF16PtrFromString("TaskbarCreated")
+		regMsgRet, _, _ := procRegisterWindowMessage.Call(uintptr(unsafe.Pointer(taskbarMsgName)))
+		taskbarCreatedMsg := uint32(regMsgRet)
+
 		className, _ := windows.UTF16PtrFromString("TeleWEB_Tray_Window_Class")
 		hMod, _, _ := procGetModuleHandle.Call(0)
 		hIcon := getAppIcon(16)
@@ -491,6 +498,15 @@ func setupSystemTray(title string, onToggle func(), onQuit func()) func() {
 			case 0x0002: // WM_DESTROY
 				procPostQuitMessage.Call(0)
 				return 0
+			default:
+				if shouldRestoreTrayIcon(msg, taskbarCreatedMsg, hwnd) {
+					trayMu.Lock()
+					if trayHwnd == hwnd {
+						procShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&trayNID)))
+					}
+					trayMu.Unlock()
+					return 0
+				}
 			}
 			r, _, _ := procDefWindowProc.Call(hwnd, msg, wParam, lParam)
 			return r
@@ -506,17 +522,21 @@ func setupSystemTray(title string, onToggle func(), onQuit func()) func() {
 		}
 		procRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc)))
 
-		const hwndMessage = ^uintptr(2)
+		// Hidden top-level window (parent=0) rather than HWND_MESSAGE so Explorer's
+		// TaskbarCreated broadcast reaches the window across shell restarts.
 		hwnd, _, _ := procCreateWindowEx.Call(
 			0,
 			uintptr(unsafe.Pointer(className)),
 			uintptr(unsafe.Pointer(className)),
 			0, 0, 0, 0, 0,
-			hwndMessage,
+			0,
 			0,
 			hMod,
 			0,
 		)
+		if hwnd != 0 && taskbarCreatedMsg != 0 && procChangeWindowMessageFilterEx.Find() == nil {
+			_, _, _ = procChangeWindowMessageFilterEx.Call(hwnd, uintptr(taskbarCreatedMsg), msgfltAllow, 0)
+		}
 
 		trayMu.Lock()
 		trayHwnd = hwnd
@@ -561,6 +581,10 @@ func setupSystemTray(title string, onToggle func(), onQuit func()) func() {
 		trayMu.Unlock()
 		destroyCachedIcons()
 	}
+}
+
+func shouldRestoreTrayIcon(msg uintptr, taskbarCreatedMsg uint32, hwnd uintptr) bool {
+	return taskbarCreatedMsg != 0 && hwnd != 0 && msg == uintptr(taskbarCreatedMsg)
 }
 
 func updateSystemTray(active bool, tip string) {
