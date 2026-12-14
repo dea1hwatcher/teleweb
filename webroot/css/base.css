@@ -278,6 +278,7 @@ svg.icon.s36 { width: 36px; height: 36px; }
   align-items: center;
   gap: 4px;
   background: var(--md-sys-color-surface);
+  border-bottom: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 42%, transparent);
   transition: background-color var(--dur-medium) var(--ease-effects);
 }
 .app-bar:has(#back-btn:not([hidden])) {
@@ -336,7 +337,7 @@ svg.icon.s36 { width: 36px; height: 36px; }
   display: flex;
   justify-content: center;
   background: var(--md-sys-color-surface-container);
-  border-top: none;
+  border-top: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 42%, transparent);
   transition: transform var(--dur-medium-long) var(--emphasized-decelerate);
 }
 html.scroll-locked, html.scroll-locked body {
@@ -1021,6 +1022,8 @@ html.scroll-locked .snackbar {
     justify-content: flex-start;
     align-items: center;
     background: var(--md-sys-color-surface-container);
+    border-top: none;
+    border-right: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 42%, transparent);
     transition: transform var(--dur-medium-long) var(--emphasized-decelerate);
   }
   body.nav-hidden .nav-bar {
