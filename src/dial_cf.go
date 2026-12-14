@@ -459,41 +459,31 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 		// 4. Pre-warmed route pool candidates: see cf-cached fast path above.
 	}
 
-	// 5. Direct IP routes (cached DNS or fallback IPs / Test DC IPs)
-	var directIPs []netip.Addr
-	targetHost := hosts[0]
+	// 5. Direct IP routes (paired WSS frontends + DNS / Test DC IPs)
+	var extraDNS []directWSEndpoint
 	wsUpgradePath := "/apiws"
 	if isTest {
 		wsUpgradePath = "/apiws_test"
-		if testIPStr := dcSpecs[dc].testIP; testIPStr != "" {
-			if ip, err := netip.ParseAddr(testIPStr); err == nil {
-				directIPs = []netip.Addr{ip}
-			}
-		}
 	} else {
-		preferredIP := preferredIngressForDC(dc)
-		candIPs := candidateIngressesForDC(dc)
-		if preferredIP != "" {
-			directIPs = appendUniqueIP(directIPs, netip.MustParseAddr(preferredIP))
+		dnsHosts := wsDirectHostNamesForDC(dc, isMedia)
+		hasOverride := false
+		if overrides := dcOverridesCached(); len(overrides) > 0 && overrides[dc] != "" {
+			hasOverride = true
 		}
-		for _, cip := range candIPs {
-			if parsed, err := netip.ParseAddr(cip); err == nil {
-				directIPs = appendUniqueIP(directIPs, parsed)
-			}
-		}
-		// Supplement static ingress IPs with live DNS only when direct routes will be
-		// raced immediately (or no static ingress exists), avoiding a 50ms stall on
-		// CF-priority dials when ISP DNS is slow or blocked.
-		if !cfPriority || len(directIPs) == 0 {
-			resolved := make([][]netip.Addr, len(hosts))
+		// Supplement static WS frontends with live DNS only when direct routes
+		// will be raced immediately (or no static front exists), avoiding a 50ms
+		// stall on CF-priority dials when ISP DNS is slow or blocked. Non-media
+		// connections never resolve `-1` hosts.
+		if !hasOverride && (!cfPriority || len(dcWSFronts[dc]) == 0) && len(dnsHosts) > 0 {
+			resolved := make([][]netip.Addr, len(dnsHosts))
 			var dnsWG sync.WaitGroup
 			dnsCtx := ctx
-			if len(directIPs) > 0 {
+			if len(dcWSFronts[dc]) > 0 {
 				var dnsCancel context.CancelFunc
 				dnsCtx, dnsCancel = context.WithTimeout(ctx, 50*time.Millisecond)
 				defer dnsCancel()
 			}
-			for i, h := range hosts {
+			for i, h := range dnsHosts {
 				dnsWG.Add(1)
 				go func(i int, h string) {
 					defer dnsWG.Done()
@@ -503,26 +493,42 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 				}(i, h)
 			}
 			dnsWG.Wait()
-			for _, ips := range resolved {
+			for i, ips := range resolved {
+				h := dnsHosts[i]
 				for _, ip := range filterIPv4Addrs(ips) {
-					directIPs = appendUniqueIP(directIPs, ip)
+					extraDNS = append(extraDNS, directWSEndpoint{ip: ip.String(), host: h})
 				}
 			}
 		}
 	}
 
-	for _, ip := range directIPs {
-		ipAddr := ip
-		ipStr := ipAddr.String()
+	directEndpoints := directWSEndpointsForDC(dc, isMedia, isTest, extraDNS...)
+	activeDirectCount := 0
+	for _, ep := range directEndpoints {
+		if !directDialBlockedRecently(ep.ip) {
+			activeDirectCount++
+		}
+	}
+	directAttempts, directStagger, directDialTimeout := 2, 450*time.Millisecond, 1350*time.Millisecond
+	if activeDirectCount <= 1 {
+		directAttempts, directStagger, directDialTimeout = 3, 400*time.Millisecond, 1500*time.Millisecond
+	}
+
+	for _, ep := range directEndpoints {
+		ipStr := ep.ip
+		targetHost := ep.host
 		if directDialBlockedRecently(ipStr) {
 			continue
 		}
 		candDirect := dialCandidate{
-			name: fmt.Sprintf("direct (%s@%s)", targetHost, ipAddr),
+			name: fmt.Sprintf("direct (%s@%s)", targetHost, ipStr),
 			dial: func(c context.Context) (*wsConn, error) {
+				if directDialBlockedRecently(ipStr) {
+					return nil, fmt.Errorf("direct endpoint %s blocked recently", ipStr)
+				}
 				for escalations := 0; ; escalations++ {
 					attemptCtx, cancel := context.WithTimeout(c, 2500*time.Millisecond)
-					raw, err := trackedDial(attemptCtx, "tcp4", net.JoinHostPort(ipStr, "443"), 1200*time.Millisecond)
+					raw, err := hedgedTrackedDial(attemptCtx, "tcp4", net.JoinHostPort(ipStr, "443"), directDialTimeout, directStagger, directAttempts)
 					if err != nil {
 						cancel()
 						directDialMarkFail(ipStr)
@@ -920,7 +926,15 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 		}
 		lastIP = ipStr
 		attemptCtx, cancel := context.WithTimeout(ctx, cfg.attemptTimeout)
-		raw, e := trackedDial(attemptCtx, "tcp4", net.JoinHostPort(ipStr, port), cfg.dialTimeout)
+		dialTimeout := cfg.dialTimeout
+		maxTCPAttempts, tcpStagger := 2, 450*time.Millisecond
+		if len(ips) <= 1 {
+			maxTCPAttempts, tcpStagger = 3, 400*time.Millisecond
+			if dialTimeout < 1500*time.Millisecond && cfg.attemptTimeout > 2000*time.Millisecond {
+				dialTimeout = cfg.attemptTimeout - 500*time.Millisecond
+			}
+		}
+		raw, e := hedgedTrackedDial(attemptCtx, "tcp4", net.JoinHostPort(ipStr, port), dialTimeout, tcpStagger, maxTCPAttempts)
 		if e != nil {
 			cancel()
 			if cfg.onAttemptDone != nil {
@@ -1422,6 +1436,10 @@ func sanitizeLogLine(s string, maxLen int) string {
 const maxFront503KeepAliveRetries = 3
 
 func websocketUpgradePathWithReader(conn net.Conn, r *bufio.Reader, host string, path string, allow503Reuse bool) (*wsConn, bool, error) {
+	return websocketUpgradeWithOptions(conn, r, host, path, true, allow503Reuse)
+}
+
+func websocketUpgradeWithOptions(conn net.Conn, r *bufio.Reader, host, path string, includeBrowserHeaders, allow503Reuse bool) (*wsConn, bool, error) {
 	if path == "" {
 		path = "/apiws"
 	}
@@ -1430,8 +1448,17 @@ func websocketUpgradePathWithReader(conn net.Conn, r *bufio.Reader, host string,
 		return nil, false, err
 	}
 	key := base64.StdEncoding.EncodeToString(keyBytes)
-	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nOrigin: https://web.telegram.org\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\nUser-Agent: Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36\r\n\r\n", path, host, key)
-	if _, err := io.WriteString(conn, req); err != nil {
+	var req strings.Builder
+	fmt.Fprintf(&req, "GET %s HTTP/1.1\r\nHost: %s\r\n", path, host)
+	if includeBrowserHeaders {
+		req.WriteString("Origin: https://web.telegram.org\r\n")
+	}
+	fmt.Fprintf(&req, "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n", key)
+	if includeBrowserHeaders {
+		req.WriteString("User-Agent: Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36\r\n")
+	}
+	req.WriteString("\r\n")
+	if _, err := io.WriteString(conn, req.String()); err != nil {
 		return nil, false, err
 	}
 	resp, err := http.ReadResponse(r, &http.Request{Method: "GET"})
@@ -1486,6 +1513,40 @@ func finishWorkerWS(ctx context.Context, raw net.Conn, host, path string, helloI
 		return nil, err
 	}
 	ws.isWorker = true
+	return ws, nil
+}
+
+// dialCDN203PlainWS opens a last-resort plaintext WebSocket over port 80
+// strictly to pinned CDN203 IPv4 addresses without leaking telegram.org in
+// Origin/User-Agent headers. Refuses any non-CDN203 IP or non-80 port.
+func dialCDN203PlainWS(ctx context.Context, addrStr string) (*wsConn, error) {
+	h, p, err := net.SplitHostPort(addrStr)
+	if err != nil {
+		return nil, fmt.Errorf("CDN203 plain WS invalid address %q: %w", addrStr, err)
+	}
+	addr, err := netip.ParseAddr(strings.Trim(h, "[]"))
+	if err != nil || !addr.IsValid() || !isCDN203IP(addr) {
+		return nil, fmt.Errorf("CDN203 plain WS refused non-CDN203 address %q", addrStr)
+	}
+	if p != "80" {
+		return nil, fmt.Errorf("CDN203 plain WS refused non-80 port %q", p)
+	}
+	return dialPlainWSRaw(ctx, addrStr, addr.Unmap().String())
+}
+
+func dialPlainWSRaw(ctx context.Context, dialAddr, hostHeader string) (*wsConn, error) {
+	raw, err := hedgedTrackedDial(ctx, "tcp4", dialAddr, 1500*time.Millisecond, 400*time.Millisecond, 2)
+	if err != nil {
+		return nil, err
+	}
+	setConnSockOpts(raw)
+	_ = raw.SetDeadline(time.Now().Add(2 * time.Second))
+	ws, _, err := websocketUpgradeWithOptions(raw, bufio.NewReader(raw), hostHeader, "/apiws", false, false)
+	if err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	_ = raw.SetDeadline(time.Time{})
 	return ws, nil
 }
 

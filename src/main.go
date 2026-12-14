@@ -1324,6 +1324,73 @@ func runCheckDiagnostic(redact ...bool) bool {
 		}
 	}
 
+	// 5. Check Direct Telegram WSS Frontends (WSS + MTProto resPQ across DC1..DC5)
+	fmt.Println()
+	fmt.Println("5. Direct Telegram WSS Frontends (WSS + MTProto resPQ):")
+	type frontProbeOut struct {
+		line string
+		ok   bool
+	}
+	frontResults := make([]frontProbeOut, 5)
+	var frontWG sync.WaitGroup
+	for dc := 1; dc <= 5; dc++ {
+		fronts := dcWSFronts[dc]
+		if len(fronts) == 0 {
+			continue
+		}
+		f := fronts[0]
+		idx := dc - 1
+		frontWG.Add(1)
+		go func(dc int, f wsFrontSpec, idx int) {
+			defer frontWG.Done()
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			raw, err := hedgedTrackedDial(ctx, "tcp4", net.JoinHostPort(f.ip, "443"), 1500*time.Millisecond, 400*time.Millisecond, 2)
+			var ws *wsConn
+			if err == nil {
+				setConnSockOpts(raw)
+				ws, err = finishTelegramWSPath(ctx, raw, f.chatHost, "/apiws")
+				if err != nil {
+					_ = raw.Close()
+				}
+			}
+			var mtErr error
+			if err == nil && ws != nil {
+				mtErr = probeWSRouteMTProto(ws, int16(dc), 2000*time.Millisecond)
+				_ = ws.Close()
+			}
+			cancel()
+			dur := time.Since(start).Round(time.Millisecond)
+			label := fmt.Sprintf("DC%d (%s@%s)", dc, f.chatHost, f.ip)
+			if isRedact {
+				label = redactSensitive(label)
+			}
+			if err == nil && mtErr == nil {
+				frontResults[idx] = frontProbeOut{
+					line: fmt.Sprintf("  %-38s ... [OK ]  %v (resPQ OK)\n", label, dur),
+					ok:   true,
+				}
+			} else if err == nil {
+				frontResults[idx] = frontProbeOut{
+					line: fmt.Sprintf("  %-38s ... [WARN] %v (WSS OK, resPQ: %v)\n", label, dur, mtErr),
+				}
+			} else {
+				frontResults[idx] = frontProbeOut{
+					line: fmt.Sprintf("  %-38s ... [FAIL] %v (%v)\n", label, dur, err),
+				}
+			}
+		}(dc, f, idx)
+	}
+	frontWG.Wait()
+	for _, r := range frontResults {
+		if r.line != "" {
+			fmt.Print(r.line)
+		}
+		if r.ok {
+			anyOK = true
+		}
+	}
+
 	fmt.Println()
 	fmt.Println("======================================================================")
 	if anyOK {
