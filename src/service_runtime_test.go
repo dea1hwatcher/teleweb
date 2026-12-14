@@ -7,6 +7,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -201,5 +203,98 @@ func TestServeOnPort_OccupiedPreservesPIDAndStatus(t *testing.T) {
 	shutdownMu.Unlock()
 	if afterHooksLen != origHooksLen {
 		t.Fatalf("shutdownHooks mutated (%d -> %d) when serveOnPort failed to bind", origHooksLen, afterHooksLen)
+	}
+}
+
+func TestHedgedDialWith_RecoversWhenFirstStallsAndClosesLoser(t *testing.T) {
+	var attempts atomic.Int32
+	lateConnClosed := make(chan struct{}, 1)
+	winA, winB := net.Pipe()
+	defer winA.Close()
+	defer winB.Close()
+
+	closeChan := make(chan struct{})
+	loseA, loseB := net.Pipe()
+	defer loseB.Close()
+	go func() {
+		// Wait until pipe is closed cleanly.
+		var buf [1]byte
+		_, _ = loseB.Read(buf[:])
+		close(closeChan)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	got, err := hedgedDialWith(ctx, func(c context.Context) (net.Conn, error) {
+		n := attempts.Add(1)
+		if n == 1 {
+			<-c.Done()
+			// Return a connection slightly after cancellation to ensure drain closes it.
+			lateConnClosed <- struct{}{}
+			return loseA, nil
+		}
+		return winA, nil
+	}, 20*time.Millisecond, 3)
+	if err != nil {
+		t.Fatalf("hedgedDialWith failed: %v", err)
+	}
+	if got != winA {
+		t.Fatalf("expected winning conn from second attempt, got %v", got)
+	}
+	if attempts.Load() < 2 {
+		t.Fatalf("expected >= 2 attempts, got %d", attempts.Load())
+	}
+	select {
+	case <-lateConnClosed:
+	case <-time.After(1 * time.Second):
+		t.Fatal("stalled attempt was not cancelled on winner arrival")
+	}
+	select {
+	case <-closeChan:
+	case <-time.After(1 * time.Second):
+		t.Fatal("late connection from stalled attempt was not closed by drainer")
+	}
+}
+
+func TestHedgedDialWith_StopsImmediatelyOnConnectionRefused(t *testing.T) {
+	var attempts atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_, err := hedgedDialWith(ctx, func(c context.Context) (net.Conn, error) {
+		attempts.Add(1)
+		return nil, syscall.ECONNREFUSED
+	}, 15*time.Millisecond, 3)
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("expected ECONNREFUSED, got %v", err)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("expected immediate stop on ECONNREFUSED without retries, got %d attempts", got)
+	}
+}
+
+func TestHedgedTrackedDial_ConnectsLocalListener(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := hedgedTrackedDial(ctx, "tcp4", ln.Addr().String(), 1200*time.Millisecond, 300*time.Millisecond, 3)
+	if err != nil {
+		t.Fatalf("hedgedTrackedDial failed: %v", err)
+	}
+	_ = conn.Close()
+	if peer := <-accepted; peer != nil {
+		_ = peer.Close()
 	}
 }

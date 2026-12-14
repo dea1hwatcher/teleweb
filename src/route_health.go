@@ -1655,23 +1655,16 @@ func allFrontsParked(dc int, isMedia bool) (time.Duration, bool) {
 }
 
 func allDirectIPsBlockedForDC(dc int) bool {
-	var seen bool
-	if pref := preferredIngressForDC(dc); pref != "" {
-		seen = true
-		if !directDialBlockedRecently(pref) {
+	ips := directWSCheckIPsForDC(dc)
+	if len(ips) == 0 {
+		return false
+	}
+	for _, ip := range ips {
+		if !directDialBlockedRecently(ip) {
 			return false
 		}
 	}
-	for _, cip := range candidateIngressesForDC(dc) {
-		if cip == "" {
-			continue
-		}
-		seen = true
-		if !directDialBlockedRecently(cip) {
-			return false
-		}
-	}
-	return seen
+	return true
 }
 
 func minWorkerCooldownForDC(dc int) (time.Duration, bool) {

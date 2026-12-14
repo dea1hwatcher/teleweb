@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -2281,5 +2282,135 @@ func TestAdaptiveRelayReader_StartsSmallPromotesOnceAndReleases(t *testing.T) {
 	r.growIfFull(32 * 1024)
 	if r.ptr != bufPtr || len(r.buf()) != 32*1024 {
 		t.Fatal("already promoted reader must retain its 32 KiB buffer")
+	}
+}
+
+func TestDialCDN203PlainWS_AllowlistAndMinimalHeaders(t *testing.T) {
+	// Strict CDN203 IP and port 80 allowlist (Invariant #5).
+	for _, bad := range []string{"8.8.8.8:80", "149.154.167.51:80", "91.105.192.100:443", "not-an-addr"} {
+		if ws, err := dialCDN203PlainWS(context.Background(), bad); err == nil || ws != nil {
+			if ws != nil {
+				_ = ws.Close()
+			}
+			t.Fatalf("expected dialCDN203PlainWS to reject %q", bad)
+		}
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	srvErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		defer conn.Close()
+		req, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		if req.URL.Path != "/apiws" {
+			srvErr <- fmt.Errorf("unexpected path %q", req.URL.Path)
+			return
+		}
+		if req.Host != cdn203IP {
+			srvErr <- fmt.Errorf("unexpected Host %q, want %q", req.Host, cdn203IP)
+			return
+		}
+		if gotOrigin := req.Header.Get("Origin"); gotOrigin != "" {
+			srvErr <- fmt.Errorf("plaintext port 80 WS must omit Origin header, got %q", gotOrigin)
+			return
+		}
+		if gotUA := req.Header.Get("User-Agent"); gotUA != "" {
+			srvErr <- fmt.Errorf("plaintext port 80 WS must omit User-Agent header, got %q", gotUA)
+			return
+		}
+		if req.Header.Get("Sec-WebSocket-Protocol") != "binary" {
+			srvErr <- fmt.Errorf("missing binary subprotocol: %q", req.Header.Get("Sec-WebSocket-Protocol"))
+			return
+		}
+		accept := base64.StdEncoding.EncodeToString(sha1Sum([]byte(req.Header.Get("Sec-WebSocket-Key") + wsGUID)))
+		_, err = fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: binary\r\n\r\n", accept)
+		srvErr <- err
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ws, err := dialPlainWSRaw(ctx, ln.Addr().String(), cdn203IP)
+	if err != nil {
+		t.Fatalf("dialPlainWSRaw failed: %v", err)
+	}
+	_ = ws.Close()
+	if err := <-srvErr; err != nil {
+		t.Fatalf("mock WS port 80 server check failed: %v", err)
+	}
+}
+
+func TestPipeWSTunnel_LogsRedeployHintOnWorker1003(t *testing.T) {
+	origDir := getBaseDir()
+	tmpDir := t.TempDir()
+	setBaseDir(tmpDir)
+	logPath := filepath.Join(tmpDir, "tgws.log")
+	lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		setBaseDir(origDir)
+		t.Fatal(err)
+	}
+	logMu.Lock()
+	oldLF := logFile
+	logFile = lf
+	logMu.Unlock()
+	t.Cleanup(func() {
+		logMu.Lock()
+		logFile = oldLF
+		logMu.Unlock()
+		_ = lf.Close()
+		setBaseDir(origDir)
+	})
+
+	clientA, clientB := net.Pipe()
+	wsClient, wsServer := net.Pipe()
+	defer clientB.Close()
+	defer wsServer.Close()
+
+	init := makeObfuscatedInit(t, 2, 0xEEEEEEEE)
+	ws := &wsConn{conn: wsClient, r: bufio.NewReader(wsClient), host: "old-worker.workers.dev", isWorker: true}
+
+	tunnelDone := make(chan struct{})
+	go func() {
+		defer close(tunnelDone)
+		pipeWSTunnel(clientA, ws, init, 4242, 2, false, "149.154.167.51", false)
+	}()
+
+	// Send Worker close 1003 directly from the remote WebSocket endpoint.
+	_ = wsServer.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	srvConn := &wsConn{conn: wsServer, r: bufio.NewReader(wsServer), host: "srv"}
+	closePayload := append([]byte{0x03, 0xeb}, []byte("binary messages required")...)
+	writeErrCh := make(chan error, 1)
+	go func() {
+		writeErrCh <- srvConn.writeFrame(8, closePayload)
+	}()
+
+	select {
+	case <-tunnelDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pipeWSTunnel did not finish after worker close 1003")
+	}
+	if err := <-writeErrCh; err != nil {
+		t.Fatalf("write close frame: %v", err)
+	}
+
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logBytes), "redeploy worker/cloudflare-worker.js") {
+		t.Fatalf("expected worker 1003 log to contain redeploy hint, got:\n%s", string(logBytes))
 	}
 }

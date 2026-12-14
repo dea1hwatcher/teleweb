@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -261,6 +262,134 @@ func trackedDial(ctx context.Context, network, addr string, timeout time.Duratio
 		}
 	}
 	return nil, fmt.Errorf("trackedDial: local port conflict across attempts for %s", addr)
+}
+
+func isConnRefusedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "connection refused") || strings.Contains(s, "actively refused")
+}
+
+// hedgedDialWith overlaps up to maxAttempts dial invocations separated by
+// stagger so a silent ISP SYN drop on one ephemeral port recovers quickly
+// without burning the entire connect budget on a single stuck socket.
+func hedgedDialWith(ctx context.Context, dialFn func(context.Context) (net.Conn, error), stagger time.Duration, maxAttempts int) (net.Conn, error) {
+	if maxAttempts <= 1 || stagger <= 0 || ctx.Err() != nil {
+		return dialFn(ctx)
+	}
+	hedgeCtx, cancelAll := context.WithCancel(ctx)
+
+	type hedgeRes struct {
+		conn net.Conn
+		err  error
+	}
+	resCh := make(chan hedgeRes, maxAttempts)
+	started := 0
+	active := 0
+	var lastErr error
+
+	spawnAttempt := func() {
+		started++
+		active++
+		go func() {
+			c, err := dialFn(hedgeCtx)
+			resCh <- hedgeRes{conn: c, err: err}
+		}()
+	}
+
+	drainActive := func() {
+		cancelAll()
+		if active <= 0 {
+			return
+		}
+		rem := active
+		go func() {
+			for i := 0; i < rem; i++ {
+				if r := <-resCh; r.conn != nil {
+					_ = r.conn.Close()
+				}
+			}
+		}()
+	}
+
+	spawnAttempt()
+	timer := time.NewTimer(stagger)
+	defer timer.Stop()
+
+	for active > 0 {
+		var timerCh <-chan time.Time
+		if started < maxAttempts {
+			timerCh = timer.C
+		}
+		select {
+		case res := <-resCh:
+			active--
+			if res.err == nil && res.conn != nil {
+				drainActive()
+				return res.conn, nil
+			}
+			if res.conn != nil {
+				_ = res.conn.Close()
+			}
+			if res.err != nil {
+				lastErr = res.err
+				if ctx.Err() != nil || isConnRefusedError(res.err) {
+					started = maxAttempts
+					continue
+				}
+			}
+			if started < maxAttempts && ctx.Err() == nil {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				spawnAttempt()
+				timer.Reset(stagger)
+			}
+		case <-timerCh:
+			if started < maxAttempts && ctx.Err() == nil {
+				spawnAttempt()
+				timer.Reset(stagger)
+			}
+		case <-ctx.Done():
+			drainActive()
+			if lastErr != nil && ctx.Err() == nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+	}
+	cancelAll()
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, ctx.Err()
+}
+
+// hedgedTrackedDial overlaps TCP connects directly to addr via trackedDial.
+// When an outbound HTTP/SOCKS proxy is active it falls back to a single
+// trackedDial call so proxy sessions are never duplicated.
+func hedgedTrackedDial(ctx context.Context, network, addr string, timeout, stagger time.Duration, maxAttempts int) (net.Conn, error) {
+	proxyRaw, noProxy := readOutboundProxyConfig()
+	if (proxyRaw != "" && !shouldBypassOutboundProxy(addr, noProxy)) || maxAttempts <= 1 || stagger <= 0 {
+		return trackedDial(ctx, network, addr, timeout)
+	}
+	attemptBudget := timeout
+	if attemptBudget <= 0 {
+		attemptBudget = 1200 * time.Millisecond
+	}
+	overallCtx, cancel := context.WithTimeout(ctx, attemptBudget)
+	defer cancel()
+	return hedgedDialWith(overallCtx, func(c context.Context) (net.Conn, error) {
+		return trackedDial(c, network, addr, attemptBudget)
+	}, stagger, maxAttempts)
 }
 
 // runDesktop is the long-lived foreground supervisor used by systemd on Linux

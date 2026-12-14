@@ -898,3 +898,110 @@ func TestFramer_StartsCompactAndGrowsOnDemand(t *testing.T) {
 		t.Fatalf("expected drain to shrink capacity back to %d, got rawCap=%d plainCap=%d", mtprotoFramerInitCap, cap(f.raw), cap(f.plain))
 	}
 }
+
+func TestDirectWSEndpointsForDC_ChatAndMediaIsolation(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	invalidateCfgFileCache("dc-override")
+	defer func() {
+		invalidateCfgFileCache("dc-override")
+		closeTestLogAndRestoreDir(origDir)
+	}()
+
+	// Non-media routes must use real WSS frontends paired with their matching Host
+	// and never dial MTProto-only IPs or `-1` media hosts (even if passed via DNS).
+	dc1Chat := directWSEndpointsForDC(1, false, false, directWSEndpoint{ip: "149.154.174.100", host: "kws1-1.web.telegram.org"})
+	wantDC1Chat := []directWSEndpoint{
+		{ip: "149.154.174.100", host: "kws1.web.telegram.org"},
+		{ip: "149.154.174.200", host: "zws1.web.telegram.org"},
+		{ip: "149.154.175.209", host: "pluto.web.telegram.org"},
+	}
+	if len(dc1Chat) != len(wantDC1Chat) {
+		t.Fatalf("DC1 chat endpoints len=%d, want %d: %+v", len(dc1Chat), len(wantDC1Chat), dc1Chat)
+	}
+	for i, want := range wantDC1Chat {
+		if dc1Chat[i] != want {
+			t.Fatalf("DC1 chat[%d]=%+v, want %+v", i, dc1Chat[i], want)
+		}
+	}
+	for dc := 1; dc <= 5; dc++ {
+		for _, ep := range directWSEndpointsForDC(dc, false, false) {
+			if strings.Contains(ep.host, "-1.") {
+				t.Fatalf("DC%d non-media leaked -1 host: %+v", dc, ep)
+			}
+		}
+		if eps := directWSEndpointsForDC(dc, false, false); len(eps) == 0 || eps[0].ip == dcSpecs[dc].workerDst {
+			if dc != 2 && dc != 4 {
+				t.Fatalf("DC%d direct WS tried MTProto-only workerDst IP %q first: %+v", dc, dcSpecs[dc].workerDst, eps)
+			}
+		}
+	}
+
+	// Media routes must try `-1` hosts first, then fall back to main cluster hosts.
+	dc5Media := directWSEndpointsForDC(5, true, false)
+	if len(dc5Media) != 6 {
+		t.Fatalf("DC5 media endpoints len=%d, want 6: %+v", len(dc5Media), dc5Media)
+	}
+	for i := 0; i < 3; i++ {
+		if !strings.Contains(dc5Media[i].host, "-1.") {
+			t.Fatalf("DC5 media[%d]=%+v expected -1 cluster host first", i, dc5Media[i])
+		}
+	}
+	for i := 3; i < 6; i++ {
+		if strings.Contains(dc5Media[i].host, "-1.") {
+			t.Fatalf("DC5 media[%d]=%+v expected base fallback host after -1", i, dc5Media[i])
+		}
+	}
+	if dc5Media[2] != (directWSEndpoint{ip: "149.154.170.96", host: "flora-1.web.telegram.org"}) ||
+		dc5Media[5] != (directWSEndpoint{ip: "149.154.170.96", host: "flora.web.telegram.org"}) {
+		t.Fatalf("unexpected DC5 flora pairing: %+v", dc5Media)
+	}
+
+	// Test mode must target testIP, and dc-override must override static fronts.
+	if err := writeDCOverrides("1:198.51.100.10"); err != nil {
+		t.Fatal(err)
+	}
+	dc1Override := directWSEndpointsForDC(1, false, false)
+	if len(dc1Override) != 1 || dc1Override[0] != (directWSEndpoint{ip: "198.51.100.10", host: "kws1.web.telegram.org"}) {
+		t.Fatalf("DC1 override endpoints=%+v", dc1Override)
+	}
+	dc1Test := directWSEndpointsForDC(1, false, true)
+	if len(dc1Test) != 1 || dc1Test[0] != (directWSEndpoint{ip: dcSpecs[1].testIP, host: "kws1.web.telegram.org"}) {
+		t.Fatalf("DC1 test endpoints=%+v", dc1Test)
+	}
+}
+
+func TestSharedWSFronts_DoNotContradictDC3InitAndMapDC5(t *testing.T) {
+	for _, ip := range []string{"149.154.174.100", "149.154.174.200", "149.154.175.209"} {
+		if dcInitContradictsKnownIP(ip, 3) {
+			t.Fatalf("shared front %s must not contradict DC3 init tag", ip)
+		}
+	}
+	for _, ip := range []string{"149.154.170.100", "149.154.170.200", "149.154.170.96", "149.154.171.236", "149.154.171.237"} {
+		if got := dcFor(netip.MustParseAddr(ip)); got != 5 {
+			t.Fatalf("dcFor(%s) = %d, want 5", ip, got)
+		}
+	}
+}
+
+func TestAllDirectIPsBlockedForDC_UsesDirectWSFronts(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	invalidateCfgFileCache("dc-override")
+	directDialFails.clear()
+	defer func() {
+		directDialFails.clear()
+		invalidateCfgFileCache("dc-override")
+		closeTestLogAndRestoreDir(origDir)
+	}()
+
+	if allDirectIPsBlockedForDC(1) {
+		t.Fatal("DC1 direct WS fronts must start unblocked")
+	}
+	for _, ip := range directWSCheckIPsForDC(1) {
+		directDialMarkFail(ip)
+	}
+	if !allDirectIPsBlockedForDC(1) {
+		t.Fatal("DC1 direct WS fronts must report blocked when dcWSFronts[1] IPs fail")
+	}
+}
