@@ -47,6 +47,7 @@ type WsPool struct {
 	misses       atomic.Int64
 	lastActivity atomic.Int64
 	refillWg     sync.WaitGroup
+	dialFunc     func(ctx context.Context, dc int, isMedia, isTest bool) (*wsConn, error)
 }
 
 var (
@@ -214,14 +215,31 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 	p.refillWg.Add(1)
 	go func() {
 		defer p.refillWg.Done()
-		defer rf.Store(0)
-		needed := sz - len(q)
-		if needed <= 0 {
-			return
-		}
+		stopFollowup := false
+		defer func() {
+			rf.Store(0)
+			// Replenish slots consumed by concurrent Get() calls during or just
+			// after the loop before WaitGroup settles, without spinning on errors.
+			if !stopFollowup && len(q) < int(p.size.Load()) && p.ctx.Err() == nil &&
+				time.Now().UnixNano() >= sb.until.Load() &&
+				nextExhaustedRouteWait(dc, isMedia, isTest, true) == 0 {
+				p.Refill(dc, isMedia, isTest)
+			}
+		}()
 
-		for i := 0; i < needed; i++ {
-			if int(p.size.Load()) <= 0 || p.ctx.Err() != nil {
+		for {
+			curSz := int(p.size.Load())
+			if curSz <= 0 || p.ctx.Err() != nil || len(q) >= curSz {
+				return
+			}
+			now := time.Now()
+			if now.UnixNano() < sb.until.Load() {
+				stopFollowup = true
+				return
+			}
+			if wait := nextExhaustedRouteWait(dc, isMedia, isTest, true); wait > 0 {
+				sb.until.Store(now.Add(wait).UnixNano())
+				stopFollowup = true
 				return
 			}
 
@@ -230,13 +248,18 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 			// Background refills must not feed the shared route-health table:
 			// they dial speculatively, and a parked front from a refill would
 			// also disappear from the client path.
-			ws, err := dialTelegramWS(withBackgroundDial(dialCtx), dc, isMedia, isTest)
+			dialFn := p.dialFunc
+			if dialFn == nil {
+				dialFn = dialTelegramWS
+			}
+			ws, err := dialFn(withBackgroundDial(dialCtx), dc, isMedia, isTest)
 			dialCancel()
 
 			if currentNetworkEpoch() != epoch {
 				if ws != nil {
 					_ = ws.Close()
 				}
+				stopFollowup = true
 				return
 			}
 			if err != nil || ws == nil {
@@ -253,7 +276,8 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 					delay = routeWait
 				}
 				sb.until.Store(time.Now().Add(delay).UnixNano())
-				break
+				stopFollowup = true
+				return
 			}
 
 			// Successful dial: reset consecutive failure count and backoff
@@ -262,6 +286,7 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 
 			if currentNetworkEpoch() != epoch || int(p.size.Load()) <= 0 || p.ctx.Err() != nil {
 				_ = ws.Close()
+				stopFollowup = true
 				return
 			}
 			entry := &poolEntry{
@@ -274,13 +299,17 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 			case q <- entry:
 				if currentNetworkEpoch() != epoch || int(p.size.Load()) <= 0 || p.ctx.Err() != nil {
 					p.drainAll()
+					stopFollowup = true
 					return
 				}
 			case <-p.ctx.Done():
 				_ = ws.Close()
+				stopFollowup = true
 				return
 			default:
 				_ = ws.Close()
+				stopFollowup = true
+				return
 			}
 		}
 	}()
