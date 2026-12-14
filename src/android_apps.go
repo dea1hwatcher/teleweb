@@ -833,7 +833,7 @@ func saveCachedApps(apps []App) {
 	b, err := json.Marshal(apps)
 	if err == nil {
 		ensureDir()
-		_ = os.WriteFile(path("apps.json"), b, 0600)
+		_ = writeFileAtomic(path("apps.json"), b, 0600)
 	}
 }
 

@@ -405,8 +405,13 @@ apply_network_tweaks() {
   sysctl -w net.core.somaxconn=4096 2>/dev/null || true
   sysctl -w net.ipv4.tcp_max_syn_backlog=4096 2>/dev/null || true
   sysctl -w net.core.netdev_max_backlog=4096 2>/dev/null || true
+  sysctl -w net.core.rmem_default=262144 2>/dev/null || true
+  sysctl -w net.core.wmem_default=262144 2>/dev/null || true
   sysctl -w net.core.rmem_max=4194304 2>/dev/null || true
   sysctl -w net.core.wmem_max=4194304 2>/dev/null || true
+  sysctl -w net.core.optmem_max=65536 2>/dev/null || true
+  sysctl -w net.ipv4.ip_local_port_range="10240 65535" 2>/dev/null || true
+  sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=0 2>/dev/null || true
 
   # Smart queue discipline selection: prefer fq_codel, fallback to fq or codel
   for q in fq_codel fq codel; do

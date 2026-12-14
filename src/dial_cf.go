@@ -726,11 +726,15 @@ var (
 	}
 	// Public Cloudflare Anycast IPs spread across distinct /16 prefixes, used
 	// only when DNS resolution fails or returns spoofed non-public addresses.
+	// Includes verified reserve anycast edges (8.6.112.6, 8.47.69.6) discovered
+	// via Zephyron/ZDT-D audits alongside standard /16 Cloudflare blocks.
 	cfAnycastFallbackAddrs = []netip.Addr{
 		netip.MustParseAddr("104.16.132.229"),
 		netip.MustParseAddr("172.67.153.159"),
 		netip.MustParseAddr("162.159.192.1"),
 		netip.MustParseAddr("188.114.97.1"),
+		netip.MustParseAddr("8.6.112.6"),
+		netip.MustParseAddr("8.47.69.6"),
 	}
 	lastDNSBogonWarnNs      atomic.Int64
 	lastCFDNSFallbackWarnNs atomic.Int64

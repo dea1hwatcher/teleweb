@@ -166,13 +166,7 @@ func persistRouteCacheLocked() {
 	if err := os.MkdirAll(getBaseDir(), 0700); err != nil {
 		return
 	}
-	tmp := path("route-cache.json.tmp")
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, path("route-cache.json")); err != nil {
-		_ = os.Remove(tmp)
-	}
+	_ = writeFileAtomic(path("route-cache.json"), b, 0600)
 }
 
 func saveRouteCache(key, host string) {
@@ -612,19 +606,15 @@ func persistLearnedDCs() {
 	if err != nil {
 		return
 	}
-	tmp := path("dc-learned.json.tmp")
 	dst := path("dc-learned.json")
-	if err := os.WriteFile(tmp, b, 0600); err == nil {
-		if err := os.Rename(tmp, dst); err != nil {
-			// A failed rename (AV lock, ENOSPC) must not silently drop the
-			// learned map: the dirty flag stays set, so the next learnDC
-			// retries the persist, and the orphaned tmp file is removed.
-			logf("dc-learn: persist failed: %v", err)
-			_ = os.Remove(tmp)
-			return
-		}
-		learnedDCDirty = false
+	if err := writeFileAtomic(dst, b, 0600); err != nil {
+		// A failed atomic replace (AV lock, ENOSPC) must not silently drop the
+		// learned map: the dirty flag stays set, so the next learnDC
+		// retries the persist.
+		logf("dc-learn: persist failed: %v", err)
+		return
 	}
+	learnedDCDirty = false
 }
 
 // learnedDCCap bounds the learned IP->DC map (see learnDC); when it overflows,
