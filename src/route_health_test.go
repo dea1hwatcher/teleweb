@@ -2223,3 +2223,32 @@ func TestFrontCandidates_PrefersIdleMediaDomains(t *testing.T) {
 		t.Fatalf("restored media candidates after dial finish = %v, want kws2.fast-busy.example first", restored)
 	}
 }
+
+func TestRouteCache_MonotonicWriteOrder(t *testing.T) {
+	origDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	routeCacheDiskMu.Lock()
+	origWrittenSeq := routeCacheWrittenSeq
+	routeCacheWrittenSeq = 0
+	routeCacheDiskMu.Unlock()
+	t.Cleanup(func() {
+		routeCacheDiskMu.Lock()
+		routeCacheWrittenSeq = origWrittenSeq
+		routeCacheDiskMu.Unlock()
+		closeTestLogAndRestoreDir(origDir)
+	})
+
+	newer := []byte("{\"newer\":{\"host\":\"kws2.new.example\"}}\n")
+	older := []byte("{\"older\":{\"host\":\"kws2.old.example\"}}\n")
+
+	writeRouteCacheBytes(2, newer)
+	writeRouteCacheBytes(1, older)
+
+	got, err := os.ReadFile(path("route-cache.json"))
+	if err != nil {
+		t.Fatalf("read route-cache.json: %v", err)
+	}
+	if string(got) != string(newer) {
+		t.Fatalf("stale seq=1 overwrote newer seq=2 cache:\ngot:  %s\nwant: %s", string(got), string(newer))
+	}
+}

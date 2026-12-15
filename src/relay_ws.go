@@ -1279,10 +1279,6 @@ func (a *adaptiveRelayReader) release() {
 	a.ptr = nil
 }
 
-func pipeTCPToWSCount(src net.Conn, ws *wsConn, initial []byte, counter *int64, activity *atomic.Int64, onWrite ...func(n int)) error {
-	return pipeTCPToWSCountWithInit(src, ws, initial, mtprotoInitInfo{}, false, counter, activity, onWrite...)
-}
-
 func pipeTCPToWSCountWithInit(src net.Conn, ws *wsConn, initial []byte, initInfo mtprotoInitInfo, hasInit bool, counter *int64, activity *atomic.Int64, onWrite ...func(n int)) error {
 	var (
 		framer *mtprotoPacketFramer
@@ -1300,6 +1296,11 @@ func pipeTCPToWSCountWithInit(src net.Conn, ws *wsConn, initial []byte, initInfo
 	if err != nil {
 		return err
 	}
+	return pipeTCPToWSCountWithFramer(src, ws, framer, counter, activity, onWrite...)
+}
+
+func pipeTCPToWSCountWithFramer(src net.Conn, ws *wsConn, framer *mtprotoPacketFramer, counter *int64, activity *atomic.Int64, onWrite ...func(n int)) error {
+	defer framer.releaseRawPoolLocked()
 	r := newAdaptiveRelayReader()
 	defer r.release()
 	for {
@@ -1322,7 +1323,6 @@ func pipeTCPToWSCountWithInit(src net.Conn, ws *wsConn, initial []byte, initInfo
 			r.growIfFull(n)
 		}
 		if readErr != nil {
-			framer.releaseRawPoolLocked()
 			return readErr
 		}
 	}
@@ -1344,7 +1344,11 @@ func probeWSRouteMTProto(ws *wsConn, dc int16, timeout time.Duration) error {
 	encStream.XORKeyStream(wire[:], wire[:])
 
 	_ = ws.conn.SetDeadline(time.Now().Add(timeout))
-	defer ws.conn.SetDeadline(time.Time{})
+	defer func() {
+		_ = ws.conn.SetDeadline(time.Time{})
+		ws.writeDeadline = time.Time{}
+		ws.lastWriteTimeout = 0
+	}()
 
 	if err := ws.writeFrame(2, init[:]); err != nil {
 		return err

@@ -157,27 +157,38 @@ func loadRouteCache() {
 }
 
 // persistRouteCacheLocked writes routeCacheDisk atomically to disk.
-var routeCacheDiskMu sync.Mutex
+var (
+	routeCacheDiskMu     sync.Mutex
+	routeCacheSeq        uint64
+	routeCacheWrittenSeq uint64
+)
 
 // Callers must hold routeCacheMu.
-func marshalRouteCacheLocked() []byte {
+func marshalRouteCacheLocked() (uint64, []byte) {
+	routeCacheSeq++
+	seq := routeCacheSeq
 	b, err := json.MarshalIndent(routeCacheDisk, "", "  ")
 	if err != nil {
-		return nil
+		return 0, nil
 	}
-	return b
+	return seq, b
 }
 
-func writeRouteCacheBytes(b []byte) {
+func writeRouteCacheBytes(seq uint64, b []byte) {
 	if len(b) == 0 {
 		return
 	}
 	routeCacheDiskMu.Lock()
 	defer routeCacheDiskMu.Unlock()
+	if seq < routeCacheWrittenSeq {
+		return
+	}
 	if err := os.MkdirAll(getBaseDir(), 0700); err != nil {
 		return
 	}
-	_ = writeFileAtomic(path("route-cache.json"), b, 0600)
+	if err := writeFileAtomic(path("route-cache.json"), b, 0600); err == nil {
+		routeCacheWrittenSeq = seq
+	}
 }
 
 func saveRouteCache(key, host string) {
@@ -198,9 +209,9 @@ func saveRouteCache(key, host string) {
 	entry.Host = host
 	entry.UpdatedAt = time.Now()
 	routeCacheDisk[key] = entry
-	b := marshalRouteCacheLocked()
+	seq, b := marshalRouteCacheLocked()
 	routeCacheMu.Unlock()
-	writeRouteCacheBytes(b)
+	writeRouteCacheBytes(seq, b)
 }
 
 func deleteStaleRouteCache(key, host string) {
@@ -214,9 +225,9 @@ func deleteStaleRouteCache(key, host string) {
 		return
 	}
 	delete(routeCacheDisk, key)
-	b := marshalRouteCacheLocked()
+	seq, b := marshalRouteCacheLocked()
 	routeCacheMu.Unlock()
-	writeRouteCacheBytes(b)
+	writeRouteCacheBytes(seq, b)
 }
 
 // routeCacheFresh reports whether key's last-known-good route is recent enough
@@ -525,9 +536,11 @@ type learnedDCEntry struct {
 }
 
 var (
-	learnedDCs     sync.Map // ipStr -> learnedDCEntry
-	learnedDCMu    sync.Mutex
-	learnedDCDirty bool
+	learnedDCs      sync.Map // ipStr -> learnedDCEntry
+	learnedDCMu     sync.Mutex
+	learnedDCDirty  bool
+	learnedDCGen    uint64
+	learnedDCDiskMu sync.Mutex
 )
 
 func loadLearnedDCs() {
@@ -587,6 +600,7 @@ func loadLearnedDCs() {
 	if cleaned {
 		learnedDCMu.Lock()
 		learnedDCDirty = true
+		learnedDCGen++
 		learnedDCMu.Unlock()
 		queuePersistLearnedDCs()
 	}
@@ -617,28 +631,38 @@ func queuePersistLearnedDCs() {
 func persistLearnedDCs() {
 	ensureDir()
 	learnedDCMu.Lock()
-	defer learnedDCMu.Unlock()
 	if !learnedDCDirty {
+		learnedDCMu.Unlock()
 		return
 	}
+	gen := learnedDCGen
 	m := make(map[string]learnedDCEntry)
 	learnedDCs.Range(func(key, value any) bool {
 		m[key.(string)] = value.(learnedDCEntry)
 		return true
 	})
+	learnedDCMu.Unlock()
+
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return
 	}
 	dst := path("dc-learned.json")
-	if err := writeFileAtomic(dst, b, 0600); err != nil {
+	learnedDCDiskMu.Lock()
+	err = writeFileAtomic(dst, b, 0600)
+	learnedDCDiskMu.Unlock()
+	if err != nil {
 		// A failed atomic replace (AV lock, ENOSPC) must not silently drop the
 		// learned map: the dirty flag stays set, so the next learnDC
 		// retries the persist.
 		logf("dc-learn: persist failed: %v", err)
 		return
 	}
-	learnedDCDirty = false
+	learnedDCMu.Lock()
+	if learnedDCGen == gen {
+		learnedDCDirty = false
+	}
+	learnedDCMu.Unlock()
 }
 
 // learnedDCCap bounds the learned IP->DC map (see learnDC); when it overflows,
@@ -709,6 +733,7 @@ func learnDC(ip string, dc int, isMedia bool) {
 	}
 	learnedDCs.Store(ip, learnedDCEntry{DC: dc, IsMedia: isMedia, UpdatedAt: time.Now().Unix()})
 	learnedDCDirty = true
+	learnedDCGen++
 	learnedDCMu.Unlock()
 	queuePersistLearnedDCs()
 	logf("dc-learn: learned endpoint %s -> DC%d media=%t", ip, dc, isMedia)
@@ -1998,15 +2023,6 @@ func isTimeout(err error) bool {
 
 func isTimeoutText(s string) bool {
 	return strings.Contains(s, "i/o timeout") || strings.Contains(s, "deadline exceeded")
-}
-
-func appendUniqueIP(dst []netip.Addr, ip netip.Addr) []netip.Addr {
-	for _, old := range dst {
-		if old == ip {
-			return dst
-		}
-	}
-	return append(dst, ip)
 }
 
 const (

@@ -58,10 +58,6 @@ func ensureServerUnlocked() error {
 	return nil
 }
 
-func ensureServer() error {
-	return withRuntimeLock(ensureServerUnlocked)
-}
-
 // procCgroupEntry describes one line from /proc/<pid>/cgroup. On Android,
 // a unified cgroup-v2 entry has hierarchy "0", no controller list and a path
 // such as /uid_XXXXX/pid_YYYY. Legacy Android may expose a separate cpuset
@@ -372,10 +368,6 @@ func ensureWatchdogUnlocked() error {
 	return nil
 }
 
-func ensureWatchdog() error {
-	return withRuntimeLock(ensureWatchdogUnlocked)
-}
-
 func stopPID(pid int) {
 	if pid > 1 && pid != os.Getpid() {
 		_ = killProcess(pid)
@@ -501,6 +493,58 @@ func restoreDaemon() error {
 	return withRuntimeLock(restoreDaemonUnlocked)
 }
 
+func reconcileWatchdogRules(lastRulesOK bool, lockRestore bool, allowRedirectorRestart bool) bool {
+	if ip6Installed, ip6Failed := readIPv6RuleState(); ip6Installed && !ip6Failed && !ip6RulesHealthy() {
+		logf("watchdog: ip6tables rules reset or corrupted, scheduling restore")
+		recordIPv6RuleState(false, true)
+		ip6LastRetry.Store(0)
+	}
+	retryFailedIPv6Rules()
+	if lastRulesOK {
+		return true
+	}
+	if allowRedirectorRestart && redirectorSupported() {
+		logf("watchdog: redirector not healthy, attempting restore")
+		if err := setupRules(); err != nil {
+			logf("watchdog: setupRules failed: %v; recycling daemon to restore WinDivert", err)
+			if rerr := restoreDaemon(); rerr != nil {
+				logf("watchdog: daemon restore failed: %v", rerr)
+			}
+		}
+		return rulesHealthy()
+	}
+	logf("watchdog: iptables rules reset or corrupted, restoring; iptables=%q", findBin("iptables"))
+	var err error
+	if lockRestore {
+		err = withRuntimeLock(func() error {
+			if readEnabled() && !rulesHealthy() {
+				return setupRules()
+			}
+			return nil
+		})
+	} else {
+		err = setupRules()
+	}
+	if err != nil {
+		logf("watchdog: failed to restore iptables: %v", err)
+	}
+	ok := rulesHealthy()
+	if lockRestore && ok {
+		updateActiveModuleDescription()
+	}
+	return ok
+}
+
+func updateWatchdogStatusDescription(healthy bool) {
+	if healthy {
+		updateActiveModuleDescription()
+	} else if !readEnabled() {
+		updateModuleDescription("status: disabled ❌")
+	} else {
+		updateModuleDescription("status: failed ⚠️")
+	}
+}
+
 func watchdog() {
 	ensureDir()
 	pid := os.Getpid()
@@ -535,13 +579,7 @@ func watchdog() {
 		}
 		if daemonOK != lastDaemonOK || rulesOK != lastRulesOK {
 			logf("watchdog: state change daemon %t->%t, rules %t->%t; %s", lastDaemonOK, daemonOK, lastRulesOK, rulesOK, procSummary(readPIDFile("tgws.pid")))
-			if daemonOK && rulesOK {
-				updateActiveModuleDescription()
-			} else if !readEnabled() {
-				updateModuleDescription("status: disabled ❌")
-			} else {
-				updateModuleDescription("status: failed ⚠️")
-			}
+			updateWatchdogStatusDescription(daemonOK && rulesOK)
 		}
 		lastDaemonOK, lastRulesOK = daemonOK, rulesOK
 		if !daemonOK {
@@ -550,33 +588,10 @@ func watchdog() {
 				logf("watchdog: auto-restart failed: %v", err)
 				continue
 			}
-			rulesOK = rulesHealthy()
-			lastRulesOK = rulesOK
-		}
-		protectProcess(readPIDFile("tgws.pid"))
-		if ip6Installed, ip6Failed := readIPv6RuleState(); ip6Installed && !ip6Failed && !ip6RulesHealthy() {
-			logf("watchdog: ip6tables rules reset or corrupted, scheduling restore")
-			recordIPv6RuleState(false, true)
-			ip6LastRetry.Store(0)
-		}
-		retryFailedIPv6Rules()
-		if !rulesOK {
-			if redirectorSupported() {
-				logf("watchdog: redirector not healthy, attempting restore")
-				if err := setupRules(); err != nil {
-					logf("watchdog: setupRules failed: %v; recycling daemon to restore WinDivert", err)
-					if rerr := restoreDaemon(); rerr != nil {
-						logf("watchdog: daemon restore failed: %v", rerr)
-					}
-				}
-			} else {
-				logf("watchdog: iptables rules reset or corrupted, restoring; iptables=%q", findBin("iptables"))
-				if err := setupRules(); err != nil {
-					logf("watchdog: failed to restore iptables: %v", err)
-				}
-			}
 			lastRulesOK = rulesHealthy()
 		}
+		protectProcess(readPIDFile("tgws.pid"))
+		lastRulesOK = reconcileWatchdogRules(lastRulesOK, false, true)
 	}
 }
 
@@ -609,36 +624,10 @@ func serveWatchdogLoop(ctx context.Context) {
 			}
 			if rulesOK != lastRulesOK {
 				logf("watchdog: rules %t->%t; %s", lastRulesOK, rulesOK, procSummary(os.Getpid()))
-				if rulesOK {
-					updateActiveModuleDescription()
-				} else if !readEnabled() {
-					updateModuleDescription("status: disabled ❌")
-				} else {
-					updateModuleDescription("status: failed ⚠️")
-				}
+				updateWatchdogStatusDescription(rulesOK)
 				lastRulesOK = rulesOK
 			}
-			if ip6Installed, ip6Failed := readIPv6RuleState(); ip6Installed && !ip6Failed && !ip6RulesHealthy() {
-				logf("watchdog: ip6tables rules reset or corrupted, scheduling restore")
-				recordIPv6RuleState(false, true)
-				ip6LastRetry.Store(0)
-			}
-			retryFailedIPv6Rules()
-			if !rulesOK {
-				logf("watchdog: iptables rules reset or corrupted, restoring; iptables=%q", findBin("iptables"))
-				if err := withRuntimeLock(func() error {
-					if readEnabled() && !rulesHealthy() {
-						return setupRules()
-					}
-					return nil
-				}); err != nil {
-					logf("watchdog: failed to restore iptables: %v", err)
-				}
-				lastRulesOK = rulesHealthy()
-				if lastRulesOK {
-					updateActiveModuleDescription()
-				}
-			}
+			lastRulesOK = reconcileWatchdogRules(lastRulesOK, true, false)
 		}
 	}
 }

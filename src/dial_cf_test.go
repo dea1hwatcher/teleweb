@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1265,5 +1266,32 @@ func TestCFDialSem_MediaQuotaPreservesChatSlots(t *testing.T) {
 			t.Fatalf("chat slot #%d must succeed under full media/background load: %v", i, err)
 		}
 		releases = append(releases, rel)
+	}
+}
+
+func TestSingleflightGroup_RecoversPanicAndCleansUp(t *testing.T) {
+	var g singleflightGroup[string]
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	got, err := g.Do(ctx, "panic-key", func(context.Context) (string, error) {
+		panic("boom")
+	})
+	if err == nil || !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("expected panic error from singleflight Do, got val=%q err=%v", got, err)
+	}
+
+	g.mu.Lock()
+	remaining := len(g.calls)
+	g.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected g.calls to be cleaned after panic, still has %d entries", remaining)
+	}
+
+	got, err = g.Do(ctx, "panic-key", func(context.Context) (string, error) {
+		return "recovered", nil
+	})
+	if err != nil || got != "recovered" {
+		t.Fatalf("subsequent Do after panic failed: val=%q err=%v", got, err)
 	}
 }

@@ -249,6 +249,7 @@ func dialHTTPConnect(ctx context.Context, proxyAddr, targetAddr, user, pass stri
 		_ = conn.Close()
 		return nil, fmt.Errorf("http proxy rejected CONNECT: status %d %s", resp.StatusCode, resp.Status)
 	}
+	_ = resp.Body.Close()
 
 	clearCancel()
 	_ = conn.SetDeadline(time.Time{})

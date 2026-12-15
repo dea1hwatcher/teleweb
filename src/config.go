@@ -288,7 +288,7 @@ func readCustomCFDomain() string {
 		return ""
 	}
 	d := strings.ToLower(strings.TrimSpace(string(b)))
-	if d != "" && domainPattern.MatchString(d) && !strings.HasSuffix(d, ".web.telegram.org") && d != "web.telegram.org" {
+	if isValidFrontingDomain(d) {
 		return d
 	}
 	return ""
@@ -305,7 +305,7 @@ func writeCustomCFDomain(d string) error {
 		bumpNetworkEpoch()
 		return nil
 	}
-	if !domainPattern.MatchString(d) || strings.HasSuffix(d, ".web.telegram.org") || d == "web.telegram.org" {
+	if !isValidFrontingDomain(d) {
 		return fmt.Errorf("invalid domain: %s", d)
 	}
 	err := writeFileAtomic(path("custom-cf-domain"), []byte(d+"\n"), 0600)
@@ -345,7 +345,8 @@ func validateWorkerAddress(raw string) (string, error) {
 
 func writeCustomCFWorker(w string) error {
 	ensureDir()
-	prevHost := workerHostOnly(readCustomCFWorker())
+	prevWorker := readCustomCFWorker()
+	prevHost := workerHostOnly(prevWorker)
 	normalized, err := validateWorkerAddress(w)
 	if err != nil {
 		return err
@@ -367,6 +368,9 @@ func writeCustomCFWorker(w string) error {
 		clearWorkerCooldown(newHost)
 	}
 	if globalWsPool != nil {
+		if normalized != prevWorker {
+			globalWsPool.DiscardIdle()
+		}
 		globalWsPool.ResetAllBackoffs()
 	} else {
 		bumpNetworkEpoch()
@@ -472,6 +476,7 @@ func validateDCOverrides(raw string) (string, error) {
 
 func writeDCOverrides(raw string) error {
 	ensureDir()
+	prevRaw := readDCOverridesRaw()
 	formatted, err := validateDCOverrides(raw)
 	if err != nil {
 		return err
@@ -480,13 +485,21 @@ func writeDCOverrides(raw string) error {
 		_ = os.Remove(path("dc-override"))
 		invalidateCfgFileCache("dc-override")
 		invalidateCfgFileCache("dc-override-raw")
-		return nil
+	} else {
+		if err := writeFileAtomic(path("dc-override"), []byte(formatted+"\n"), 0600); err != nil {
+			return err
+		}
+		invalidateCfgFileCache("dc-override")
+		invalidateCfgFileCache("dc-override-raw")
 	}
-	if err := writeFileAtomic(path("dc-override"), []byte(formatted+"\n"), 0600); err != nil {
-		return err
+	if prevRaw != formatted {
+		if globalWsPool != nil {
+			globalWsPool.DiscardIdle()
+			globalWsPool.ResetAllBackoffs()
+		} else {
+			bumpNetworkEpoch()
+		}
 	}
-	invalidateCfgFileCache("dc-override")
-	invalidateCfgFileCache("dc-override-raw")
 	return nil
 }
 
@@ -532,19 +545,35 @@ func availablePublicWorkers(dc int) []string {
 
 var domainPattern = regexp.MustCompile(`^(?i)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
 
+func isValidFrontingDomain(d string) bool {
+	return d != "" && domainPattern.MatchString(d) && d != "web.telegram.org" && !strings.HasSuffix(d, ".web.telegram.org")
+}
+
+func parseDomainListText(text string, transform func(string) string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if transform != nil {
+			line = transform(line)
+		}
+		d := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(line, ".")))
+		if !isValidFrontingDomain(d) || seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	return out
+}
+
 func cfDomains() []string {
 	var list []string
 	if b, err := os.ReadFile(path("cf-domains")); err == nil {
-		input := strings.Split(string(b), "\n")
-		seen := map[string]bool{}
-		for _, raw := range input {
-			d := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(raw, ".")))
-			if d == "" || strings.HasPrefix(d, "#") || !domainPattern.MatchString(d) || d == "web.telegram.org" || strings.HasSuffix(d, ".web.telegram.org") || seen[d] {
-				continue
-			}
-			seen[d] = true
-			list = append(list, d)
-		}
+		list = parseDomainListText(string(b), nil)
 	}
 	if len(list) == 0 {
 		if dyn := getDynamicCFDomains(); len(dyn) > 0 {

@@ -303,28 +303,6 @@
 /* ==========================================================================
    Metrics & Stats Grids
    ========================================================================== */
-.stats-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-.stats-grid.cols-3 {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-@media (max-width: 480px) {
-  .stats-grid.cols-3 {
-    grid-template-columns: repeat(1, minmax(0, 1fr));
-  }
-}
-.stat-box {
-  background: var(--md-sys-color-surface-container);
-  border-radius: var(--shape-medium);
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  border: none;
-}
 .stat-title {
   font-size: var(--ts-label-medium);
   font-weight: var(--w-medium);
@@ -365,44 +343,6 @@
   font-size: 12px;
   color: var(--md-sys-color-on-surface-variant);
   opacity: 0.8;
-}
-
-/* Page Routing: Traffic Stats without inner container boxes */
-#page-routing .stats-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0;
-}
-#page-routing .stat-box {
-  background: transparent;
-  border-radius: 0;
-  padding: 10px 14px;
-  border: none;
-  position: relative;
-}
-@media (min-width: 481px) {
-  #page-routing .stat-box:not(:last-child)::after {
-    content: "";
-    position: absolute;
-    right: 0;
-    top: 15%;
-    height: 70%;
-    width: 1px;
-    background: var(--md-sys-color-outline-variant);
-  }
-}
-@media (max-width: 480px) {
-  #page-routing .stats-grid.cols-3 {
-    grid-template-columns: 1fr;
-    gap: 0;
-  }
-  #page-routing .stat-box {
-    padding: 12px 0;
-    border-bottom: 1px solid var(--md-sys-color-outline-variant);
-  }
-  #page-routing .stat-box:last-child {
-    border-bottom: none;
-  }
 }
 
 /* Detected Clients List - Transparent items without inner containers */
