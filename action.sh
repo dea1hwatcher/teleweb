@@ -121,9 +121,11 @@ case "$CMD" in
     echo "--- Daemon log ---"
     tail -n 80 "$DAEMON_LOG" 2>/dev/null || true
     echo
-    echo "--- Watchdog log ---"
-    tail -n 120 "$WATCHDOG_LOG" 2>/dev/null || true
-    echo
+    if [ -s "$WATCHDOG_LOG" ]; then
+      echo "--- Watchdog log (legacy) ---"
+      tail -n 120 "$WATCHDOG_LOG" 2>/dev/null || true
+      echo
+    fi
     echo "--- WebSocket log ---"
     tail -n 180 "$TGWS_LOG" 2>/dev/null || true
     echo

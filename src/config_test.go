@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -726,5 +728,53 @@ func TestWave1_2_EmptyAppCooldownIPv6BackoffAndIdleHeapGate(t *testing.T) {
 	}
 	if desc := formatActiveStatusDesc(); !strings.Contains(desc, "status: active") {
 		t.Fatalf("formatActiveStatusDesc() = %q", desc)
+	}
+}
+
+func TestConfigChange_WorkerAndDCOverridesDiscardIdlePool(t *testing.T) {
+	origBase := getBaseDir()
+	setBaseDir(t.TempDir())
+	invalidateCfgFileCache("custom-cf-worker")
+	invalidateCfgFileCache("dc-override")
+	invalidateCfgFileCache("dc-override-raw")
+	defer func() {
+		invalidateCfgFileCache("custom-cf-worker")
+		invalidateCfgFileCache("dc-override")
+		invalidateCfgFileCache("dc-override-raw")
+		closeTestLogAndRestoreDir(origBase)
+	}()
+
+	origPool := globalWsPool
+	p := newWsPool(context.Background(), 2)
+	globalWsPool = p
+	defer func() {
+		p.Close()
+		globalWsPool = origPool
+	}()
+
+	seed := func(isWorker bool) {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c2.Close() })
+		q, _ := p.getQueue(poolSlot{dc: 2})
+		q <- &poolEntry{
+			ws:        &wsConn{conn: c1, host: "old.example", isWorker: isWorker},
+			createdAt: time.Now(),
+		}
+	}
+
+	seed(true)
+	if err := writeCustomCFWorker("fresh-worker.workers.dev"); err != nil {
+		t.Fatalf("writeCustomCFWorker failed: %v", err)
+	}
+	if idle := p.IdleCount(); idle != 0 {
+		t.Fatalf("changing custom worker must discard idle pooled worker sockets, got IdleCount=%d", idle)
+	}
+
+	seed(false)
+	if err := writeDCOverrides("2:149.154.167.99"); err != nil {
+		t.Fatalf("writeDCOverrides failed: %v", err)
+	}
+	if idle := p.IdleCount(); idle != 0 {
+		t.Fatalf("changing DC overrides must discard idle pooled sockets, got IdleCount=%d", idle)
 	}
 }

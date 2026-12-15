@@ -279,12 +279,6 @@ func wdRecvPacketInto(h uintptr, pkt []byte, addr *wdAddr) (int, error) {
 	return int(recvLen), nil
 }
 
-func wdRecvPacket(h uintptr, pkt []byte) (int, wdAddr, error) {
-	var addr wdAddr
-	n, err := wdRecvPacketInto(h, pkt, &addr)
-	return n, addr, err
-}
-
 func wdSendPacket(h uintptr, pkt []byte, addr *wdAddr) error {
 	var sendLen uint32
 	ok, _, callErr := wdSend.Call(h,
@@ -1888,14 +1882,28 @@ func svcInstall() error {
 	}
 	s, err := m.CreateService(serviceName, exe, cfg, "svc-run")
 	if err != nil {
-		if errors.Is(err, windows.ERROR_SERVICE_EXISTS) {
-			s, err = m.OpenService(serviceName)
+		if !errors.Is(err, windows.ERROR_SERVICE_EXISTS) {
+			return err
 		}
+		s, err = m.OpenService(serviceName)
 		if err != nil {
 			return err
 		}
+		defer s.Close()
+		updateCfg, cerr := s.Config()
+		if cerr != nil {
+			return fmt.Errorf("read existing service config: %w", cerr)
+		}
+		updateCfg.BinaryPathName = fmt.Sprintf(`"%s" svc-run`, exe)
+		updateCfg.DisplayName = cfg.DisplayName
+		updateCfg.Description = cfg.Description
+		updateCfg.StartType = cfg.StartType
+		if uerr := s.UpdateConfig(updateCfg); uerr != nil {
+			return fmt.Errorf("update existing service config: %w", uerr)
+		}
+	} else {
+		defer s.Close()
 	}
-	defer s.Close()
 	fmt.Printf("service %q installed: %s svc-run\n", serviceName, exe)
 	return nil
 }

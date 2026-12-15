@@ -34,7 +34,6 @@ var (
 	procGetModuleHandle = kernel32.NewProc("GetModuleHandleW")
 
 	procFindWindow                  = user32.NewProc("FindWindowW")
-	procShowWindow                  = user32.NewProc("ShowWindow")
 	procShowWindowAsync             = user32.NewProc("ShowWindowAsync")
 	procSetFgWindow                 = user32.NewProc("SetForegroundWindow")
 	procLoadIcon                    = user32.NewProc("LoadIconW")

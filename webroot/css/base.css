@@ -526,14 +526,9 @@ body.swiping .state::after {
   gap: 8px;
   flex-wrap: wrap;
 }
-.btn-row-gap6 {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
 
 /* ==========================================================================
-   M3 Component: Card (Low Default, Filled & Elevated Variants)
+   M3 Component: Card (Low Default & Filled Variants)
    ========================================================================== */
 .card {
   background: var(--md-sys-color-surface-container-low);
@@ -547,10 +542,6 @@ body.swiping .state::after {
 }
 .card.filled {
   background: var(--md-sys-color-surface-container-highest);
-}
-.card.elevated {
-  background: var(--md-sys-color-surface-container-low);
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--md-sys-color-shadow) 24%, transparent);
 }
 .card.compact-pad {
   padding: 14px 16px;
@@ -875,11 +866,6 @@ body.swiping .state::after {
 .btn.filled {
   background: var(--md-sys-color-primary);
   color: var(--md-sys-color-on-primary);
-}
-.btn.elevated {
-  background: var(--md-sys-color-surface-container-low);
-  color: var(--md-sys-color-primary);
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--md-sys-color-shadow) 24%, transparent);
 }
 .btn.large {
   min-height: 52px;

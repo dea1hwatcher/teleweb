@@ -165,6 +165,54 @@ func isPoolConnAlive(c net.Conn) bool {
 	return n == 0
 }
 
+func (entry *poolEntry) isStaleOrBlocked(isMedia bool, now time.Time) bool {
+	if entry == nil || entry.ws == nil {
+		return true
+	}
+	maxAge := wsPoolMaxAge
+	if entry.ws.isWorker {
+		maxAge = 45 * time.Second
+	}
+	if now.Sub(entry.createdAt) > maxAge {
+		return true
+	}
+	if entry.ws.host != "" && routeCoolingDown(entry.ws.host) {
+		return true
+	}
+	if !entry.ws.isWorker && entry.domain != "" {
+		if domainIsDegradedForScope(entry.domain, isMedia) || (entry.rankGen != domainRankGenPtr(isMedia).Load() && hasHealthyTierAExcludingForScope(entry.domain, isMedia)) {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneSlotQueue rotates existing entries in-place without draining q empty
+// all at once, discarding expired, cooling, or rank-stale sockets.
+func pruneSlotQueue(q chan *poolEntry, isMedia bool, now time.Time) {
+	n := len(q)
+	for i := 0; i < n; i++ {
+		var entry *poolEntry
+		select {
+		case entry = <-q:
+		default:
+			return
+		}
+		if entry == nil || entry.ws == nil {
+			continue
+		}
+		if entry.isStaleOrBlocked(isMedia, now) {
+			_ = entry.ws.Close()
+			continue
+		}
+		select {
+		case q <- entry:
+		default:
+			_ = entry.ws.Close()
+		}
+	}
+}
+
 func (p *WsPool) Get(dc int, isMedia bool, isTest bool) *wsConn {
 	if p == nil || p.size.Load() <= 0 {
 		return nil
@@ -173,39 +221,27 @@ func (p *WsPool) Get(dc int, isMedia bool, isTest bool) *wsConn {
 	p.touchSlotActivity(slot, time.Now().UnixNano())
 	q, _ := p.getQueue(slot)
 	now := time.Now()
+	dropped := false
 
 	for {
 		select {
 		case entry := <-q:
 			if entry == nil || entry.ws == nil {
+				dropped = true
 				continue
 			}
-			maxAge := wsPoolMaxAge
-			if entry.ws.isWorker {
-				maxAge = 45 * time.Second
-			}
-			if now.Sub(entry.createdAt) > maxAge {
+			if entry.isStaleOrBlocked(isMedia, now) || (entry.ws.r != nil && entry.ws.r.Buffered() > 0) || !isPoolConnAlive(entry.ws.conn) {
 				_ = entry.ws.Close()
+				dropped = true
 				continue
-			}
-			if (entry.ws.r != nil && entry.ws.r.Buffered() > 0) || !isPoolConnAlive(entry.ws.conn) {
-				_ = entry.ws.Close()
-				continue
-			}
-			if entry.ws.host != "" && routeCoolingDown(entry.ws.host) {
-				_ = entry.ws.Close()
-				continue
-			}
-			if !entry.ws.isWorker && entry.domain != "" {
-				if domainIsDegradedForScope(entry.domain, isMedia) || (entry.rankGen != domainRankGenPtr(isMedia).Load() && hasHealthyTierAExcludingForScope(entry.domain, isMedia)) {
-					_ = entry.ws.Close()
-					continue
-				}
 			}
 			p.hits.Add(1)
 			p.Refill(dc, isMedia, isTest)
 			return entry.ws
 		default:
+			if dropped {
+				p.Refill(dc, isMedia, isTest)
+			}
 			p.misses.Add(1)
 			return nil
 		}
@@ -252,10 +288,16 @@ func (p *WsPool) Refill(dc int, isMedia bool, isTest bool) {
 
 		for {
 			curSz := int(p.size.Load())
-			if curSz <= 0 || p.ctx.Err() != nil || len(q) >= curSz {
+			if curSz <= 0 || p.ctx.Err() != nil {
 				return
 			}
 			now := time.Now()
+			// Prune expired or cooling entries before measuring deficit so stale
+			// sockets do not block refilling a slot up to curSz.
+			pruneSlotQueue(q, isMedia, now)
+			if len(q) >= curSz {
+				return
+			}
 			if now.UnixNano() < sb.until.Load() {
 				stopFollowup = true
 				return
@@ -412,36 +454,7 @@ func (p *WsPool) rotate() {
 
 		// Rotate entries in-place instead of draining q completely first, so
 		// concurrent Get() calls do not observe a spurious empty queue.
-		n := len(q)
-		for i := 0; i < n; i++ {
-			var entry *poolEntry
-			select {
-			case entry = <-q:
-			default:
-				break
-			}
-			if entry == nil || entry.ws == nil {
-				continue
-			}
-			maxAge := wsPoolMaxAge
-			if entry.ws.isWorker {
-				maxAge = 45 * time.Second
-			}
-			staleOrCool := now.Sub(entry.createdAt) > maxAge ||
-				(entry.ws.host != "" && routeCoolingDown(entry.ws.host)) ||
-				(!entry.ws.isWorker && entry.domain != "" &&
-					(domainIsDegradedForScope(entry.domain, slot.isMedia) ||
-						(entry.rankGen != domainRankGenPtr(slot.isMedia).Load() && hasHealthyTierAExcludingForScope(entry.domain, slot.isMedia))))
-			if staleOrCool {
-				_ = entry.ws.Close()
-				continue
-			}
-			select {
-			case q <- entry:
-			default:
-				_ = entry.ws.Close()
-			}
-		}
+		pruneSlotQueue(q, slot.isMedia, now)
 
 		// When the pool has been completely idle (> 10 minutes without any client
 		// activity), do not speculatively dial fresh connections in the background.
