@@ -135,13 +135,18 @@ func (g *singleflightGroup[V]) Do(ctx context.Context, key string, fn func(conte
 			callCtx, cancel = context.WithDeadline(context.Background(), dl)
 		}
 		defer cancel()
+		defer func() {
+			if r := recover(); r != nil {
+				c.err = fmt.Errorf("singleflight panic: %v", r)
+			}
+			close(c.done)
+			g.mu.Lock()
+			delete(g.calls, key)
+			g.mu.Unlock()
+		}()
 		v, err := fn(callCtx)
 		c.val = v
 		c.err = err
-		close(c.done)
-		g.mu.Lock()
-		delete(g.calls, key)
-		g.mu.Unlock()
 	}()
 
 	select {

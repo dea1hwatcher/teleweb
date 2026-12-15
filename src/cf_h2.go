@@ -280,7 +280,12 @@ func resetH2IdleConnections() {
 		}
 		delete(h2Clients, h)
 		delete(h2LastUsed, h)
+		h2LastUsedAtomic.Delete(h)
 	}
+	h2LastUsedAtomic.Range(func(k, _ any) bool {
+		h2LastUsedAtomic.Delete(k)
+		return true
+	})
 }
 
 func encodeAndEncryptH2Reply(body []byte, proto uint32, enc cipher.Stream) (out []byte, pooledPtr *[]byte, pool *sync.Pool) {
