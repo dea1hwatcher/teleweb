@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	randv2 "math/rand/v2"
 	"net"
 	"net/netip"
 	"strings"
@@ -244,15 +245,16 @@ func (w *watchedClientConn) Close() error {
 	return w.closeErr
 }
 
-func resolveInitDCTarget(init []byte, dstIP netip.Addr, forceTest bool) (dc int, isMedia, isTestDC, parsed, ignoredKnown bool) {
-	dc, isMedia, parsed = parseMTProtoDC(init)
+func resolveInitDCTargetInfo(init []byte, dstIP netip.Addr, forceTest bool) (info mtprotoInitInfo, initErr error, dc int, isMedia, isTestDC, parsed, ignoredKnown bool) {
+	info, initErr = inspectMTProtoInit(init)
+	if initErr != nil {
+		return info, initErr, 0, false, testDCRouting(0, forceTest, false), false, false
+	}
+	dc, isMedia, parsed = info.dc, info.isMedia, info.parsedDC
 	explicitTest := dc >= 10000
 	if explicitTest {
 		dc -= 10000
 	}
-	// testDCRouting scopes the WebUI force_test_dc toggle to DCs that actually
-	// define a test endpoint (DC1-DC3). DC4/DC5 have none: marking them "test"
-	// removed every Cloudflare front and left zero routes (28.10 incident).
 	isTestDC = testDCRouting(dc, forceTest, explicitTest)
 	if parsed {
 		// If the destination IP is an authoritative known Telegram endpoint,
@@ -265,6 +267,11 @@ func resolveInitDCTarget(init []byte, dstIP netip.Addr, forceTest bool) (dc int,
 			parsed = false
 		}
 	}
+	return info, nil, dc, isMedia, isTestDC, parsed, ignoredKnown
+}
+
+func resolveInitDCTarget(init []byte, dstIP netip.Addr, forceTest bool) (dc int, isMedia, isTestDC, parsed, ignoredKnown bool) {
+	_, _, dc, isMedia, isTestDC, parsed, ignoredKnown = resolveInitDCTargetInfo(init, dstIP, forceTest)
 	return dc, isMedia, isTestDC, parsed, ignoredKnown
 }
 
@@ -292,7 +299,7 @@ func serveConn(c net.Conn, orig netip.AddrPort) {
 		}
 		return
 	}
-	dc, isMedia, isTestDC, parsed, ignoredKnown := resolveInitDCTarget(init, orig.Addr(), forceTestDCCached())
+	initInfo, initErr, dc, isMedia, isTestDC, parsed, ignoredKnown := resolveInitDCTargetInfo(init, orig.Addr(), forceTestDCCached())
 	if ignoredKnown {
 		logf("conn #%d %s: ignoring random CTR noise in init (parsed DC%d, known DC%d)", id, orig, dc, knownDCMap[orig.Addr().String()])
 	}
@@ -309,12 +316,11 @@ func serveConn(c net.Conn, orig netip.AddrPort) {
 			handleCDN203(c, orig, init, id)
 			return
 		}
-		// Validate whether init is recognizable MTProto transport. If decryptMTProtoInit
-		// fails, newMTProtoPacketFramer will fail inside pipeTCPToWSCount anyway; refusing
-		// here avoids dialing a useless WSS connection to Cloudflare.
-		if _, _, _, protoErr := decryptMTProtoInit(init); protoErr != nil {
+		// Validate whether init is recognizable MTProto transport without repeating
+		// AES init setup computed above; refuse non-MTProto traffic before WSS dial.
+		if initErr != nil {
 			cls := classifyNonMTProtoStream(init)
-			logNonMTProtoRejection(id, orig, cls, protoErr)
+			logNonMTProtoRejection(id, orig, cls, initErr)
 			return
 		}
 		if testDC, ok := knownTestDCMap[orig.Addr().String()]; ok {
@@ -397,7 +403,7 @@ func serveConn(c net.Conn, orig netip.AddrPort) {
 		testTag = " (test)"
 	}
 	logf("conn #%d %s -> DC%d%s media=%t via WSS (%s)%s", id, orig, dc, testTag, isMedia, ws.host, rayInfo)
-	pipeWSTunnel(clientConn, ws, init, id, dc, isMedia, orig.Addr().String(), !parsed)
+	pipeWSTunnelWithInit(clientConn, ws, init, initInfo, initErr == nil, id, dc, isMedia, orig.Addr().String(), !parsed)
 }
 
 func handleCDN203(c net.Conn, orig netip.AddrPort, init []byte, id int64) {
@@ -755,15 +761,21 @@ func pauseBeforeFailedRouteClose(ctx context.Context) {
 }
 
 func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia bool, targetIP string, guessedDC bool) {
+	initInfo, initErr := inspectMTProtoInit(init)
+	pipeWSTunnelWithInit(c, ws, init, initInfo, initErr == nil, id, dc, isMedia, targetIP, guessedDC)
+}
+
+func pipeWSTunnelWithInit(c net.Conn, ws *wsConn, init []byte, initInfo mtprotoInitInfo, hasInit bool, id int64, dc int, isMedia bool, targetIP string, guessedDC bool) {
 	startedAt := time.Now()
 	atomic.AddInt64(&trafficUpBytes, int64(len(init)))
 	var upBytes int64   // client -> WSS payload bytes observed after the init header
 	var downBytes int64 // WSS -> client payload bytes
-	initProto, _, _, initErr := decryptMTProtoInit(init)
-	var s2cDecStream cipher.Stream
-	if initErr == nil {
-		s2cDecStream, _ = newMTProtoServerDecryptStream(init)
+	var initProto uint32
+	if hasInit {
+		initProto = initInfo.proto
 	}
+	var s2cDecStream cipher.Stream
+	var s2cStreamChecked bool
 	var once sync.Once
 	var closeStarted atomic.Bool
 	stopIdle := make(chan struct{})
@@ -832,8 +844,7 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 		upStateMu.Unlock()
 	}
 
-	noteDown := func() {
-		now := time.Now().UnixNano()
+	noteDown := func(now int64) {
 		lastDownNs.Store(now)
 		upStateMu.Lock()
 		upSinceDownBytes = 0
@@ -1008,7 +1019,7 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		if err := pipeTCPToWSCount(c, ws, init, &upBytes, &lastActivity, noteUp); err != nil && !isNeutralError(err) {
+		if err := pipeTCPToWSCountWithInit(c, ws, init, initInfo, hasInit, &upBytes, &lastActivity, noteUp); err != nil && !isNeutralError(err) {
 			logf("conn #%d DC%d client->WSS error: %T: %v (up=%d down=%d)", id, dc, err, err, atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
 		}
 		relayClosedFirst := closeStarted.Load()
@@ -1072,7 +1083,9 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 				releaseFrame(bufPtr)
 				break
 			}
-			lastActivity.Store(time.Now().UnixNano())
+			now = time.Now()
+			nowNs := now.UnixNano()
+			lastActivity.Store(nowNs)
 			switch op {
 			case 2:
 				if len(payload) > 0 {
@@ -1081,6 +1094,12 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 					// WebSocket messages so a partial 4-byte read from a large frame is
 					// never misclassified as a standalone transport error.
 					if atomic.LoadInt64(&downBytes) == 0 && (!isMedia || (ws.streamFrameLeft == 0 && !ws.streamFragmented)) {
+						// Build reversed S2C AES cipher lazily only when the very first
+						// downstream frame matches the small error payload length range.
+						if hasInit && !s2cStreamChecked && len(payload) >= 5 && len(payload) <= 23 {
+							s2cStreamChecked = true
+							s2cDecStream, _ = newMTProtoServerDecryptStream(init)
+						}
 						code, matched := detectMTProtoTransportError(payload, initProto, s2cDecStream)
 						s2cDecStream = nil
 						if matched && code == -444 {
@@ -1107,7 +1126,7 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 							logf("conn #%d DC%d (media=%t): upstream returned -404 (KEY_NOT_FOUND); forwarding to client for key renegotiation", id, dc, isMedia)
 						}
 					}
-					noteDown()
+					noteDown(nowNs)
 					if isMedia {
 						down := mediaPendingDown.Add(int64(len(payload)))
 						if down >= mediaMinMeaningfulDown {
@@ -1117,7 +1136,6 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 							globalMediaCircuitBreaker.RecordResponsive(dc)
 						}
 					}
-					now := time.Now()
 					if now.Sub(lastWriteDeadline) > 5*time.Second {
 						_ = c.SetWriteDeadline(now.Add(30 * time.Second))
 						lastWriteDeadline = now
@@ -1187,15 +1205,18 @@ func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia
 }
 
 type wsConn struct {
-	conn       net.Conn
-	host       string
-	cfRay      string
-	cfPoP      string
-	r          *bufio.Reader
-	mu         sync.Mutex
-	fragOpcode byte
-	fragData   []byte
-	isWorker   bool
+	conn             net.Conn
+	host             string
+	cfRay            string
+	cfPoP            string
+	r                *bufio.Reader
+	mu               sync.Mutex
+	maskRng          *randv2.ChaCha8
+	writeDeadline    time.Time
+	lastWriteTimeout time.Duration
+	fragOpcode       byte
+	fragData         []byte
+	isWorker         bool
 
 	// Streaming state used exclusively by media tunnels so chunks up to 16 KiB
 	// reach the client immediately without waiting for FIN.
@@ -1259,7 +1280,23 @@ func (a *adaptiveRelayReader) release() {
 }
 
 func pipeTCPToWSCount(src net.Conn, ws *wsConn, initial []byte, counter *int64, activity *atomic.Int64, onWrite ...func(n int)) error {
-	framer, err := newMTProtoPacketFramer(initial)
+	return pipeTCPToWSCountWithInit(src, ws, initial, mtprotoInitInfo{}, false, counter, activity, onWrite...)
+}
+
+func pipeTCPToWSCountWithInit(src net.Conn, ws *wsConn, initial []byte, initInfo mtprotoInitInfo, hasInit bool, counter *int64, activity *atomic.Int64, onWrite ...func(n int)) error {
+	var (
+		framer *mtprotoPacketFramer
+		err    error
+	)
+	if hasInit && initInfo.block != nil {
+		framer, err = newMTProtoPacketFramerForFeed(initial, initInfo)
+	} else {
+		var stream cipher.Stream
+		if hasInit {
+			stream = initInfo.stream
+		}
+		framer, err = newMTProtoPacketFramerWithStream(initial, true, initInfo.proto, stream)
+	}
 	if err != nil {
 		return err
 	}
@@ -1285,6 +1322,7 @@ func pipeTCPToWSCount(src net.Conn, ws *wsConn, initial []byte, counter *int64, 
 			r.growIfFull(n)
 		}
 		if readErr != nil {
+			framer.releaseRawPoolLocked()
 			return readErr
 		}
 	}
@@ -1364,11 +1402,28 @@ func sha1Sum(b []byte) []byte { h := sha1.Sum(b); return h[:] }
 
 func (w *wsConn) Close() error { return w.conn.Close() }
 
+func (w *wsConn) nextMaskKey() ([4]byte, error) {
+	if w.maskRng == nil {
+		var seed [32]byte
+		if _, err := rand.Read(seed[:]); err != nil {
+			return [4]byte{}, err
+		}
+		w.maskRng = randv2.NewChaCha8(seed)
+	}
+	var maskArr [4]byte
+	binary.NativeEndian.PutUint32(maskArr[:], uint32(w.maskRng.Uint64()))
+	return maskArr, nil
+}
+
 func (w *wsConn) writeFrame(op byte, p []byte) error {
-	n := len(p)
-	if n > maxWSFrame {
+	return w.writeFramePrefix(op, nil, p)
+}
+
+func (w *wsConn) writeFramePrefix(op byte, prefix, p []byte) error {
+	if len(prefix) > maxWSFrame || len(p) > maxWSFrame-len(prefix) {
 		return errors.New("WebSocket frame too large")
 	}
+	n := len(prefix) + len(p)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -1388,38 +1443,60 @@ func (w *wsConn) writeFrame(op byte, p []byte) error {
 		binary.BigEndian.PutUint64(hBuf[2:10], uint64(n))
 		hLen = 10
 	}
-	if _, e := rand.Read(hBuf[hLen : hLen+4]); e != nil {
+	maskArr, e := w.nextMaskKey()
+	if e != nil {
 		return e
 	}
-	var maskArr [4]byte
-	copy(maskArr[:], hBuf[hLen:hLen+4])
+	copy(hBuf[hLen:hLen+4], maskArr[:])
 	hLen += 4
 
 	var frame []byte
 	var bufPtr *[]byte
+	var returnPool *sync.Pool
 	totalLen := hLen + n
 	if n <= 64*1024 {
 		bufPtr = frameBufPool.Get().(*[]byte)
+		returnPool = &frameBufPool
+		frame = (*bufPtr)[:totalLen]
+	} else if n <= 512*1024 {
+		bufPtr = largeFrameBufPool.Get().(*[]byte)
+		returnPool = &largeFrameBufPool
 		frame = (*bufPtr)[:totalLen]
 	} else {
 		frame = make([]byte, totalLen)
 	}
 	copy(frame[:hLen], hBuf[:hLen])
 	payload := frame[hLen:totalLen]
-	xorMask64(payload, p, maskArr)
+	if len(prefix) > 0 {
+		xorMask64(payload[:len(prefix)], prefix, maskArr)
+		if len(p) > 0 {
+			xorMask64(payload[len(prefix):], p, rotateMask4(maskArr, uint64(len(prefix))))
+		}
+	} else if len(p) > 0 {
+		xorMask64(payload, p, maskArr)
+	}
 
 	// Large media frames on a slow uplink can take well over 10s to flush;
-	// scale the deadline with payload size so healthy transfers are not cut.
+	// scale the deadline with payload size and coalesce syscalls while valid.
 	writeTimeout := 10 * time.Second
 	if n > 1<<20 {
 		writeTimeout = 60 * time.Second
 	}
-	_ = w.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	now := time.Now()
+	minRem := writeTimeout - writeTimeout/4
+	if w.writeDeadline.IsZero() || writeTimeout != w.lastWriteTimeout || w.writeDeadline.Sub(now) < minRem {
+		dl := now.Add(writeTimeout)
+		_ = w.conn.SetWriteDeadline(dl)
+		w.writeDeadline = dl
+		w.lastWriteTimeout = writeTimeout
+	}
 	err := writeFull(w.conn, frame)
-	_ = w.conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		w.writeDeadline = time.Time{}
+	}
 
-	if bufPtr != nil {
-		frameBufPool.Put(bufPtr)
+	if bufPtr != nil && returnPool != nil {
+		returnPool.Put(bufPtr)
 	}
 	return err
 }

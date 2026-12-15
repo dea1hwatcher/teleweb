@@ -1005,3 +1005,150 @@ func TestAllDirectIPsBlockedForDC_UsesDirectWSFronts(t *testing.T) {
 		t.Fatal("DC1 direct WS fronts must report blocked when dcWSFronts[1] IPs fail")
 	}
 }
+
+func TestMTProtoCTRSeekParity(t *testing.T) {
+	var key [32]byte
+	var baseIV [16]byte
+	for i := range key {
+		key[i] = byte(i*17 + 3)
+	}
+	for i := range baseIV {
+		baseIV[i] = byte(255 - i*11)
+	}
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reference CTR XOR over 5000 bytes starting at offset 0.
+	src := make([]byte, 5000)
+	for i := range src {
+		src[i] = byte((i*31 + 19) & 0xff)
+	}
+	ref := make([]byte, len(src))
+	cipher.NewCTR(block, baseIV[:]).XORKeyStream(ref, src)
+
+	offsets := []int{0, 1, 7, 15, 16, 17, 63, 64, 65, 511, 512, 513, 4096 + 9}
+	lengths := []int{1, 2, 4, 8, 15, 16, 19, 31}
+	dst := make([]byte, 64)
+	for _, off := range offsets {
+		for _, n := range lengths {
+			if off+n > len(src) {
+				continue
+			}
+			ctrXorAtOffset(block, baseIV, uint64(off), dst[:n], src[off:off+n])
+			if !bytes.Equal(dst[:n], ref[off:off+n]) {
+				t.Fatalf("ctrXorAtOffset mismatch at off=%d len=%d: got=%x want=%x", off, n, dst[:n], ref[off:off+n])
+			}
+		}
+	}
+
+	// Verify overflow carry across the low-64 bits of IV (at uint64 wrap boundary).
+	wrapIV := baseIV
+	for i := 8; i < 16; i++ {
+		wrapIV[i] = 0xff
+	}
+	wrapIV[15] = 0xfe // +2 blocks triggers carry into byte 7..0
+	wrapRef := make([]byte, 64)
+	cipher.NewCTR(block, wrapIV[:]).XORKeyStream(wrapRef, src[:64])
+	ctrXorAtOffset(block, wrapIV, 33, dst[:19], src[33:52])
+	if !bytes.Equal(dst[:19], wrapRef[33:52]) {
+		t.Fatalf("ctrXorAtOffset 128-bit IV carry mismatch: got=%x want=%x", dst[:19], wrapRef[33:52])
+	}
+
+	// End-to-end feed() parity across Abridged (short+extended), Intermediate, and PaddedIntermediate.
+	protos := []uint32{0xEFEFEFEF, 0xEEEEEEEE, 0xDDDDDDDD}
+	for _, proto := range protos {
+		init := makeObfuscatedInit(t, 2, proto)
+		_, _, clientEnc, _, _, err := decryptMTProtoInitWithState(init)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plain []byte
+		// Build 3 packets covering short/extended lengths and odd sizes crossing 16B AES blocks.
+		sizes := []int{12, 540, 20}
+		if proto == 0xDDDDDDDD {
+			sizes = []int{13, 541, 27}
+		}
+		var packets [][]byte
+		for _, sz := range sizes {
+			body := make([]byte, sz)
+			for i := range body {
+				body[i] = byte(sz + i*7)
+			}
+			var pkt []byte
+			if proto == 0xEFEFEFEF {
+				words := sz / 4
+				if words < 0x7f {
+					pkt = append(pkt, byte(words))
+				} else {
+					pkt = append(pkt, 0x7f, byte(words), byte(words>>8), byte(words>>16))
+				}
+			} else {
+				var hdr [4]byte
+				binary.LittleEndian.PutUint32(hdr[:], uint32(sz))
+				pkt = append(pkt, hdr[:]...)
+			}
+			pkt = append(pkt, body...)
+			encPkt := make([]byte, len(pkt))
+			clientEnc.XORKeyStream(encPkt, pkt)
+			packets = append(packets, encPkt)
+			plain = append(plain, encPkt...)
+		}
+
+		c1, c2 := net.Pipe()
+		framer, err := newMTProtoPacketFramerForFeed(init, mtprotoInitInfo{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws := &wsConn{conn: c1, r: bufio.NewReader(c1)}
+		var received [][]byte
+		done := make(chan error, 1)
+		go func() {
+			defer close(done)
+			reader := &wsConn{conn: c2, r: bufio.NewReader(c2)}
+			for range packets {
+				_, data, ptr, rerr := reader.readFrame()
+				if rerr != nil {
+					done <- rerr
+					return
+				}
+				received = append(received, append([]byte(nil), data...))
+				if ptr != nil {
+					largeFrameBufPool.Put(ptr)
+				}
+			}
+		}()
+
+		// Split raw encrypted bytes in awkward 1/3/17-byte chunks to force partial header reads across blocks.
+		chunkSizes := []int{1, 3, 2, 17, 5, 64, 19}
+		for pos, ci := 0, 0; pos < len(plain); ci++ {
+			step := chunkSizes[ci%len(chunkSizes)]
+			if pos+step > len(plain) {
+				step = len(plain) - pos
+			}
+			if ferr := framer.feed(plain[pos:pos+step], ws); ferr != nil {
+				c1.Close()
+				c2.Close()
+				t.Fatalf("proto=%#x feed error at pos=%d: %v", proto, pos, ferr)
+			}
+			pos += step
+		}
+		if rerr := <-done; rerr != nil {
+			c1.Close()
+			c2.Close()
+			t.Fatalf("proto=%#x read error: %v", proto, rerr)
+		}
+		c1.Close()
+		c2.Close()
+
+		wantFirst := append(append([]byte(nil), init...), packets[0]...)
+		if !bytes.Equal(received[0], wantFirst) {
+			t.Fatalf("proto=%#x pkt0 mismatch: len %d vs %d", proto, len(received[0]), len(wantFirst))
+		}
+		for i := 1; i < len(packets); i++ {
+			if !bytes.Equal(received[i], packets[i]) {
+				t.Fatalf("proto=%#x pkt%d mismatch: len %d vs %d", proto, i, len(received[i]), len(packets[i]))
+			}
+		}
+	}
+}

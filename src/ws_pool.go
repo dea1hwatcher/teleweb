@@ -40,6 +40,7 @@ type WsPool struct {
 	queues       sync.Map // poolSlot -> chan *poolEntry
 	refilling    sync.Map // poolSlot -> *atomic.Int32
 	backoffs     sync.Map // poolSlot -> *slotBackoff
+	slotActivity sync.Map // poolSlot -> *atomic.Int64 (UnixNano)
 	ctx          context.Context
 	cancel       context.CancelFunc
 	size         atomic.Int32
@@ -48,6 +49,28 @@ type WsPool struct {
 	lastActivity atomic.Int64
 	refillWg     sync.WaitGroup
 	dialFunc     func(ctx context.Context, dc int, isMedia, isTest bool) (*wsConn, error)
+}
+
+func (p *WsPool) touchSlotActivity(slot poolSlot, nowUnix int64) {
+	p.lastActivity.Store(nowUnix)
+	if v, ok := p.slotActivity.Load(slot); ok {
+		v.(*atomic.Int64).Store(nowUnix)
+		return
+	}
+	a := &atomic.Int64{}
+	a.Store(nowUnix)
+	actual, _ := p.slotActivity.LoadOrStore(slot, a)
+	actual.(*atomic.Int64).Store(nowUnix)
+}
+
+func (p *WsPool) isSlotIdle(slot poolSlot, now time.Time, idleTimeout time.Duration) bool {
+	if now.Sub(time.Unix(0, p.lastActivity.Load())) > idleTimeout {
+		return true
+	}
+	if v, ok := p.slotActivity.Load(slot); ok {
+		return now.Sub(time.Unix(0, v.(*atomic.Int64).Load())) > idleTimeout
+	}
+	return false
 }
 
 var (
@@ -146,8 +169,8 @@ func (p *WsPool) Get(dc int, isMedia bool, isTest bool) *wsConn {
 	if p == nil || p.size.Load() <= 0 {
 		return nil
 	}
-	p.lastActivity.Store(time.Now().UnixNano())
 	slot := poolSlot{dc: dc, isMedia: isMedia, isTest: isTest}
+	p.touchSlotActivity(slot, time.Now().UnixNano())
 	q, _ := p.getQueue(slot)
 	now := time.Now()
 
@@ -319,9 +342,12 @@ func (p *WsPool) Warmup(activeDCs []int) {
 	if p == nil || p.size.Load() <= 0 {
 		return
 	}
-	p.lastActivity.Store(time.Now().UnixNano())
+	nowUnix := time.Now().UnixNano()
+	p.lastActivity.Store(nowUnix)
 	for _, dc := range activeDCs {
 		if dc >= 1 && dc <= 5 {
+			p.touchSlotActivity(poolSlot{dc: dc, isMedia: false, isTest: false}, nowUnix)
+			p.touchSlotActivity(poolSlot{dc: dc, isMedia: true, isTest: false}, nowUnix)
 			p.Refill(dc, false, false)
 			p.Refill(dc, true, false)
 		}
@@ -422,7 +448,7 @@ func (p *WsPool) rotate() {
 		// Stale connections are pruned above, but the device is allowed to stay in
 		// deep sleep until the next client connection wakes it up.
 		const poolIdleTimeout = 10 * time.Minute
-		isIdle := time.Since(time.Unix(0, p.lastActivity.Load())) > poolIdleTimeout
+		isIdle := p.isSlotIdle(slot, now, poolIdleTimeout)
 		if !isIdle && len(q) < sz {
 			p.Refill(slot.dc, slot.isMedia, slot.isTest)
 		}
@@ -491,6 +517,10 @@ func (p *WsPool) Stats() (hits, misses int64, idle int) {
 }
 
 func readPoolSize() int {
+	return poolSizeCached()
+}
+
+func readPoolSizeUncached() int {
 	b, err := os.ReadFile(path("pool_size"))
 	if err != nil {
 		if isAndroidRuntime() {
@@ -528,5 +558,9 @@ func writePoolSize(sz int) error {
 			globalWsPool.drainAll()
 		}
 	}
-	return writeFileAtomic(path("pool_size"), []byte(strconv.Itoa(sz)), 0600)
+	err := writeFileAtomic(path("pool_size"), []byte(strconv.Itoa(sz)), 0600)
+	if err == nil {
+		invalidateCfgFileCache("pool_size")
+	}
+	return err
 }
