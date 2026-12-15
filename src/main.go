@@ -596,7 +596,7 @@ func executeAPICommand(q apiRequest) (any, error) {
 		// toggling the running daemon so invalid input never leaves partial config.
 		if q.CustomCFDomain != nil {
 			d := strings.ToLower(strings.TrimSpace(*q.CustomCFDomain))
-			if d != "" && (!domainPattern.MatchString(d) || strings.HasSuffix(d, ".web.telegram.org") || d == "web.telegram.org") {
+			if d != "" && !isValidFrontingDomain(d) {
 				return nil, fmt.Errorf("invalid domain: %s", d)
 			}
 		}
@@ -1078,6 +1078,8 @@ func serveOnPort(port int) {
 			globalWsPool.Close()
 		}
 		workerStop()
+		persistLearnedDCWG.Wait()
+		persistLearnedDCs()
 		if redirectorSupported() {
 			stopRedirector()
 		}

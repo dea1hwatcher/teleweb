@@ -87,10 +87,7 @@ func TestWsPool_BufferedDataCheck(t *testing.T) {
 	defer cancel()
 
 	pool := newWsPool(ctx, 2)
-	defer func() {
-		pool.cancel()
-		pool.drainAll()
-	}()
+	defer pool.Close()
 
 	c1, c2 := net.Pipe()
 	defer c2.Close()
@@ -137,6 +134,7 @@ func TestWsPool_WorkerMaxAge45s(t *testing.T) {
 	defer cancel()
 
 	p := newWsPool(ctx, 1)
+	defer p.Close()
 	slot := poolSlot{dc: 2, isMedia: false, isTest: false}
 	q, _ := p.getQueue(slot)
 
@@ -861,5 +859,84 @@ func TestWsPool_PerSlotIdleSkipsUnusedSlotDespiteGlobalActivity(t *testing.T) {
 	}
 	if refilledUnused.Load() {
 		t.Fatal("unused idle DC4 media slot must not refill when per-slot activity exceeded idle timeout")
+	}
+}
+
+func TestWsPool_GetDiscardsExpiredTriggersRefillAndRefillPrunesExpired(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newWsPool(ctx, 2)
+	defer p.Close()
+
+	var dials atomic.Int32
+	var peersMu sync.Mutex
+	var peers []net.Conn
+	defer func() {
+		peersMu.Lock()
+		for _, c := range peers {
+			_ = c.Close()
+		}
+		peersMu.Unlock()
+	}()
+
+	p.dialFunc = func(c context.Context, dc int, isMedia, isTest bool) (*wsConn, error) {
+		dials.Add(1)
+		a, b := net.Pipe()
+		peersMu.Lock()
+		peers = append(peers, b)
+		peersMu.Unlock()
+		return &wsConn{conn: a, host: "kws2.refill-prune.invalid"}, nil
+	}
+
+	slot := poolSlot{dc: 2, isMedia: false, isTest: false}
+	q, _ := p.getQueue(slot)
+
+	// 1. Refill must prune already-expired entries before checking len(q) >= size.
+	for i := 0; i < 2; i++ {
+		a, b := net.Pipe()
+		defer b.Close()
+		q <- &poolEntry{
+			ws:        &wsConn{conn: a, host: "kws2.old.invalid"},
+			createdAt: time.Now().Add(-200 * time.Second),
+		}
+	}
+	p.Refill(2, false, false)
+	p.refillWg.Wait()
+
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("Refill should dial 2 fresh sockets after pruning 2 expired entries, got %d dials", got)
+	}
+	if idle := p.IdleCount(); idle != 2 {
+		t.Fatalf("IdleCount = %d, want 2", idle)
+	}
+
+	// 2. Drain fresh sockets, insert expired ones again, and verify Get triggers Refill.
+	for i := 0; i < 2; i++ {
+		if entry := <-q; entry != nil && entry.ws != nil {
+			_ = entry.ws.Close()
+		}
+	}
+	for i := 0; i < 2; i++ {
+		a, b := net.Pipe()
+		defer b.Close()
+		q <- &poolEntry{
+			ws:        &wsConn{conn: a, host: "kws2.expired-on-get.invalid"},
+			createdAt: time.Now().Add(-200 * time.Second),
+		}
+	}
+
+	dialsBeforeGet := dials.Load()
+	if got := p.Get(2, false, false); got != nil {
+		_ = got.Close()
+		t.Fatal("expected Get to discard expired entries and return nil")
+	}
+	p.refillWg.Wait()
+
+	if dials.Load()-dialsBeforeGet != 2 {
+		t.Fatalf("Get discarding all expired entries must trigger Refill for 2 slots, got %d dials", dials.Load()-dialsBeforeGet)
+	}
+	if idle := p.IdleCount(); idle != 2 {
+		t.Fatalf("IdleCount after Get-triggered refill = %d, want 2", idle)
 	}
 }

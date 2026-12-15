@@ -60,16 +60,7 @@ func loadRemoteCFDomainsCache() {
 	if err != nil {
 		return
 	}
-	var domains []string
-	seen := map[string]bool{}
-	for _, line := range strings.Split(string(b), "\n") {
-		d := strings.ToLower(strings.TrimSpace(line))
-		if d == "" || strings.HasPrefix(d, "#") || !domainPattern.MatchString(d) || d == "web.telegram.org" || strings.HasSuffix(d, ".web.telegram.org") || seen[d] {
-			continue
-		}
-		seen[d] = true
-		domains = append(domains, d)
-	}
+	domains := parseDomainListText(string(b), nil)
 	if len(domains) >= 3 {
 		dynamicCFMu.Lock()
 		dynamicCFDomains = domains
@@ -109,20 +100,7 @@ func fetchCFDomainsFromURL(ctx context.Context, client *http.Client, targetURL s
 		return nil, err
 	}
 
-	seen := map[string]bool{}
-	var out []string
-	for _, line := range strings.Split(string(body), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		domain := decodeCFProxyDomain(line)
-		if domain == "" || !domainPattern.MatchString(domain) || domain == "web.telegram.org" || strings.HasSuffix(domain, ".web.telegram.org") || seen[domain] {
-			continue
-		}
-		seen[domain] = true
-		out = append(out, domain)
-	}
+	out := parseDomainListText(string(body), decodeCFProxyDomain)
 	if len(out) < 3 {
 		return nil, fmt.Errorf("received too few valid domains (%d)", len(out))
 	}

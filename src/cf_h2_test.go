@@ -965,3 +965,39 @@ func TestH2PostPacket_TextHTMLMarksFailAndEmpty200ReturnsNonNil(t *testing.T) {
 		t.Fatal("clean empty 200 ack must not mark host failed")
 	}
 }
+
+func TestResetH2IdleConnections_ClearsAtomicLastUsed(t *testing.T) {
+	h2ClientsMu.Lock()
+	origClients := h2Clients
+	origLastUsed := h2LastUsed
+	h2Clients = map[string]*http.Client{
+		"h2-reset-leak.invalid": {Transport: &http.Transport{}},
+	}
+	h2LastUsed = map[string]time.Time{
+		"h2-reset-leak.invalid": time.Now(),
+	}
+	h2ClientsMu.Unlock()
+
+	stamp := &atomic.Int64{}
+	stamp.Store(time.Now().UnixNano())
+	h2LastUsedAtomic.Store("h2-reset-leak.invalid", stamp)
+	h2LastUsedAtomic.Store("orphan-atomic.invalid", stamp)
+
+	t.Cleanup(func() {
+		h2LastUsedAtomic.Delete("h2-reset-leak.invalid")
+		h2LastUsedAtomic.Delete("orphan-atomic.invalid")
+		h2ClientsMu.Lock()
+		h2Clients = origClients
+		h2LastUsed = origLastUsed
+		h2ClientsMu.Unlock()
+	})
+
+	resetH2IdleConnections()
+
+	if _, exists := h2LastUsedAtomic.Load("h2-reset-leak.invalid"); exists {
+		t.Fatal("resetH2IdleConnections leaked key in h2LastUsedAtomic")
+	}
+	if _, exists := h2LastUsedAtomic.Load("orphan-atomic.invalid"); exists {
+		t.Fatal("resetH2IdleConnections left stale orphan key in h2LastUsedAtomic")
+	}
+}

@@ -404,9 +404,6 @@ func hedgedDialWith(ctx context.Context, dialFn func(context.Context) (net.Conn,
 			}
 		case <-ctx.Done():
 			drainActive()
-			if lastErr != nil && ctx.Err() == nil {
-				return nil, lastErr
-			}
 			return nil, ctx.Err()
 		}
 	}
