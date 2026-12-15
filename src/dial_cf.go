@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
@@ -40,13 +41,17 @@ var defaultAndroidCADirs = []string{
 }
 
 // buildRootCertPool starts from the OS system trust store when available and
-// additively appends PEM certificates found in extraDirs without replacing it.
+// additively appends unique PEM certificates found in extraDirs without replacing it.
 func buildRootCertPool(extraDirs []string) (*x509.CertPool, int) {
 	pool, err := x509.SystemCertPool()
 	if err != nil || pool == nil {
 		pool = x509.NewCertPool()
 	}
 	added := 0
+	var seenPEM map[[32]byte]struct{}
+	if len(extraDirs) > 0 {
+		seenPEM = make(map[[32]byte]struct{}, 256)
+	}
 	for _, dir := range extraDirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -57,7 +62,15 @@ func buildRootCertPool(extraDirs []string) (*x509.CertPool, int) {
 				continue
 			}
 			data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-			if err == nil && len(data) > 0 && pool.AppendCertsFromPEM(data) {
+			if err != nil || len(data) == 0 {
+				continue
+			}
+			sum := sha256.Sum256(data)
+			if _, dup := seenPEM[sum]; dup {
+				continue
+			}
+			seenPEM[sum] = struct{}{}
+			if pool.AppendCertsFromPEM(data) {
 				added++
 			}
 		}
@@ -72,23 +85,83 @@ func getSystemRootCAs() *x509.CertPool {
 		return override
 	}
 	systemRootCAsOnce.Do(func() {
-		pool, added := buildRootCertPool(defaultAndroidCADirs)
+		var extraDirs []string
+		if isAndroidRuntime() {
+			extraDirs = defaultAndroidCADirs
+		}
+		pool, added := buildRootCertPool(extraDirs)
 		if added > 0 {
-			logf("tls: successfully loaded %d Android system CA certificates", added)
+			logf("tls: successfully loaded %d unique Android system CA certificates", added)
 		}
 		systemRootCAs = pool
 	})
 	return systemRootCAs
 }
 
+type singleflightCall[V any] struct {
+	done chan struct{}
+	val  V
+	err  error
+}
+
+type singleflightGroup[V any] struct {
+	mu    sync.Mutex
+	calls map[string]*singleflightCall[V]
+}
+
+func (g *singleflightGroup[V]) Do(ctx context.Context, key string, fn func(context.Context) (V, error)) (V, error) {
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*singleflightCall[V])
+	}
+	if c, ok := g.calls[key]; ok {
+		g.mu.Unlock()
+		select {
+		case <-c.done:
+			return c.val, c.err
+		case <-ctx.Done():
+			var zero V
+			return zero, ctx.Err()
+		}
+	}
+	c := &singleflightCall[V]{done: make(chan struct{})}
+	g.calls[key] = c
+	g.mu.Unlock()
+
+	go func() {
+		callCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) > 3*time.Second {
+			cancel()
+			callCtx, cancel = context.WithDeadline(context.Background(), dl)
+		}
+		defer cancel()
+		v, err := fn(callCtx)
+		c.val = v
+		c.err = err
+		close(c.done)
+		g.mu.Lock()
+		delete(g.calls, key)
+		g.mu.Unlock()
+	}()
+
+	select {
+	case <-c.done:
+		return c.val, c.err
+	case <-ctx.Done():
+		var zero V
+		return zero, ctx.Err()
+	}
+}
+
 var (
-	dnsCacheMu      sync.RWMutex
-	dnsCacheServers []string
-	dnsCacheAt      time.Time
+	dnsCacheMu         sync.RWMutex
+	dnsCacheServers    []string
+	dnsCacheAt         time.Time
+	androidDNSInflight singleflightGroup[[]string]
 )
 
 // androidDNSServers finds resolver addresses exposed by Android's netd.
-// Caches discovered resolvers for 45 seconds to avoid repeatedly spawning getprop processes.
+// Caches discovered resolvers for 45 seconds and deduplicates concurrent getprop probes.
 func androidDNSServers() []string {
 	if !isAndroidRuntime() {
 		dnsCacheMu.Lock()
@@ -105,11 +178,14 @@ func androidDNSServers() []string {
 	}
 	dnsCacheMu.RUnlock()
 
-	// Discovery runs without holding dnsCacheMu: it spawns several getprop
-	// subprocesses and reads /etc/resolv.conf, and holding the write lock here
-	// stalled every systemDNSResolver lookup for seconds. A rare duplicate
-	// discovery is harmless — both runs produce the same resolver list.
-	out := discoverAndroidDNSServers()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	out, err := androidDNSInflight.Do(ctx, "android-dns", func(context.Context) ([]string, error) {
+		return discoverAndroidDNSServers(), nil
+	})
+	if err != nil || len(out) == 0 {
+		out = []string{"77.88.8.8", "1.1.1.1", "8.8.8.8"}
+	}
 
 	dnsCacheMu.Lock()
 	dnsCacheServers = out
@@ -366,6 +442,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 	cfPriority := cfPriorityCached()
 	cfBalance := cfBalanceCached()
 	worker := customCFWorkerCached()
+	domains := cfDomainsCached()
 
 	// When every Cloudflare front for this DC is parked, the candidate list
 	// would collapse to direct-only dials, which are blocked on censored
@@ -407,7 +484,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 			// and cancel stable fronts, risking mid-session stalls. Place Worker
 			// in deferCandidates so fronts are raced first, with Worker dialed
 			// seamlessly if fronts are slow or fail.
-			if len(cfDomainsCached()) > 0 {
+			if len(domains) > 0 {
 				deferCandidates = append(deferCandidates, candWorker)
 			} else {
 				candidates = append(candidates, candWorker)
@@ -470,24 +547,17 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 		if overrides := dcOverridesCached(); len(overrides) > 0 && overrides[dc] != "" {
 			hasOverride = true
 		}
-		// Supplement static WS frontends with live DNS only when direct routes
-		// will be raced immediately (or no static front exists), avoiding a 50ms
-		// stall on CF-priority dials when ISP DNS is slow or blocked. Non-media
-		// connections never resolve `-1` hosts.
-		if !hasOverride && (!cfPriority || len(dcWSFronts[dc]) == 0) && len(dnsHosts) > 0 {
+		// Supplement static WS frontends with live DNS only when no static
+		// IP exists for this DC, avoiding a synchronous 50ms stall ahead of
+		// every !cfPriority connection on censored networks.
+		if !hasOverride && len(dcWSFronts[dc]) == 0 && len(dnsHosts) > 0 {
 			resolved := make([][]netip.Addr, len(dnsHosts))
 			var dnsWG sync.WaitGroup
-			dnsCtx := ctx
-			if len(dcWSFronts[dc]) > 0 {
-				var dnsCancel context.CancelFunc
-				dnsCtx, dnsCancel = context.WithTimeout(ctx, 50*time.Millisecond)
-				defer dnsCancel()
-			}
 			for i, h := range dnsHosts {
 				dnsWG.Add(1)
 				go func(i int, h string) {
 					defer dnsWG.Done()
-					if ips, err := resolver.LookupNetIP(dnsCtx, "ip4", h); err == nil {
+					if ips, err := resolver.LookupNetIP(ctx, "ip4", h); err == nil {
 						resolved[i] = ips
 					}
 				}(i, h)
@@ -514,6 +584,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 		directAttempts, directStagger, directDialTimeout = 3, 400*time.Millisecond, 1500*time.Millisecond
 	}
 
+	earlyDirectAdded := 0
 	for _, ep := range directEndpoints {
 		ipStr := ep.ip
 		targetHost := ep.host
@@ -548,8 +619,11 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 				}
 			},
 		}
-		if !cfPriority && !(isMedia && globalMediaCircuitBreaker.IsBlocked(dc)) {
+		// Keep at most 2 direct slots ahead of cf-domain candidates when fronts exist
+		// so censored SYN-drops still let Cloudflare start dialing at 500ms.
+		if !cfPriority && !(isMedia && globalMediaCircuitBreaker.IsBlocked(dc)) && (isTest || len(domains) == 0 || earlyDirectAdded < 2) {
 			candidates = append(candidates, candDirect)
+			earlyDirectAdded++
 		} else {
 			deferCandidates = append(deferCandidates, candDirect)
 		}
@@ -560,7 +634,6 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 		// maxFrontsPerRace): an uncapped list cannot be raced within the
 		// client's dial budget, and every attempt would end in a ctx expiry
 		// instead of a verdict.
-		domains := cfDomainsCached()
 		if len(domains) > 0 {
 			start := int(atomic.AddUint64(&cfFrontSeq, 1) % uint64(len(domains)))
 			for _, host := range frontCandidatesForRaceForScope(dc, isMedia, domains, start, maxFrontsPerRace) {
@@ -828,44 +901,102 @@ func resolveHostIPv4(ctx context.Context, resolver *net.Resolver, host string, d
 		}
 		return filterPublicIPv4Addrs(raw)
 	}
-	if doHEnabledCached() {
-		dohCtx, dohCancel := context.WithTimeout(ctx, dohTimeout)
-		dohIPs, err := resolveDoHRace(dohCtx, host)
-		dohCancel()
-		if err == nil {
-			if cleaned := filterAddrs(dohIPs); len(cleaned) > 0 {
-				return cleaned, nil
-			}
-		}
-	}
 	if resolver == nil {
 		resolver = systemDNSResolver()
 	}
-	dnsCtx := ctx
-	var dnsCancel context.CancelFunc
-	if dnsTimeout > 0 {
-		dnsCtx, dnsCancel = context.WithTimeout(ctx, dnsTimeout)
-		defer dnsCancel()
-	}
-	ips, err := resolver.LookupNetIP(dnsCtx, "ip4", host)
-	if err != nil {
-		return nil, err
-	}
-	v4 := filterIPv4Addrs(ips)
-	if len(v4) == 0 {
-		return nil, nil
-	}
-	if !isTestOrLocal {
-		pub := filterPublicIPv4Addrs(v4)
-		if len(pub) == 0 {
-			if shouldLogThrottled(&lastDNSBogonWarnNs, time.Now(), 30*time.Second) {
-				logf("dns: ignoring non-public IPv4 answer %v for %s", v4, host)
-			}
-			return nil, fmt.Errorf("DNS returned only non-public IPv4 addresses for %s", host)
+	runSystemDNS := func(sysCtx context.Context) ([]netip.Addr, error) {
+		if dnsTimeout > 0 {
+			var dnsCancel context.CancelFunc
+			sysCtx, dnsCancel = context.WithTimeout(sysCtx, dnsTimeout)
+			defer dnsCancel()
 		}
-		return pub, nil
+		ips, err := resolver.LookupNetIP(sysCtx, "ip4", host)
+		if err != nil {
+			return nil, err
+		}
+		v4 := filterIPv4Addrs(ips)
+		if len(v4) == 0 {
+			return nil, nil
+		}
+		if !isTestOrLocal {
+			pub := filterPublicIPv4Addrs(v4)
+			if len(pub) == 0 {
+				if shouldLogThrottled(&lastDNSBogonWarnNs, time.Now(), 30*time.Second) {
+					logf("dns: ignoring non-public IPv4 answer %v for %s", v4, host)
+				}
+				return nil, fmt.Errorf("DNS returned only non-public IPv4 addresses for %s", host)
+			}
+			return pub, nil
+		}
+		return v4, nil
 	}
-	return v4, nil
+
+	if doHEnabledCached() {
+		type dnsLookupRes struct {
+			ips []netip.Addr
+			err error
+		}
+		dohCh := make(chan dnsLookupRes, 1)
+		raceCtx, cancelRace := context.WithCancel(ctx)
+		defer cancelRace()
+
+		go func() {
+			dohCtx, dohCancel := context.WithTimeout(raceCtx, dohTimeout)
+			dohIPs, err := resolveDoHRace(dohCtx, host)
+			dohCancel()
+			if err == nil {
+				if cleaned := filterAddrs(dohIPs); len(cleaned) > 0 {
+					dohCh <- dnsLookupRes{ips: cleaned}
+					return
+				}
+			}
+			dohCh <- dnsLookupRes{err: err}
+		}()
+
+		const hedgeDelay = 180 * time.Millisecond
+		hedgeTimer := time.NewTimer(hedgeDelay)
+		defer hedgeTimer.Stop()
+
+		select {
+		case res := <-dohCh:
+			if res.err == nil && len(res.ips) > 0 {
+				return res.ips, nil
+			}
+			return runSystemDNS(ctx)
+		case <-hedgeTimer.C:
+			sysCh := make(chan dnsLookupRes, 1)
+			go func() {
+				ips, err := runSystemDNS(raceCtx)
+				sysCh <- dnsLookupRes{ips: ips, err: err}
+			}()
+			dohDone, sysDone := false, false
+			var lastSysErr error
+			for !(dohDone && sysDone) {
+				select {
+				case res := <-dohCh:
+					dohDone = true
+					if res.err == nil && len(res.ips) > 0 {
+						return res.ips, nil
+					}
+				case res := <-sysCh:
+					sysDone = true
+					lastSysErr = res.err
+					if res.err == nil && len(res.ips) > 0 {
+						return res.ips, nil
+					}
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			if lastSysErr != nil {
+				return nil, lastSysErr
+			}
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return runSystemDNS(ctx)
 }
 
 func resolveCloudflareIPv4(ctx context.Context, resolver *net.Resolver, host string, dohTimeout, dnsTimeout time.Duration) ([]netip.Addr, error) {
@@ -1236,12 +1367,9 @@ func verifyFrontingPeerChain(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 	return nil
 }
 
-func prepareUTLSForHTTP1WithProfile(conn *utls.UConn, profile tlsEvasionProfile) error {
-	if err := conn.BuildHandshakeState(); err != nil {
-		return err
-	}
+func filterUTLSHTTP1Extensions(exts []utls.TLSExtension) []utls.TLSExtension {
 	found := false
-	for _, extension := range conn.Extensions {
+	for _, extension := range exts {
 		if alpn, ok := extension.(*utls.ALPNExtension); ok {
 			alpn.AlpnProtocols = []string{"http/1.1"}
 			found = true
@@ -1271,10 +1399,38 @@ func prepareUTLSForHTTP1WithProfile(conn *utls.UConn, profile tlsEvasionProfile)
 		}
 	}
 	if !found {
-		conn.Extensions = append(conn.Extensions, &utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}})
+		exts = append(exts, &utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}})
 	}
+	return exts
+}
+
+func prepareUTLSForHTTP1WithProfile(conn *utls.UConn, profile tlsEvasionProfile) error {
+	if err := conn.BuildHandshakeState(); err != nil {
+		return err
+	}
+	conn.Extensions = filterUTLSHTTP1Extensions(conn.Extensions)
 	applyPreSNIPadding(conn, profile)
 	return conn.BuildHandshakeState()
+}
+
+// newHTTP1UTLSConn pre-filters the preset's ClientHelloSpec before ApplyPreset so
+// utls never generates discarded ML-KEM-768 keys or builds ClientHello thrice.
+func newHTTP1UTLSConn(raw net.Conn, uConfig *utls.Config, helloID utls.ClientHelloID, profile tlsEvasionProfile) (*utls.UConn, error) {
+	if helloID != utls.HelloCustom {
+		if spec, err := utls.UTLSIdToSpec(helloID); err == nil {
+			spec.Extensions = insertPreSNIPaddingExtensions(filterUTLSHTTP1Extensions(spec.Extensions), profile)
+			uConn := utls.UClient(raw, uConfig, utls.HelloCustom)
+			if err := uConn.ApplyPreset(&spec); err != nil {
+				return nil, err
+			}
+			return uConn, nil
+		}
+	}
+	uConn := utls.UClient(raw, uConfig, helloID)
+	if err := prepareUTLSForHTTP1WithProfile(uConn, profile); err != nil {
+		return nil, err
+	}
+	return uConn, nil
 }
 
 func finishTelegramWS(ctx context.Context, raw net.Conn, host string, helloIDs ...utls.ClientHelloID) (*wsConn, error) {
@@ -1321,8 +1477,8 @@ func finishTLSAndUpgrade(ctx context.Context, raw net.Conn, host, path string, h
 		helloID = utls.HelloFirefox_Auto
 	}
 	wrappedRaw := newTLSSplitConn(raw, profile)
-	uConn := utls.UClient(wrappedRaw, uConfig, helloID)
-	if err := prepareUTLSForHTTP1WithProfile(uConn, profile); err != nil {
+	uConn, err := newHTTP1UTLSConn(wrappedRaw, uConfig, helloID, profile)
+	if err != nil {
 		_ = raw.Close()
 		return nil, err
 	}
@@ -1348,7 +1504,7 @@ func finishTLSAndUpgrade(ctx context.Context, raw net.Conn, host, path string, h
 		maxAttempts = 1 + maxFront503KeepAliveRetries
 	}
 	var ws *wsConn
-	var err error
+	err = nil
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 && remainingDialBudget(ctx) < 300*time.Millisecond {
 			break

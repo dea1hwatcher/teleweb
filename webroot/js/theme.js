@@ -313,8 +313,13 @@ function applyTheme(skipUI) {
 }
 
 let wheelH = 200, wheelS = 0.6, wheelDrag = false, wheelFrame = 0;
+let paletteSwatchesBuilt = false;
 
-function drawThemeUI() {
+function drawThemeUI(force) {
+  const sheetEl = $('theme-sheet');
+  if (!force && !paletteSwatchesBuilt && (!sheetEl || !sheetEl.classList.contains('open'))) {
+    return;
+  }
   const modeEl = $('theme-mode');
   if (modeEl) {
     const modes = [['auto', 'Авто'], ['light', 'Светлая'], ['dark', 'Тёмная']];
@@ -330,14 +335,26 @@ function drawThemeUI() {
   const mono = isMonochrome();
   const palEl = $('palette-grid');
   if (palEl) {
-    palEl.innerHTML = PALETTES.map(p => {
-      const isThisMono = p[1].toLowerCase() === '#757575';
-      const r = roles(p[1], true, false, isThisMono);
-      const on = isThisMono ? mono : (!mono && p[1].toLowerCase() === currentSeed.toLowerCase());
-      return '<button type="button" class="swatch-dot state' + (on ? ' on' : '') + '" aria-pressed="' + on + '" title="' + p[0] + '" aria-label="' + p[0] + '" onclick="applyMonet(\'' + p[1] + '\')"' +
-        ' style="--sw-a:' + r.primary + ';--sw-b:' + r.secondary + ';--sw-c:' + r.tertiary + '">' +
-        '<span class="sw-check"><svg class="icon s20" aria-hidden="true"><use href="#i-check"/></svg></span></button>';
-    }).join('');
+    if (!paletteSwatchesBuilt) {
+      palEl.innerHTML = PALETTES.map(p => {
+        const isThisMono = p[1].toLowerCase() === '#757575';
+        const r = roles(p[1], true, false, isThisMono);
+        const on = isThisMono ? mono : (!mono && p[1].toLowerCase() === currentSeed.toLowerCase());
+        return '<button type="button" class="swatch-dot state' + (on ? ' on' : '') + '" data-seed="' + p[1].toLowerCase() + '" aria-pressed="' + on + '" title="' + p[0] + '" aria-label="' + p[0] + '" onclick="applyMonet(\'' + p[1] + '\')"' +
+          ' style="--sw-a:' + r.primary + ';--sw-b:' + r.secondary + ';--sw-c:' + r.tertiary + '">' +
+          '<span class="sw-check"><svg class="icon s20" aria-hidden="true"><use href="#i-check"/></svg></span></button>';
+      }).join('');
+      paletteSwatchesBuilt = true;
+    } else {
+      const seedLower = currentSeed.toLowerCase();
+      palEl.querySelectorAll('.swatch-dot').forEach(btn => {
+        const s = btn.getAttribute('data-seed');
+        const isThisMono = s === '#757575';
+        const on = isThisMono ? mono : (!mono && s === seedLower);
+        btn.classList.toggle('on', on);
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    }
   }
   const tpEl = $('tp-roles');
   if (tpEl) {
@@ -645,7 +662,7 @@ function closeSheetOverlay(sheetEl, scrimEl) {
 
 function openThemeSheet() {
   openSheetOverlay($('theme-sheet'), $('theme-scrim'), () => {
-    drawThemeUI();
+    drawThemeUI(true);
     syncPicker(true);
   });
 }
@@ -834,7 +851,7 @@ function initTheme() {
       first.focus();
     }
   });
-  applyTheme();
+  applyTheme(true);
   initWheel();
   initSheetDrag($('theme-sheet'));
   initSheetSwipe($('theme-sheet'));

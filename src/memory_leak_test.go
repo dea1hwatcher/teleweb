@@ -702,3 +702,47 @@ func TestMemoryLeak_WsPool_StartRotationClose(t *testing.T) {
 		t.Fatalf("StartRotation goroutine leaked after Close(): initial=%d final=%d", initial, final)
 	}
 }
+
+type benchDiscardConn struct{}
+
+func (benchDiscardConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (benchDiscardConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (benchDiscardConn) Close() error                     { return nil }
+func (benchDiscardConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (benchDiscardConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (benchDiscardConn) SetDeadline(time.Time) error      { return nil }
+func (benchDiscardConn) SetReadDeadline(time.Time) error  { return nil }
+func (benchDiscardConn) SetWriteDeadline(time.Time) error { return nil }
+
+func BenchmarkWSWriteFrame(b *testing.B) {
+	ws := &wsConn{conn: benchDiscardConn{}}
+	payload := make([]byte, 1024)
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for i := 0; i < b.N; i++ {
+		if err := ws.writeFrame(2, payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEncodeAndEncryptH2Reply(b *testing.B) {
+	var key [32]byte
+	var iv [16]byte
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		b.Fatal(err)
+	}
+	enc := cipher.NewCTR(block, iv[:])
+	body := make([]byte, 1024)
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for i := 0; i < b.N; i++ {
+		_, ptr, pool := encodeAndEncryptH2Reply(body, 0xEFEFEFEF, enc)
+		if ptr != nil && pool != nil {
+			pool.Put(ptr)
+		}
+	}
+}

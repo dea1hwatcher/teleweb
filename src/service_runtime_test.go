@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -296,5 +297,87 @@ func TestHedgedTrackedDial_ConnectsLocalListener(t *testing.T) {
 	_ = conn.Close()
 	if peer := <-accepted; peer != nil {
 		_ = peer.Close()
+	}
+}
+
+func TestWave2_1_IptablesBatchScriptsAndSaveParser(t *testing.T) {
+	cidrs := []string{"149.154.160.0/20", "91.108.4.0/22"}
+
+	// Healthy universal nat table (with PREROUTING) passes in 1 parse.
+	healthyNat := `*nat
+:PREROUTING ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:TELEWEB - [0:0]
+-A PREROUTING -p tcp -j TELEWEB
+-A OUTPUT -m owner ! --uid-owner 0 -j TELEWEB
+-A TELEWEB -d 149.154.160.0/20 -p tcp -j REDIRECT --to-ports 17841
+-A TELEWEB -d 91.108.4.0/22 -p tcp -j REDIRECT --to-ports 17841
+COMMIT
+`
+	if !parseNatSaveHealthy(healthyNat, cidrs, 17841, true) {
+		t.Fatal("expected valid iptables-save dump to pass parseNatSaveHealthy")
+	}
+	if parseNatSaveHealthy(healthyNat, cidrs, 17842, true) {
+		t.Fatal("wrong REDIRECT port must fail parseNatSaveHealthy")
+	}
+
+	// Legacy per-UID jump alone must NOT satisfy universal health check.
+	perUIDOnly := `*nat
+:TELEWEB - [0:0]
+-A OUTPUT -m owner --uid-owner 10234 -j TELEWEB
+-A TELEWEB -d 149.154.160.0/20 -p tcp -j REDIRECT --to-ports 17841
+-A TELEWEB -d 91.108.4.0/22 -p tcp -j REDIRECT --to-ports 17841
+COMMIT
+`
+	if parseNatSaveHealthy(perUIDOnly, cidrs, 17841, false) {
+		t.Fatal("per-UID jump must not pass universal OUTPUT health check")
+	}
+
+	// TELEWEB_OUT helper chain fallback satisfies OUTPUT check when PREROUTING not required.
+	outHelperNat := `*nat
+:TELEWEB - [0:0]
+:TELEWEB_OUT - [0:0]
+-A OUTPUT -j TELEWEB_OUT
+-A TELEWEB_OUT -j TELEWEB
+-A TELEWEB -d 149.154.160.0/20 -p tcp -j REDIRECT --to-ports 17841
+-A TELEWEB -d 91.108.4.0/22 -p tcp -j REDIRECT --to-ports 17841
+COMMIT
+`
+	if !parseNatSaveHealthy(outHelperNat, cidrs, 17841, false) {
+		t.Fatal("TELEWEB_OUT fallback chain should pass parseNatSaveHealthy")
+	}
+	if parseNatSaveHealthy(outHelperNat, cidrs, 17841, true) {
+		t.Fatal("missing PREROUTING jump must fail when checkPrerouting=true")
+	}
+
+	// Cleanup restore skips empty clean table and emits deletes when stale rules exist.
+	if _, needed := buildNatCleanupRestoreScript("*nat\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n", "TELEWEB"); needed {
+		t.Fatal("clean nat dump must not emit restore cleanup script")
+	}
+	cleanupScript, needed := buildNatCleanupRestoreScript(outHelperNat, "TELEWEB")
+	if !needed || !strings.Contains(cleanupScript, "-D OUTPUT -j TELEWEB_OUT") || !strings.Contains(cleanupScript, "-X TELEWEB_OUT") || !strings.Contains(cleanupScript, "-X TELEWEB") {
+		t.Fatalf("unexpected cleanup restore script:\n%s", cleanupScript)
+	}
+
+	// Setup restore script cleans old jumps and writes atomic TELEWEB rules.
+	mainScript, prScript := buildNatSetupRestoreScript(perUIDOnly, cidrs, "TELEWEB", 17841)
+	if !strings.Contains(mainScript, "-D OUTPUT -m owner --uid-owner 10234 -j TELEWEB") ||
+		!strings.Contains(mainScript, "-A TELEWEB -p tcp -d 149.154.160.0/20 -j REDIRECT --to-ports 17841") ||
+		!strings.Contains(mainScript, "-I OUTPUT 1 -m owner ! --uid-owner 0 -j TELEWEB") {
+		t.Fatalf("unexpected setup restore script:\n%s", mainScript)
+	}
+	if !strings.Contains(prScript, "-I PREROUTING 1 -p tcp -j TELEWEB") {
+		t.Fatalf("unexpected PREROUTING script:\n%s", prScript)
+	}
+
+	filterDump := `*filter
+-A OUTPUT -d 2001:b28:f23d::/48 -p tcp -m owner ! --uid-owner 0 -j REJECT --reject-with tcp-reset
+-A FORWARD -d 2001:b28:f23d::/48 -p tcp -j DROP
+-A OUTPUT -d 2001:4860:4860::8888/128 -p tcp -j DROP
+COMMIT
+`
+	deletes := collectFilterDeleteLines(filterDump, []string{"2001:b28:f23d::/48"})
+	if len(deletes) != 2 || strings.Contains(strings.Join(deletes, "\n"), "4860:4860") {
+		t.Fatalf("collectFilterDeleteLines matched unexpected rules: %v", deletes)
 	}
 }

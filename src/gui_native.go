@@ -78,6 +78,11 @@ const (
 	tabLogs
 )
 
+type guiLogLine struct {
+	text string
+	col  color.NRGBA
+}
+
 type guiState struct {
 	mu        sync.Mutex
 	themeOnce sync.Once
@@ -131,9 +136,12 @@ type guiState struct {
 	saveMsgTime   time.Time
 
 	// Logs Tab
-	clearLogsBtn widget.Clickable
-	logsList     layout.List
-	contentList  layout.List
+	clearLogsBtn   widget.Clickable
+	logsList       layout.List
+	contentList    layout.List
+	cachedLogText  string
+	cachedLogLines []guiLogLine
+	cachedLogCount int
 }
 
 // cmdGui opens the native WinUI 3 / Fluent desktop dashboard window. This is the
@@ -226,6 +234,12 @@ func guiLoop(w *app.Window) error {
 		switch e := e.(type) {
 		case app.DestroyEvent:
 			return e.Err
+		case app.ConfigEvent:
+			vis := e.Config.Mode != app.Minimized
+			prev := guiWindowVisible.Swap(vis)
+			if !prev && vis {
+				notifyGuiWake()
+			}
 		case *app.ClosingEvent:
 			if runtime.GOOS == "windows" {
 				e.Abort()
@@ -246,43 +260,119 @@ func guiLoop(w *app.Window) error {
 func guiPollLoop(w *app.Window, st *guiState, stop chan struct{}) {
 	t := time.NewTicker(1500 * time.Millisecond)
 	defer t.Stop()
+	var trayTicks int
+	var lastTrayValid bool
+	var lastTrayRunning bool
+	var lastTrayTip string
+
+	syncTray := func() {
+		if runtime.GOOS != "windows" {
+			return
+		}
+		st.mu.Lock()
+		running, redirector := st.st.Running, st.st.Redirector
+		st.mu.Unlock()
+		tip := "TeleWEB: Остановлен"
+		if running {
+			tip = "TeleWEB: Активен (WinDivert)"
+			if !redirector {
+				tip = "TeleWEB: Активен (WSS)"
+			}
+		}
+		if !lastTrayValid || lastTrayRunning != running || lastTrayTip != tip {
+			lastTrayValid = true
+			lastTrayRunning = running
+			lastTrayTip = tip
+			updateSystemTray(running, tip)
+		}
+	}
+
 	for {
 		select {
 		case <-stop:
 			return
+		case <-guiWakeCh:
+			if st.refresh() {
+				w.Invalidate()
+			}
+			syncTray()
 		case <-t.C:
-			st.refresh()
-			w.Invalidate()
-			if runtime.GOOS == "windows" {
-				st.mu.Lock()
-				running, redirector := st.st.Running, st.st.Redirector
-				st.mu.Unlock()
-				tip := "TeleWEB: Остановлен"
-				if running {
-					tip = "TeleWEB: Активен (WinDivert)"
-					if !redirector {
-						tip = "TeleWEB: Активен (WSS)"
+			if !guiWindowVisible.Load() {
+				// Hidden in tray or minimized: skip heavy redraws and log reads,
+				// polling lightweight running metrics only every ~6s for tray tooltip.
+				trayTicks++
+				if trayTicks%4 != 0 {
+					continue
+				}
+				omit := true
+				if res, err := apiDispatch(apiRequest{Cmd: "status", OmitApps: &omit, OmitLog: &omit}); err == nil {
+					if s, ok := res.(Status); ok {
+						st.mu.Lock()
+						st.st.Running = s.Running
+						st.st.Redirector = s.Redirector
+						st.mu.Unlock()
+						syncTray()
 					}
 				}
-				updateSystemTray(running, tip)
+				continue
 			}
+			trayTicks = 0
+			if st.refresh() {
+				w.Invalidate()
+			}
+			syncTray()
 		}
 	}
 }
 
+func guiStatusEqual(a, b Status) bool {
+	if a.Enabled != b.Enabled || a.Running != b.Running || a.Redirector != b.Redirector ||
+		a.Active != b.Active || a.WS != b.WS || a.Fail != b.Fail || a.NonMTProto != b.NonMTProto ||
+		a.Uptime != b.Uptime || a.MemNowBytes != b.MemNowBytes || a.MemPeakBytes != b.MemPeakBytes ||
+		a.TrafficUpBytes != b.TrafficUpBytes || a.TrafficDownBytes != b.TrafficDownBytes ||
+		a.TrafficTotalBytes != b.TrafficTotalBytes || a.LastCFPoP != b.LastCFPoP || a.LastCFRay != b.LastCFRay ||
+		a.PoolHits != b.PoolHits || a.PoolMisses != b.PoolMisses || a.PoolIdle != b.PoolIdle ||
+		a.LogSuppressed != b.LogSuppressed || a.Log != b.Log || len(a.DC) != len(b.DC) ||
+		a.CFPriority != b.CFPriority || a.CFBalance != b.CFBalance || a.DoHEnabled != b.DoHEnabled ||
+		a.H2MediaEnabled != b.H2MediaEnabled || a.ForceTestDC != b.ForceTestDC ||
+		a.DC203DirectTCP != b.DC203DirectTCP || a.ZoneSNI != b.ZoneSNI || a.TLSEvasion != b.TLSEvasion ||
+		a.PoolSize != b.PoolSize || a.CustomCFDomain != b.CustomCFDomain ||
+		a.CustomCFWorker != b.CustomCFWorker || a.DCOverrides != b.DCOverrides {
+		return false
+	}
+	for k, v := range a.DC {
+		if bv, ok := b.DC[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
 // refresh calls apiDispatch outside st.mu so status collection never stalls the UI thread.
-func (st *guiState) refresh() {
-	res, err := apiDispatch(apiRequest{Cmd: "status"})
+func (st *guiState) refresh() bool {
+	st.mu.Lock()
+	tab := st.activeTab
+	prevLog := st.st.Log
+	hadValid := st.settingsInitialized
+	st.mu.Unlock()
+
+	omitApps := true
+	omitLog := tab != tabLogs
+	res, err := apiDispatch(apiRequest{Cmd: "status", OmitApps: &omitApps, OmitLog: &omitLog})
 	if err != nil {
-		return
+		return false
 	}
 	s, ok := res.(Status)
 	if !ok {
-		return
+		return false
+	}
+	if omitLog && prevLog != "" {
+		s.Log = prevLog
 	}
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	changed := !hadValid || !guiStatusEqual(st.st, s)
 	st.st = s
 
 	if !st.settingsInitialized {
@@ -292,7 +382,9 @@ func (st *guiState) refresh() {
 		// widget.Editor / widget.Bool are not thread-safe: apply initial values
 		// exclusively on the UI frame thread inside handleGuiEvents.
 		st.pendingEdits = [3]string{s.CustomCFDomain, s.CustomCFWorker, s.DCOverrides}
+		changed = true
 	}
+	return changed
 }
 
 func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
@@ -334,6 +426,7 @@ func handleGuiEvents(w *app.Window, st *guiState, gtx layout.Context) {
 	}
 	if st.tabLogsBtn.Clicked(gtx) {
 		st.activeTab = tabLogs
+		notifyGuiWake()
 		w.Invalidate()
 	}
 	if st.refreshBtn.Clicked(gtx) {
@@ -1630,15 +1723,34 @@ func renderPoolOption(gtx layout.Context, th *material.Theme, btn *widget.Clicka
 func renderLogsPage(st *guiState, gtx layout.Context, th *material.Theme) layout.Dimensions {
 	st.mu.Lock()
 	logText := st.st.Log
-	st.mu.Unlock()
-
-	trimmed := strings.TrimRight(logText, "\r\n")
-	lines := strings.Split(trimmed, "\n")
-	lineCount := len(lines)
-	if trimmed == "" {
-		lines = []string{"Журнал пуст (служба не записывала событий)"}
-		lineCount = 0
+	if logText != st.cachedLogText || len(st.cachedLogLines) == 0 {
+		trimmed := strings.TrimRight(logText, "\r\n")
+		if trimmed == "" {
+			st.cachedLogLines = []guiLogLine{{text: "Журнал пуст (служба не записывала событий)", col: colTextSecondary}}
+			st.cachedLogCount = 0
+		} else {
+			rawLines := strings.Split(trimmed, "\n")
+			parsed := make([]guiLogLine, len(rawLines))
+			for i, line := range rawLines {
+				lineColor := colTextSecondary
+				lower := strings.ToLower(line)
+				if strings.Contains(lower, "error") || strings.Contains(lower, "failed") || strings.Contains(lower, "fatal") {
+					lineColor = colError
+				} else if strings.Contains(lower, "active") || strings.Contains(lower, "started") || strings.Contains(lower, "listening") {
+					lineColor = colSuccess
+				} else if strings.Contains(lower, "wss") || strings.Contains(lower, "dc") {
+					lineColor = colAccent
+				}
+				parsed[i] = guiLogLine{text: line, col: lineColor}
+			}
+			st.cachedLogLines = parsed
+			st.cachedLogCount = len(rawLines)
+		}
+		st.cachedLogText = logText
 	}
+	lines := st.cachedLogLines
+	lineCount := st.cachedLogCount
+	st.mu.Unlock()
 
 	return layout.Inset{Top: unit.Dp(20), Bottom: unit.Dp(20), Left: unit.Dp(24), Right: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -1653,21 +1765,10 @@ func renderLogsPage(st *guiState, gtx layout.Context, th *material.Theme) layout
 				return fluentCard(gtx, colTerminalBg, colDivider, 8, func(gtx layout.Context) layout.Dimensions {
 					return layout.UniformInset(unit.Dp(12)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						return st.logsList.Layout(gtx, len(lines), func(gtx layout.Context, i int) layout.Dimensions {
-							line := lines[i]
-							lineColor := colTextSecondary
-
-							lower := strings.ToLower(line)
-							if strings.Contains(lower, "error") || strings.Contains(lower, "failed") || strings.Contains(lower, "fatal") {
-								lineColor = colError
-							} else if strings.Contains(lower, "active") || strings.Contains(lower, "started") || strings.Contains(lower, "listening") {
-								lineColor = colSuccess
-							} else if strings.Contains(lower, "wss") || strings.Contains(lower, "dc") {
-								lineColor = colAccent
-							}
-
+							entry := lines[i]
 							return layout.Inset{Bottom: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Caption(th, line)
-								lbl.Color = lineColor
+								lbl := material.Caption(th, entry.text)
+								lbl.Color = entry.col
 								lbl.Font.Typeface = fontMono
 								return lbl.Layout(gtx)
 							})

@@ -287,7 +287,25 @@ func applyWindowsDarkTheme() {
 	procDwmSetAttr.Call(hwnd, 33, uintptr(unsafe.Pointer(&cornerPref)), unsafe.Sizeof(cornerPref))
 }
 
+var (
+	guiWindowVisible atomic.Bool
+	guiWakeCh        = make(chan struct{}, 1)
+)
+
+func init() {
+	guiWindowVisible.Store(true)
+}
+
+func notifyGuiWake() {
+	select {
+	case guiWakeCh <- struct{}{}:
+	default:
+	}
+}
+
 func showMainWindow(restore bool) {
+	guiWindowVisible.Store(true)
+	notifyGuiWake()
 	hwnd := findMainWindow()
 	if hwnd == 0 {
 		return
@@ -316,6 +334,7 @@ func bringExistingWindowToFront() {
 }
 
 func hideMainWindow() {
+	guiWindowVisible.Store(false)
 	hwnd := findMainWindow()
 	if hwnd == 0 {
 		return

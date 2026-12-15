@@ -52,6 +52,24 @@ func getModulePropPath() string {
 	return ""
 }
 
+func formatActiveStatusDesc() string {
+	if !enabledCached() {
+		return "status: disabled ❌"
+	}
+	mode := "WSS"
+	if cfPriorityCached() {
+		mode = "WSS (CF Priority)"
+	}
+	return "status: active ✅ | " + mode + " · DC1-DC5"
+}
+
+func updateActiveModuleDescription() {
+	if isStealthMode() {
+		return
+	}
+	updateModuleDescription(formatActiveStatusDesc())
+}
+
 func currentStatusDesc() string {
 	if !readEnabled() {
 		return "status: disabled ❌"
@@ -61,11 +79,7 @@ func currentStatusDesc() string {
 	if !running || !rules {
 		return "status: failed ⚠️"
 	}
-	mode := "WSS"
-	if readCFPriority() {
-		mode = "WSS (CF Priority)"
-	}
-	return "status: active ✅ | " + mode + " · DC1-DC5"
+	return formatActiveStatusDesc()
 }
 
 type stealthProbeDeps struct {
@@ -291,10 +305,48 @@ func cachedStealthEnv() stealthEnvSnapshot {
 	snap := probeStealthEnv(deps)
 	stealthCacheMu.Lock()
 	stealthCache.snap = snap
-	stealthCache.expiresAt = time.Now().Add(30 * time.Second)
+	stealthCache.expiresAt = time.Now().Add(15 * time.Minute)
 	stealthCache.valid = true
 	stealthCacheMu.Unlock()
 	return snap
+}
+
+// applyStealthOverrideToStatus refreshes active/override/propLocked on a reused
+// StealthStatus snapshot from disk without re-spawning root subprocesses.
+func applyStealthOverrideToStatus(st *StealthStatus) {
+	if st == nil {
+		return
+	}
+	base := getBaseDir()
+	override := "auto"
+	if _, err := os.Stat(filepath.Join(base, "stealth")); err == nil {
+		override = "on"
+	} else if _, err := os.Stat(filepath.Join(base, "no_stealth")); err == nil {
+		override = "off"
+	}
+	st.Override = override
+	switch override {
+	case "on":
+		st.Active = true
+		st.PropLocked = true
+		st.ModeCode = st.DetectedModeCode
+		st.ModeName = st.DetectedModeName
+	case "off":
+		st.Active = false
+		st.PropLocked = false
+		st.ModeCode = 0
+		st.ModeName = "Default"
+	default:
+		st.Active = st.SusfsFound
+		st.PropLocked = st.Active
+		if st.SusfsFound {
+			st.ModeCode = st.DetectedModeCode
+			st.ModeName = st.DetectedModeName
+		} else {
+			st.ModeCode = 0
+			st.ModeName = "Default"
+		}
+	}
 }
 
 func resolveStealthStatus(base string, snap stealthEnvSnapshot, statFn func(string) (os.FileInfo, error)) *StealthStatus {
