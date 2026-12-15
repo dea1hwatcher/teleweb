@@ -132,6 +132,7 @@ func writeTLSEvasionMode(raw string) error {
 	if err := writeFileAtomic(path("tls_evasion"), []byte(mode+"\n"), 0600); err != nil {
 		return err
 	}
+	invalidateCfgFileCache("tls_evasion")
 	clearTLSEvasionState()
 	return nil
 }
@@ -546,24 +547,24 @@ func (c *tlsSplitConn) Write(b []byte) (int, error) {
 // applyPreSNIPadding places a single RFC 7685 padding extension right before
 // SNIExtension when Pre-SNI padding is active, dropping any existing Chrome padding
 // extension to avoid RFC 8446 duplicate-extension rejection.
-func applyPreSNIPadding(conn *utls.UConn, profile tlsEvasionProfile) {
-	if conn == nil || profile != tlsSplitPreSNIPadding {
-		return
+func insertPreSNIPaddingExtensions(exts []utls.TLSExtension, profile tlsEvasionProfile) []utls.TLSExtension {
+	if profile != tlsSplitPreSNIPadding {
+		return exts
 	}
 	hasSNI := false
-	for _, ext := range conn.Extensions {
+	for _, ext := range exts {
 		if _, ok := ext.(*utls.SNIExtension); ok {
 			hasSNI = true
 			break
 		}
 	}
 	if !hasSNI {
-		return
+		return exts
 	}
 
-	rebuilt := make([]utls.TLSExtension, 0, len(conn.Extensions)+1)
+	rebuilt := make([]utls.TLSExtension, 0, len(exts)+1)
 	inserted := false
-	for _, ext := range conn.Extensions {
+	for _, ext := range exts {
 		if _, isPad := ext.(*utls.UtlsPaddingExtension); isPad {
 			continue
 		}
@@ -580,5 +581,12 @@ func applyPreSNIPadding(conn *utls.UConn, profile tlsEvasionProfile) {
 		}
 		rebuilt = append(rebuilt, ext)
 	}
-	conn.Extensions = rebuilt
+	return rebuilt
+}
+
+func applyPreSNIPadding(conn *utls.UConn, profile tlsEvasionProfile) {
+	if conn == nil || profile != tlsSplitPreSNIPadding {
+		return
+	}
+	conn.Extensions = insertPreSNIPaddingExtensions(conn.Extensions, profile)
 }

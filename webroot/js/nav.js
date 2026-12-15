@@ -126,6 +126,13 @@ function navigateTo(pageId, opt) {
   if (backBtn) backBtn.hidden = !isSettings;
   if (settingsBtn) settingsBtn.hidden = isSettings;
 
+  if (typeof render === "function" && typeof state !== "undefined" && state) {
+    render();
+  }
+  if (pageId === "logs" && typeof refresh === "function") {
+    refresh({ wantLog: true });
+  }
+
   const tEl = $("app-title");
   if (tEl && PAGE_TITLES[pageId]) {
     tEl.textContent = PAGE_TITLES[pageId];

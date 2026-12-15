@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -24,8 +25,9 @@ type selfDialEntry struct {
 }
 
 var (
-	selfDialMu    sync.RWMutex
-	selfDialPorts = map[uint16][]selfDialEntry{}
+	selfDialMu     sync.RWMutex
+	selfDialPorts  = map[uint16][]selfDialEntry{}
+	selfDialActive atomic.Int32
 )
 
 const selfDialGrace = 15 * time.Second
@@ -54,6 +56,7 @@ func selfDialRegisterTarget(port uint16, dst netip.AddrPort, ttl time.Duration) 
 		entries = append(entries, selfDialEntry{dst: norm, exp: exp})
 	}
 	selfDialPorts[port] = entries
+	selfDialActive.Store(int32(len(selfDialPorts)))
 	selfDialMu.Unlock()
 }
 
@@ -73,6 +76,7 @@ func selfDialExpireTarget(port uint16, dst netip.AddrPort) {
 func selfDialDelete(port uint16) {
 	selfDialMu.Lock()
 	delete(selfDialPorts, port)
+	selfDialActive.Store(int32(len(selfDialPorts)))
 	selfDialMu.Unlock()
 }
 
@@ -91,10 +95,14 @@ func selfDialDeleteTarget(port uint16, dst netip.AddrPort) {
 	} else {
 		selfDialPorts[port] = kept
 	}
+	selfDialActive.Store(int32(len(selfDialPorts)))
 	selfDialMu.Unlock()
 }
 
 func isSelfDialPortTarget(port uint16, dst netip.AddrPort) bool {
+	if selfDialActive.Load() == 0 {
+		return false
+	}
 	norm := normalizeSelfDialDst(dst)
 	now := time.Now()
 	selfDialMu.RLock()
@@ -133,6 +141,7 @@ func selfDialJanitor(ctx context.Context) {
 					selfDialPorts[p] = kept
 				}
 			}
+			selfDialActive.Store(int32(len(selfDialPorts)))
 			selfDialMu.Unlock()
 		}
 	}
@@ -147,6 +156,41 @@ type selfPortConn struct {
 func (s *selfPortConn) Close() error {
 	selfDialExpireTarget(s.port, s.dst)
 	return s.Conn.Close()
+}
+
+func (s *selfPortConn) SetNoDelay(noDelay bool) error {
+	if tc, ok := s.Conn.(interface{ SetNoDelay(bool) error }); ok {
+		return tc.SetNoDelay(noDelay)
+	}
+	return nil
+}
+
+func (s *selfPortConn) SetReadBuffer(bytes int) error {
+	if tc, ok := s.Conn.(interface{ SetReadBuffer(int) error }); ok {
+		return tc.SetReadBuffer(bytes)
+	}
+	return nil
+}
+
+func (s *selfPortConn) SetWriteBuffer(bytes int) error {
+	if tc, ok := s.Conn.(interface{ SetWriteBuffer(int) error }); ok {
+		return tc.SetWriteBuffer(bytes)
+	}
+	return nil
+}
+
+func (s *selfPortConn) SetKeepAlive(keepalive bool) error {
+	if tc, ok := s.Conn.(interface{ SetKeepAlive(bool) error }); ok {
+		return tc.SetKeepAlive(keepalive)
+	}
+	return nil
+}
+
+func (s *selfPortConn) SetKeepAlivePeriod(d time.Duration) error {
+	if tc, ok := s.Conn.(interface{ SetKeepAlivePeriod(time.Duration) error }); ok {
+		return tc.SetKeepAlivePeriod(d)
+	}
+	return nil
 }
 
 // isTelegramTarget reports whether addr names a Telegram endpoint that the

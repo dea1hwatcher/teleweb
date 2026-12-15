@@ -833,7 +833,7 @@ func saveCachedApps(apps []App) {
 	b, err := json.Marshal(apps)
 	if err == nil {
 		ensureDir()
-		_ = writeFileAtomic(path("apps.json"), b, 0600)
+		_ = writeFileAtomicNoSync(path("apps.json"), b, 0600)
 	}
 }
 
@@ -843,7 +843,31 @@ func saveCachedApps(apps []App) {
 // 5s tick while the scan holds the lock.
 var discoverMu sync.Mutex
 
+const appScanRetryCooldown = 10 * time.Minute
+
+var (
+	appScanAttemptedBase string
+	appScanAttemptedAt   time.Time
+)
+
+func shouldSkipEmptyAppScan(curBase string, now time.Time) bool {
+	return appScanAttemptedBase == curBase && !appScanAttemptedAt.IsZero() && now.Sub(appScanAttemptedAt) < appScanRetryCooldown
+}
+
+func appsCacheRecentOnDisk(now time.Time) bool {
+	st, err := os.Stat(path("apps.json"))
+	return err == nil && now.Sub(st.ModTime()) < appScanRetryCooldown
+}
+
+func installedAppsReadOnly() ([]App, []int) {
+	return installedAppsWithOptions(false)
+}
+
 func installedApps() ([]App, []int) {
+	return installedAppsWithOptions(true)
+}
+
+func installedAppsWithOptions(allowBgRefresh bool) ([]App, []int) {
 	// Fast path: serve a copy of the warm cache without scanning.
 	appCacheMu.Lock()
 	if len(appCache) > 0 {
@@ -857,6 +881,9 @@ func installedApps() ([]App, []int) {
 		return nil, nil
 	}
 
+	curBase := getBaseDir()
+	now := time.Now()
+
 	discoverMu.Lock()
 	defer discoverMu.Unlock()
 
@@ -867,6 +894,10 @@ func installedApps() ([]App, []int) {
 		appCacheMu.Unlock()
 		return apps, uids
 	}
+	if shouldSkipEmptyAppScan(curBase, now) {
+		appCacheMu.Unlock()
+		return nil, nil
+	}
 	appCacheMu.Unlock()
 
 	apps, uids := loadCachedApps()
@@ -874,8 +905,13 @@ func installedApps() ([]App, []int) {
 		apps, uids = discoverApps()
 		if len(apps) > 0 {
 			saveCachedApps(apps)
+		} else {
+			appCacheMu.Lock()
+			appScanAttemptedBase = curBase
+			appScanAttemptedAt = time.Now()
+			appCacheMu.Unlock()
 		}
-	} else {
+	} else if allowBgRefresh && !appsCacheRecentOnDisk(now) {
 		// Trigger asynchronous verification serialized by discoverMu, preserving any
 		// live-discovered clients added concurrently before saving the cache.
 		go func() {
