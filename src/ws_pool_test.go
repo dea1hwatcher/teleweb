@@ -826,3 +826,40 @@ func TestWsPoolRefill_RechecksCooldownBeforeNextBatchSlot(t *testing.T) {
 		t.Fatal("expected mid-batch cooldown detection to set slot backoff deadline")
 	}
 }
+
+func TestWsPool_PerSlotIdleSkipsUnusedSlotDespiteGlobalActivity(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newWsPool(ctx, 2)
+	activeSlot := poolSlot{dc: 2, isMedia: false, isTest: false}
+	unusedSlot := poolSlot{dc: 4, isMedia: true, isTest: false}
+	_, _ = p.getQueue(activeSlot)
+	_, _ = p.getQueue(unusedSlot)
+
+	now := time.Now()
+	p.touchSlotActivity(unusedSlot, now.Add(-15*time.Minute).UnixNano())
+	p.touchSlotActivity(activeSlot, now.UnixNano())
+
+	var refilledActive, refilledUnused atomic.Bool
+	p.dialFunc = func(c context.Context, dc int, isMedia, isTest bool) (*wsConn, error) {
+		if dc == 2 && !isMedia {
+			refilledActive.Store(true)
+		}
+		if dc == 4 && isMedia {
+			refilledUnused.Store(true)
+		}
+		return nil, errors.New("test stub")
+	}
+	defer p.Close()
+
+	p.rotate()
+	p.refillWg.Wait()
+
+	if !refilledActive.Load() {
+		t.Fatal("expected active DC2 slot to refill")
+	}
+	if refilledUnused.Load() {
+		t.Fatal("unused idle DC4 media slot must not refill when per-slot activity exceeded idle timeout")
+	}
+}

@@ -401,6 +401,56 @@ func TestStatusSnapshotsDifferOnlyInAppsAndLog(t *testing.T) {
 	}
 }
 
+func TestStatusWithOptions_OmitsAppsAndLog(t *testing.T) {
+	tmp := t.TempDir()
+	origDir := getBaseDir()
+	setBaseDir(tmp)
+	invalidateCfgFileCache("")
+	defer func() {
+		invalidateCfgFileCache("")
+		closeTestLogAndRestoreDir(origDir)
+	}()
+
+	if err := os.WriteFile(filepath.Join(tmp, "tgws.log"), []byte("line 1\nline 2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	appsPayload, _ := json.Marshal([]App{{UID: 10123, Pkg: "org.telegram.messenger", Name: "Telegram"}})
+	if err := os.WriteFile(filepath.Join(tmp, "apps.json"), appsPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	appCacheMu.Lock()
+	oldAppCache, oldUIDCache := appCache, uidCache
+	appCache = []App{{UID: 10123, Pkg: "org.telegram.messenger", Name: "Telegram"}}
+	uidCache = []int{10123}
+	appCacheMu.Unlock()
+	defer func() {
+		appCacheMu.Lock()
+		appCache, uidCache = oldAppCache, oldUIDCache
+		appCacheMu.Unlock()
+	}()
+	writeStatus()
+
+	full := statusWithOptions(false, false)
+	if len(full.Apps) == 0 || !strings.Contains(full.Log, "line 2") {
+		t.Fatalf("expected full status to include apps and log tail, got apps=%d log=%q", len(full.Apps), full.Log)
+	}
+
+	compactRaw, err := executeAPIPayload(`{"cmd":"status","omitApps":true,"omitLog":true}`)
+	if err != nil {
+		t.Fatalf("compact status error: %v", err)
+	}
+	var resp struct {
+		OK   bool   `json:"ok"`
+		Data Status `json:"data"`
+	}
+	if err := json.Unmarshal(compactRaw, &resp); err != nil || !resp.OK {
+		t.Fatalf("compact status invalid json: %s (%v)", string(compactRaw), err)
+	}
+	if len(resp.Data.Apps) != 0 || resp.Data.Log != "" {
+		t.Fatalf("expected compact status to omit apps & log, got apps=%d log=%q", len(resp.Data.Apps), resp.Data.Log)
+	}
+}
+
 func TestExecuteAPIPayload_InProcess(t *testing.T) {
 	tmpDir := t.TempDir()
 	origBase := getBaseDir()

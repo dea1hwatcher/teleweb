@@ -140,6 +140,57 @@ func TestPrepareUTLSForHTTP1_Firefox(t *testing.T) {
 	}
 }
 
+func TestNewHTTP1UTLSConn_HelloCustomAndPreSNIPadding(t *testing.T) {
+	for _, helloID := range []utls.ClientHelloID{utls.HelloChrome_Auto, utls.HelloFirefox_Auto} {
+		for _, prof := range []tlsEvasionProfile{tlsSplitNone, tlsSplitPreSNIPadding} {
+			c1, c2 := net.Pipe()
+			uConfig := &utls.Config{
+				ServerName:         "custom.example.com",
+				InsecureSkipVerify: true,
+			}
+			uConn, err := newHTTP1UTLSConn(c1, uConfig, helloID, prof)
+			if err != nil {
+				_ = c1.Close()
+				_ = c2.Close()
+				t.Fatalf("newHTTP1UTLSConn(%v, %v): %v", helloID, prof, err)
+			}
+			if err := uConn.BuildHandshakeState(); err != nil {
+				_ = c1.Close()
+				_ = c2.Close()
+				t.Fatalf("BuildHandshakeState(%v, %v): %v", helloID, prof, err)
+			}
+			hasHTTP1 := false
+			sniIdx, padIdx := -1, -1
+			for idx, ext := range uConn.Extensions {
+				switch e := ext.(type) {
+				case *utls.ALPNExtension:
+					if len(e.AlpnProtocols) == 1 && e.AlpnProtocols[0] == "http/1.1" {
+						hasHTTP1 = true
+					}
+				case *utls.SupportedCurvesExtension:
+					for _, curve := range e.Curves {
+						if curve != utls.X25519 && curve != utls.CurveP256 && curve != utls.CurveP384 && curve != utls.CurveP521 {
+							t.Fatalf("unexpected curve %v preserved after PQ strip", curve)
+						}
+					}
+				case *utls.SNIExtension:
+					sniIdx = idx
+				case *utls.UtlsPaddingExtension:
+					padIdx = idx
+				}
+			}
+			if !hasHTTP1 {
+				t.Fatalf("missing http/1.1 ALPN for %v / %v", helloID, prof)
+			}
+			if prof == tlsSplitPreSNIPadding && (padIdx < 0 || sniIdx < 0 || padIdx > sniIdx) {
+				t.Fatalf("expected Pre-SNI padding before SNI for %v (pad=%d sni=%d)", helloID, padIdx, sniIdx)
+			}
+			_ = c1.Close()
+			_ = c2.Close()
+		}
+	}
+}
+
 func TestRaceCandidatesFastWinner(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -487,14 +538,18 @@ func TestBuildRootCertPool_AdditiveSystemAndCustomCerts(t *testing.T) {
 	}
 
 	dir := t.TempDir()
+	dupDir := t.TempDir()
 	pemData := fmt.Sprintf("-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n", base64.StdEncoding.EncodeToString(der))
 	if err := os.WriteFile(filepath.Join(dir, "custom-ca.pem"), []byte(pemData), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dupDir, "custom-ca-apex.pem"), []byte(pemData), 0600); err != nil {
+		t.Fatal(err)
+	}
 
-	pool, added := buildRootCertPool([]string{filepath.Join(dir, "missing"), dir})
+	pool, added := buildRootCertPool([]string{filepath.Join(dir, "missing"), dir, dupDir})
 	if added != 1 {
-		t.Fatalf("buildRootCertPool added = %d, want 1", added)
+		t.Fatalf("buildRootCertPool added = %d (with duplicate PEM copy), want 1", added)
 	}
 	if _, err := leaf.Verify(x509.VerifyOptions{
 		DNSName: "additive-ca.teleweb.invalid",

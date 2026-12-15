@@ -603,3 +603,128 @@ func TestWriteFileAtomic(t *testing.T) {
 		}
 	}
 }
+
+func TestWave1_NoSyncStatusPeriodicAndCachedAccessors(t *testing.T) {
+	origBase := getBaseDir()
+	tmp := t.TempDir()
+	setBaseDir(tmp)
+	invalidateCfgFileCache("dc-override")
+	invalidateCfgFileCache("dc-override-raw")
+	invalidateCfgFileCache("pool_size")
+	statusWriteMu.Lock()
+	oldSnapPath, oldSnap, oldWriteAt := lastStatusPath, lastStatusSnapshot, lastStatusWriteAt
+	lastStatusPath, lastStatusSnapshot, lastStatusWriteAt = "", nil, time.Time{}
+	statusWriteMu.Unlock()
+	t.Cleanup(func() {
+		statusWriteMu.Lock()
+		lastStatusPath, lastStatusSnapshot, lastStatusWriteAt = oldSnapPath, oldSnap, oldWriteAt
+		statusWriteMu.Unlock()
+		invalidateCfgFileCache("dc-override")
+		invalidateCfgFileCache("dc-override-raw")
+		invalidateCfgFileCache("pool_size")
+		setBaseDir(origBase)
+	})
+
+	if err := writeFileAtomicNoSync(filepath.Join(tmp, "ephemeral.json"), []byte(`{"ok":true}`), 0600); err != nil {
+		t.Fatalf("writeFileAtomicNoSync error: %v", err)
+	}
+	if err := writeDCOverrides("2:149.154.167.50"); err != nil {
+		t.Fatal(err)
+	}
+	if got := dcOverridesRawCached(); got != "2:149.154.167.50" {
+		t.Fatalf("dcOverridesRawCached() = %q, want 2:149.154.167.50", got)
+	}
+	if err := writeDCOverrides(""); err != nil {
+		t.Fatal(err)
+	}
+	if got := dcOverridesRawCached(); got != "" {
+		t.Fatalf("dcOverridesRawCached() after clear = %q, want empty", got)
+	}
+
+	if err := writePoolSize(3); err != nil {
+		t.Fatal(err)
+	}
+	if got := poolSizeCached(); got != 3 {
+		t.Fatalf("poolSizeCached() = %d, want 3", got)
+	}
+
+	t0 := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+	writeStatusPeriodic(t0)
+	st0, err := os.Stat(path("status.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Within 10s with unchanged metrics: mtime advances via Chtimes without rewriting file.
+	t1 := t0.Add(5 * time.Second)
+	writeStatusPeriodic(t1)
+	st1, err := os.Stat(path("status.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st1.ModTime().After(st0.ModTime()) && st1.ModTime().Equal(st0.ModTime()) {
+		t.Fatalf("expected Chtimes to update status.json mtime (%v -> %v)", st0.ModTime(), st1.ModTime())
+	}
+	if got := statusMetrics(); got.Stealth == nil {
+		t.Fatalf("statusMetrics() lost Stealth snapshot field")
+	}
+	stCopied := StealthStatus{SusfsFound: true, DetectedModeCode: 9, DetectedModeName: "ksu_susfs_bind_kstat"}
+	if err := os.WriteFile(path("no_stealth"), []byte("1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	applyStealthOverrideToStatus(&stCopied)
+	if stCopied.Active || stCopied.Override != "off" || stCopied.ModeCode != 0 {
+		t.Fatalf("applyStealthOverrideToStatus failed off override: %+v", stCopied)
+	}
+	_ = os.Remove(path("no_stealth"))
+	applyStealthOverrideToStatus(&stCopied)
+	if !stCopied.Active || stCopied.Override != "auto" || stCopied.ModeCode != 9 {
+		t.Fatalf("applyStealthOverrideToStatus failed auto restore: %+v", stCopied)
+	}
+}
+
+func TestWave1_2_EmptyAppCooldownIPv6BackoffAndIdleHeapGate(t *testing.T) {
+	origBase := getBaseDir()
+	tmp := t.TempDir()
+	setBaseDir(tmp)
+	appCacheMu.Lock()
+	oldAttemptBase, oldAttemptAt := appScanAttemptedBase, appScanAttemptedAt
+	appScanAttemptedBase, appScanAttemptedAt = tmp, time.Now()
+	appCacheMu.Unlock()
+	t.Cleanup(func() {
+		appCacheMu.Lock()
+		appScanAttemptedBase, appScanAttemptedAt = oldAttemptBase, oldAttemptAt
+		appCacheMu.Unlock()
+		setBaseDir(origBase)
+	})
+
+	now := time.Now()
+	if !shouldSkipEmptyAppScan(tmp, now) {
+		t.Fatal("expected shouldSkipEmptyAppScan to skip within cooldown for same base dir")
+	}
+	if shouldSkipEmptyAppScan(filepath.Join(tmp, "other"), now) {
+		t.Fatal("shouldSkipEmptyAppScan must not match different base dir")
+	}
+	if shouldSkipEmptyAppScan(tmp, now.Add(appScanRetryCooldown+time.Second)) {
+		t.Fatal("shouldSkipEmptyAppScan must allow rescan after cooldown expires")
+	}
+
+	if got := nextIPv6RetryBackoffSec(300, true); got != 600 {
+		t.Fatalf("nextIPv6RetryBackoffSec(300, true) = %d, want 600", got)
+	}
+	if got := nextIPv6RetryBackoffSec(4800, true); got != 7200 {
+		t.Fatalf("nextIPv6RetryBackoffSec(4800, true) = %d, want 7200 cap", got)
+	}
+	if got := nextIPv6RetryBackoffSec(4800, false); got != 300 {
+		t.Fatalf("nextIPv6RetryBackoffSec(4800, false) = %d, want 300 reset", got)
+	}
+
+	if shouldReleaseIdleHeap(^uint64(0)) {
+		t.Fatal("shouldReleaseIdleHeap(max) unexpectedly returned true")
+	}
+	if err := writeEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if desc := formatActiveStatusDesc(); !strings.Contains(desc, "status: active") {
+		t.Fatalf("formatActiveStatusDesc() = %q", desc)
+	}
+}

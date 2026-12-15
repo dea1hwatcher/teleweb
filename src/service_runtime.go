@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -338,6 +339,12 @@ func watchdogAlive() bool {
 }
 
 func ensureWatchdogUnlocked() error {
+	if isAndroidRuntime() {
+		// On Android, serveWatchdogLoop runs inside `tgws serve`, avoiding a
+		// duplicate resident Go runtime process; remove any legacy watchdog pidfile.
+		_ = os.Remove(path("watchdog.pid"))
+		return nil
+	}
 	if watchdogAlive() {
 		return nil
 	}
@@ -528,7 +535,13 @@ func watchdog() {
 		}
 		if daemonOK != lastDaemonOK || rulesOK != lastRulesOK {
 			logf("watchdog: state change daemon %t->%t, rules %t->%t; %s", lastDaemonOK, daemonOK, lastRulesOK, rulesOK, procSummary(readPIDFile("tgws.pid")))
-			updateModuleDescription(currentStatusDesc())
+			if daemonOK && rulesOK {
+				updateActiveModuleDescription()
+			} else if !readEnabled() {
+				updateModuleDescription("status: disabled ❌")
+			} else {
+				updateModuleDescription("status: failed ⚠️")
+			}
 		}
 		lastDaemonOK, lastRulesOK = daemonOK, rulesOK
 		if !daemonOK {
@@ -563,6 +576,69 @@ func watchdog() {
 				}
 			}
 			lastRulesOK = rulesHealthy()
+		}
+	}
+}
+
+// serveWatchdogLoop runs the Android rule-health, IPv6 retry, and Telegram cgroup
+// protection checks inside the daemon process so Android does not host a second
+// resident Go runtime (`tgws watchdog`) alongside `tgws serve`.
+func serveWatchdogLoop(ctx context.Context) {
+	logf("watchdog: in-process monitor started inside serve (30s interval)")
+	tickCount := 0
+	lastRulesOK := true
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tickCount++
+			if !readEnabled() {
+				continue
+			}
+			if tickCount%20 == 1 {
+				protectProcess(os.Getpid())
+			}
+			discoverActiveTelegramClients()
+			protectTargetAppProcesses()
+			rulesOK := rulesHealthy()
+			if tickCount%20 == 0 {
+				logf("watchdog: heartbeat enabled=true rules_ok=%t; daemon{%s}", rulesOK, procSummary(os.Getpid()))
+			}
+			if rulesOK != lastRulesOK {
+				logf("watchdog: rules %t->%t; %s", lastRulesOK, rulesOK, procSummary(os.Getpid()))
+				if rulesOK {
+					updateActiveModuleDescription()
+				} else if !readEnabled() {
+					updateModuleDescription("status: disabled ❌")
+				} else {
+					updateModuleDescription("status: failed ⚠️")
+				}
+				lastRulesOK = rulesOK
+			}
+			if ip6Installed, ip6Failed := readIPv6RuleState(); ip6Installed && !ip6Failed && !ip6RulesHealthy() {
+				logf("watchdog: ip6tables rules reset or corrupted, scheduling restore")
+				recordIPv6RuleState(false, true)
+				ip6LastRetry.Store(0)
+			}
+			retryFailedIPv6Rules()
+			if !rulesOK {
+				logf("watchdog: iptables rules reset or corrupted, restoring; iptables=%q", findBin("iptables"))
+				if err := withRuntimeLock(func() error {
+					if readEnabled() && !rulesHealthy() {
+						return setupRules()
+					}
+					return nil
+				}); err != nil {
+					logf("watchdog: failed to restore iptables: %v", err)
+				}
+				lastRulesOK = rulesHealthy()
+				if lastRulesOK {
+					updateActiveModuleDescription()
+				}
+			}
 		}
 	}
 }

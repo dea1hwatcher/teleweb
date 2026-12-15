@@ -14,13 +14,21 @@ import (
 )
 
 func runCmd(name string, args ...string) error {
+	_, err := runCmdWithInput(name, "", args...)
+	return err
+}
+
+func runCmdWithInput(name string, stdinData string, args ...string) ([]byte, error) {
 	base := strings.ToLower(filepath.Base(name))
 	base = strings.TrimSuffix(base, ".exe")
-	isIptables := base == "iptables" || base == "ip6tables" || strings.HasPrefix(base, "iptables-") || strings.HasPrefix(base, "ip6tables-")
+	isIptables := base == "iptables" || base == "ip6tables" ||
+		strings.HasPrefix(base, "iptables-") || strings.HasPrefix(base, "ip6tables-")
+	usesWait := base == "iptables" || base == "ip6tables" ||
+		base == "iptables-restore" || base == "ip6tables-restore"
 
 	cmdArgs := args
 	hasW := false
-	if isIptables {
+	if usesWait {
 		for _, a := range args {
 			if a == "-w" || strings.HasPrefix(a, "-w") {
 				hasW = true
@@ -36,17 +44,20 @@ func runCmd(name string, args ...string) error {
 	for attempt := 0; attempt < 5; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		c := exec.CommandContext(ctx, name, cmdArgs...)
+		if stdinData != "" {
+			c.Stdin = strings.NewReader(stdinData)
+		}
 		setCmdNoWindow(c)
 		b, e := c.CombinedOutput()
 		cancel()
 		if e == nil {
-			return nil
+			return b, nil
 		}
 		outStr := strings.TrimSpace(string(b))
 		outLower := strings.ToLower(outStr)
 
-		// Fallback if iptables implementation does not support -w
-		if isIptables && !hasW && (strings.Contains(outLower, "unrecognized option") || strings.Contains(outLower, "unknown option") || strings.Contains(outLower, "bad option")) {
+		// Fallback if iptables/restore implementation does not support -w
+		if (isIptables || usesWait) && !hasW && (strings.Contains(outLower, "unrecognized option") || strings.Contains(outLower, "unknown option") || strings.Contains(outLower, "bad option")) {
 			cmdArgs = args
 			hasW = true
 			attempt--
@@ -61,9 +72,276 @@ func runCmd(name string, args ...string) error {
 			time.Sleep(time.Duration(100*(1<<attempt)) * time.Millisecond)
 			continue
 		}
-		return lastErr
+		return b, lastErr
 	}
-	return lastErr
+	return nil, lastErr
+}
+
+func findIptablesCompanion(bin, suffix string) string {
+	if bin == "" {
+		return ""
+	}
+	dir := filepath.Dir(bin)
+	base := filepath.Base(bin)
+	candidates := []string{}
+	if strings.Contains(base, "ip6tables") {
+		candidates = append(candidates, "ip6tables"+suffix)
+	} else {
+		candidates = append(candidates, "iptables"+suffix)
+	}
+	for _, cand := range candidates {
+		if dir != "" && dir != "." {
+			p := filepath.Join(dir, cand)
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
+		}
+		if p := findBin(cand); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func iptSaveTable(bin, table string) (string, bool) {
+	saveBin := findIptablesCompanion(bin, "-save")
+	if saveBin == "" {
+		return "", false
+	}
+	out, err := runCmdWithInput(saveBin, "", "-t", table)
+	if err != nil {
+		return "", false
+	}
+	return string(out), true
+}
+
+func iptRestoreBatch(bin, script string) error {
+	restoreBin := findIptablesCompanion(bin, "-restore")
+	if restoreBin == "" {
+		return fmt.Errorf("missing restore binary for %s", bin)
+	}
+	_, err := runCmdWithInput(restoreBin, script, "--noflush")
+	return err
+}
+
+func collectNatDeleteLines(natSave string, chain string) (deletes []string, hasChain bool, hasOutChain bool) {
+	outChain := chain + "_OUT"
+	chainDecl := ":" + chain + " "
+	outChainDecl := ":" + outChain + " "
+	for _, rawLine := range strings.Split(natSave, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, chainDecl) {
+			hasChain = true
+			continue
+		}
+		if strings.HasPrefix(line, outChainDecl) {
+			hasOutChain = true
+			continue
+		}
+		if !strings.HasPrefix(line, "-A ") {
+			continue
+		}
+		if strings.HasPrefix(line, "-A OUTPUT ") || strings.HasPrefix(line, "-A PREROUTING ") {
+			fields := strings.Fields(line)
+			for i := 0; i < len(fields)-1; i++ {
+				if fields[i] == "-j" && (fields[i+1] == chain || fields[i+1] == outChain) {
+					deletes = append(deletes, "-D "+strings.TrimPrefix(line, "-A "))
+					break
+				}
+			}
+		}
+	}
+	return deletes, hasChain, hasOutChain
+}
+
+func buildNatSetupRestoreScript(natSave string, cidrs []string, chain string, port int) (mainScript, preroutingScript string) {
+	outChain := chain + "_OUT"
+	deletes, _, hasOutChain := collectNatDeleteLines(natSave, chain)
+	var b strings.Builder
+	b.WriteString("*nat\n")
+	b.WriteString(":" + chain + " - [0:0]\n")
+	for _, d := range deletes {
+		b.WriteString(d)
+		b.WriteByte('\n')
+	}
+	if hasOutChain {
+		b.WriteString("-F " + outChain + "\n")
+		b.WriteString("-X " + outChain + "\n")
+	}
+	b.WriteString("-F " + chain + "\n")
+	portStr := strconv.Itoa(port)
+	for _, cidr := range cidrs {
+		fmt.Fprintf(&b, "-A %s -p tcp -d %s -j REDIRECT --to-ports %s\n", chain, cidr, portStr)
+	}
+	fmt.Fprintf(&b, "-I OUTPUT 1 -m owner ! --uid-owner 0 -j %s\n", chain)
+	b.WriteString("COMMIT\n")
+
+	pr := fmt.Sprintf("*nat\n-I PREROUTING 1 -p tcp -j %s\nCOMMIT\n", chain)
+	return b.String(), pr
+}
+
+func buildNatCleanupRestoreScript(natSave, chain string) (string, bool) {
+	outChain := chain + "_OUT"
+	deletes, hasChain, hasOutChain := collectNatDeleteLines(natSave, chain)
+	if !hasChain && !hasOutChain && len(deletes) == 0 {
+		return "", false
+	}
+	var b strings.Builder
+	b.WriteString("*nat\n")
+	for _, d := range deletes {
+		b.WriteString(d)
+		b.WriteByte('\n')
+	}
+	if hasOutChain {
+		b.WriteString("-F " + outChain + "\n")
+		b.WriteString("-X " + outChain + "\n")
+	}
+	if hasChain {
+		b.WriteString("-F " + chain + "\n")
+		b.WriteString("-X " + chain + "\n")
+	}
+	b.WriteString("COMMIT\n")
+	return b.String(), true
+}
+
+func collectFilterDeleteLines(filterSave string, cidrs []string) []string {
+	cidrSet := make(map[string]bool, len(cidrs))
+	for _, c := range cidrs {
+		cidrSet[c] = true
+	}
+	var deletes []string
+	for _, rawLine := range strings.Split(filterSave, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "-A OUTPUT ") && !strings.HasPrefix(line, "-A FORWARD ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		hasTCP, hasAction, matchesCIDR := false, false, false
+		for i := 0; i < len(fields); i++ {
+			switch fields[i] {
+			case "-p":
+				if i+1 < len(fields) && fields[i+1] == "tcp" {
+					hasTCP = true
+				}
+			case "-j":
+				if i+1 < len(fields) && (fields[i+1] == "REJECT" || fields[i+1] == "DROP") {
+					hasAction = true
+				}
+			case "-d":
+				if i+1 < len(fields) && cidrSet[fields[i+1]] {
+					matchesCIDR = true
+				}
+			}
+		}
+		if hasTCP && hasAction && matchesCIDR {
+			deletes = append(deletes, "-D "+strings.TrimPrefix(line, "-A "))
+		}
+	}
+	return deletes
+}
+
+func parseNatSaveHealthy(natSave string, cidrs []string, port int, checkPrerouting bool) bool {
+	seenCIDR := make(map[string]bool, len(cidrs))
+	portStr := strconv.Itoa(port)
+	hasDirectOutput := false
+	hasOutJump := false
+	hasOutHelperToChain := false
+	hasPrerouting := false
+
+	for _, rawLine := range strings.Split(natSave, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "-A ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		chain := fields[1]
+		switch chain {
+		case "TELEWEB":
+			var dst string
+			hasTCP, hasRedirect, hasPort := false, false, false
+			for i := 2; i < len(fields); i++ {
+				switch fields[i] {
+				case "-d":
+					if i+1 < len(fields) {
+						dst = fields[i+1]
+					}
+				case "-p":
+					if i+1 < len(fields) && fields[i+1] == "tcp" {
+						hasTCP = true
+					}
+				case "-j":
+					if i+1 < len(fields) && fields[i+1] == "REDIRECT" {
+						hasRedirect = true
+					}
+				case "--to-ports", "--to-port":
+					if i+1 < len(fields) && fields[i+1] == portStr {
+						hasPort = true
+					}
+				}
+			}
+			if dst != "" && hasTCP && hasRedirect && hasPort {
+				seenCIDR[dst] = true
+			}
+		case "OUTPUT":
+			// Ensure OUTPUT routes all non-root (universal) or helper chain traffic,
+			// not only legacy per-UID jumps.
+			for i := 2; i < len(fields)-1; i++ {
+				if fields[i] == "-j" {
+					if fields[i+1] == "TELEWEB" {
+						isPerUIDOnly := false
+						for j := 2; j < len(fields)-1; j++ {
+							if fields[j] == "--uid-owner" && fields[j+1] != "0" {
+								isPerUIDOnly = true
+								break
+							}
+						}
+						if !isPerUIDOnly {
+							hasDirectOutput = true
+						}
+					} else if fields[i+1] == "TELEWEB_OUT" {
+						hasOutJump = true
+					}
+				}
+			}
+		case "TELEWEB_OUT":
+			for i := 2; i < len(fields)-1; i++ {
+				if fields[i] == "-j" && fields[i+1] == "TELEWEB" {
+					hasOutHelperToChain = true
+				}
+			}
+		case "PREROUTING":
+			if checkPrerouting {
+				hasTCP, hasTarget := false, false
+				for i := 2; i < len(fields)-1; i++ {
+					if fields[i] == "-p" && fields[i+1] == "tcp" {
+						hasTCP = true
+					}
+					if fields[i] == "-j" && fields[i+1] == "TELEWEB" {
+						hasTarget = true
+					}
+				}
+				if hasTCP && hasTarget {
+					hasPrerouting = true
+				}
+			}
+		}
+	}
+
+	for _, c := range cidrs {
+		if !seenCIDR[c] {
+			return false
+		}
+	}
+	if !hasDirectOutput && !(hasOutJump && hasOutHelperToChain) {
+		return false
+	}
+	if checkPrerouting && !hasPrerouting {
+		return false
+	}
+	return true
 }
 
 func findBin(name string) string {
@@ -119,6 +397,29 @@ func iptSetup(bin string, uids []int, cidrs []string, chain string, family strin
 	if bin == "" {
 		return fmt.Errorf("%s is missing", family)
 	}
+	// Fast path: inspect current *nat via iptables-save and apply all rules in
+	// one atomic iptables-restore --noflush batch (2-3 forks instead of 30+).
+	// Falls back to step-by-step runCmd when restore is unavailable or the
+	// kernel requires the legacy TELEWEB_OUT fallback chain.
+	if natDump, ok := iptSaveTable(bin, "nat"); ok {
+		mainScript, prScript := buildNatSetupRestoreScript(natDump, cidrs, chain, defaultPort)
+		if err := iptRestoreBatch(bin, mainScript); err == nil {
+			prOK := iptRestoreBatch(bin, prScript) == nil
+			if !prOK {
+				logf("redirect: %s PREROUTING jump failed (hotspot/tethering bypassed)", family)
+			}
+			if family == "IPv4" {
+				ensureDir()
+				if prOK {
+					_ = os.WriteFile(path("ip4-prerouting-active"), []byte("1\n"), 0600)
+				} else {
+					_ = os.Remove(path("ip4-prerouting-active"))
+				}
+			}
+			return nil
+		}
+	}
+
 	// Remove both previous global, root-excluding and UID-scoped jumps before
 	// selecting a mode.
 	deleteChainJumps(bin, uids, chain)
@@ -193,6 +494,15 @@ func iptSetup(bin string, uids []int, cidrs []string, chain string, family strin
 func iptCleanup(bin string, uids []int, chain string) {
 	if bin == "" {
 		return
+	}
+	if natDump, ok := iptSaveTable(bin, "nat"); ok {
+		script, needed := buildNatCleanupRestoreScript(natDump, chain)
+		if !needed {
+			return
+		}
+		if iptRestoreBatch(bin, script) == nil {
+			return
+		}
 	}
 	deleteChainJumps(bin, uids, chain)
 	outChain := chain + "_OUT"
@@ -302,6 +612,15 @@ func cleanupIPv6FilterBlock(bin string, cidrs []string) {
 	if bin == "" {
 		return
 	}
+	if filterDump, ok := iptSaveTable(bin, "filter"); ok {
+		deletes := collectFilterDeleteLines(filterDump, cidrs)
+		if len(deletes) == 0 {
+			return
+		}
+		if iptRestoreBatch(bin, "*filter\n"+strings.Join(deletes, "\n")+"\nCOMMIT\n") == nil {
+			return
+		}
+	}
 	for _, cidr := range cidrs {
 		outSpecs := [][]string{
 			{"-p", "tcp", "-d", cidr, "-m", "owner", "!", "--uid-owner", "0", "-j", "REJECT", "--reject-with", "tcp-reset"},
@@ -348,6 +667,7 @@ func recordIPv6RuleState(installed, failed bool) {
 func clearIPv6RuleState() {
 	ip6RulesInstalled.Store(false)
 	ip6RulesFailed.Store(false)
+	ip6RetryBackoffSec.Store(0)
 	_ = os.Remove(path("ip6-nat-active"))
 	_ = os.Remove(path("ip6-nat-failed"))
 	_ = os.Remove(path("ip4-prerouting-active"))
@@ -443,6 +763,18 @@ func familyRulesHealthy(bin string, cidrs []string) bool {
 	if bin == "" {
 		return false
 	}
+	base := strings.ToLower(filepath.Base(bin))
+	checkPrerouting := false
+	if !strings.Contains(base, "ip6") {
+		if _, err := os.Stat(path("ip4-prerouting-active")); err == nil {
+			checkPrerouting = true
+		}
+	}
+	if natDump, ok := iptSaveTable(bin, "nat"); ok {
+		if parseNatSaveHealthy(natDump, cidrs, defaultPort, checkPrerouting) {
+			return true
+		}
+	}
 	for _, cidr := range cidrs {
 		if runCmd(bin, "-t", "nat", "-C", "TELEWEB", "-p", "tcp", "-d", cidr, "-j", "REDIRECT", "--to-ports", strconv.Itoa(defaultPort)) != nil {
 			return false
@@ -454,12 +786,9 @@ func familyRulesHealthy(bin string, cidrs []string) bool {
 	if !outputOK {
 		return false
 	}
-	base := strings.ToLower(filepath.Base(bin))
-	if !strings.Contains(base, "ip6") {
-		if _, err := os.Stat(path("ip4-prerouting-active")); err == nil {
-			if runCmd(bin, "-t", "nat", "-C", "PREROUTING", "-p", "tcp", "-j", "TELEWEB") != nil {
-				return false
-			}
+	if checkPrerouting {
+		if runCmd(bin, "-t", "nat", "-C", "PREROUTING", "-p", "tcp", "-j", "TELEWEB") != nil {
+			return false
 		}
 	}
 	return true
@@ -481,42 +810,67 @@ func ip6RulesHealthy() bool {
 // not-yet-ready netd used to leave Telegram IPv6 bypassing the WSS transport
 // for the daemon's entire lifetime.
 var (
-	ip6RulesInstalled atomic.Bool
-	ip6RulesFailed    atomic.Bool
-	ip6LastRetry      atomic.Int64
+	ip6RulesInstalled  atomic.Bool
+	ip6RulesFailed     atomic.Bool
+	ip6LastRetry       atomic.Int64
+	ip6RetryBackoffSec atomic.Int64
 )
 
-const ip6RetryInterval = 5 * time.Minute
+const (
+	ip6RetryInterval    = 5 * time.Minute
+	ip6RetryMaxInterval = 2 * time.Hour
+)
+
+func nextIPv6RetryBackoffSec(prevSec int64, kernelUnsupported bool) int64 {
+	baseSec := int64(ip6RetryInterval / time.Second)
+	if !kernelUnsupported {
+		return baseSec
+	}
+	if prevSec < baseSec {
+		prevSec = baseSec
+	}
+	next := prevSec * 2
+	maxSec := int64(ip6RetryMaxInterval / time.Second)
+	if next > maxSec {
+		next = maxSec
+	}
+	return next
+}
 
 // retryFailedIPv6Rules re-attempts the ip6tables setup after a failure. It is
-// rate-limited so a device without a usable ip6tables does not spawn extra
-// subprocesses on every watchdog tick; the flag stays set until a retry
-// succeeds.
+// rate-limited (backing off exponentially up to 2h when ip6table_nat is absent)
+// so a device without usable ip6tables does not spawn forks every 5m forever.
 func retryFailedIPv6Rules() {
 	_, failed := readIPv6RuleState()
 	if !failed {
 		return
 	}
+	interval := ip6RetryBackoffSec.Load()
+	if interval <= 0 {
+		interval = int64(ip6RetryInterval / time.Second)
+	}
 	now := time.Now().Unix()
-	if last := ip6LastRetry.Load(); last != 0 && now-last < int64(ip6RetryInterval/time.Second) {
+	if last := ip6LastRetry.Load(); last != 0 && now-last < interval {
 		return
 	}
 	ip6LastRetry.Store(now)
 	bin := findBin("ip6tables")
 	if bin == "" {
-		// Device has no ip6tables at all: stay quiet, the flag simply
-		// remains set and nothing is retried.
+		ip6RetryBackoffSec.Store(nextIPv6RetryBackoffSec(interval, true))
 		return
 	}
 	_, uids := installedApps()
 	if err := iptSetup(bin, uids, telegramV6, "TELEWEB", "IPv6"); err != nil {
 		recordIPv6RuleState(false, true)
 		setupIPv6FilterBlock(bin, telegramV6)
-		if !strings.Contains(err.Error(), "Table does not exist") && !strings.Contains(err.Error(), "can't initialize") {
+		unsupported := strings.Contains(err.Error(), "Table does not exist") || strings.Contains(err.Error(), "can't initialize")
+		ip6RetryBackoffSec.Store(nextIPv6RetryBackoffSec(interval, unsupported))
+		if !unsupported {
 			logf("redirect: IPv6 rules retry failed: %v", err)
 		}
 		return
 	}
+	ip6RetryBackoffSec.Store(0)
 	cleanupIPv6FilterBlock(bin, telegramV6)
 	setupCallsBypass(bin)
 	setupTetherMSS(bin)

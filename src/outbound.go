@@ -165,6 +165,41 @@ func (b *bufConn) Read(p []byte) (int, error) {
 	return b.r.Read(p)
 }
 
+func (b *bufConn) SetNoDelay(noDelay bool) error {
+	if tc, ok := b.Conn.(interface{ SetNoDelay(bool) error }); ok {
+		return tc.SetNoDelay(noDelay)
+	}
+	return nil
+}
+
+func (b *bufConn) SetReadBuffer(bytes int) error {
+	if tc, ok := b.Conn.(interface{ SetReadBuffer(int) error }); ok {
+		return tc.SetReadBuffer(bytes)
+	}
+	return nil
+}
+
+func (b *bufConn) SetWriteBuffer(bytes int) error {
+	if tc, ok := b.Conn.(interface{ SetWriteBuffer(int) error }); ok {
+		return tc.SetWriteBuffer(bytes)
+	}
+	return nil
+}
+
+func (b *bufConn) SetKeepAlive(keepalive bool) error {
+	if tc, ok := b.Conn.(interface{ SetKeepAlive(bool) error }); ok {
+		return tc.SetKeepAlive(keepalive)
+	}
+	return nil
+}
+
+func (b *bufConn) SetKeepAlivePeriod(d time.Duration) error {
+	if tc, ok := b.Conn.(interface{ SetKeepAlivePeriod(time.Duration) error }); ok {
+		return tc.SetKeepAlivePeriod(d)
+	}
+	return nil
+}
+
 // dialHTTPConnect establishes a TCP tunnel through an upstream HTTP proxy via HTTP CONNECT.
 func dialHTTPConnect(ctx context.Context, proxyAddr, targetAddr, user, pass string, forward net.Dialer) (net.Conn, error) {
 	conn, err := forward.DialContext(ctx, "tcp", proxyAddr)

@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	randv2 "math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -157,12 +157,23 @@ func loadRouteCache() {
 }
 
 // persistRouteCacheLocked writes routeCacheDisk atomically to disk.
+var routeCacheDiskMu sync.Mutex
+
 // Callers must hold routeCacheMu.
-func persistRouteCacheLocked() {
+func marshalRouteCacheLocked() []byte {
 	b, err := json.MarshalIndent(routeCacheDisk, "", "  ")
 	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func writeRouteCacheBytes(b []byte) {
+	if len(b) == 0 {
 		return
 	}
+	routeCacheDiskMu.Lock()
+	defer routeCacheDiskMu.Unlock()
 	if err := os.MkdirAll(getBaseDir(), 0700); err != nil {
 		return
 	}
@@ -174,7 +185,6 @@ func saveRouteCache(key, host string) {
 		return
 	}
 	routeCacheMu.Lock()
-	defer routeCacheMu.Unlock()
 	entry := routeCacheDisk[key]
 	if entry.Host == host {
 		// Keep the in-memory freshness stamp current without rewriting the
@@ -182,12 +192,15 @@ func saveRouteCache(key, host string) {
 		// daemon restarts.
 		entry.UpdatedAt = time.Now()
 		routeCacheDisk[key] = entry
+		routeCacheMu.Unlock()
 		return
 	}
 	entry.Host = host
 	entry.UpdatedAt = time.Now()
 	routeCacheDisk[key] = entry
-	persistRouteCacheLocked()
+	b := marshalRouteCacheLocked()
+	routeCacheMu.Unlock()
+	writeRouteCacheBytes(b)
 }
 
 func deleteStaleRouteCache(key, host string) {
@@ -195,13 +208,15 @@ func deleteStaleRouteCache(key, host string) {
 		return
 	}
 	routeCacheMu.Lock()
-	defer routeCacheMu.Unlock()
 	entry, ok := routeCacheDisk[key]
 	if !ok || (host != "" && entry.Host != host) {
+		routeCacheMu.Unlock()
 		return
 	}
 	delete(routeCacheDisk, key)
-	persistRouteCacheLocked()
+	b := marshalRouteCacheLocked()
+	routeCacheMu.Unlock()
+	writeRouteCacheBytes(b)
 }
 
 // routeCacheFresh reports whether key's last-known-good route is recent enough
@@ -244,10 +259,7 @@ func jitterDuration(d time.Duration, fraction float64) time.Duration {
 	if d <= 0 || fraction <= 0 {
 		return d
 	}
-	var b [2]byte
-	_, _ = rand.Read(b[:])
-	val := float64(uint16(b[0])<<8 | uint16(b[1]))
-	norm := (val/65535.0)*2.0 - 1.0
+	norm := randv2.Float64()*2.0 - 1.0
 	jittered := float64(d) * (1.0 + norm*fraction)
 	if jittered < float64(100*time.Millisecond) {
 		return 100 * time.Millisecond
@@ -580,13 +592,25 @@ func loadLearnedDCs() {
 	}
 }
 
-var persistLearnedDCWG sync.WaitGroup
+var (
+	persistLearnedDCWG     sync.WaitGroup
+	learnedDCPersistQueued atomic.Bool
+)
 
 func queuePersistLearnedDCs() {
+	if !learnedDCPersistQueued.CompareAndSwap(false, true) {
+		return
+	}
 	persistLearnedDCWG.Add(1)
 	go func() {
 		defer persistLearnedDCWG.Done()
-		persistLearnedDCs()
+		for {
+			learnedDCPersistQueued.Store(false)
+			persistLearnedDCs()
+			if !learnedDCPersistQueued.Load() {
+				return
+			}
+		}
 	}()
 }
 
@@ -637,37 +661,50 @@ func learnDC(ip string, dc int, isMedia bool) {
 	if dcInitContradictsKnownIP(ip, dc) {
 		return
 	}
-	learnedDCMu.Lock()
+	// Lock-free fast path for already-learned endpoints on hot serveConn.
 	if val, ok := learnedDCs.Load(ip); ok {
+		entry := val.(learnedDCEntry)
+		if entry.DC == dc && entry.IsMedia == isMedia {
+			return
+		}
+	}
+	learnedDCMu.Lock()
+	var existed bool
+	if val, ok := learnedDCs.Load(ip); ok {
+		existed = true
 		entry := val.(learnedDCEntry)
 		if entry.DC == dc && entry.IsMedia == isMedia {
 			learnedDCMu.Unlock()
 			return
 		}
 	}
-	type dcItem struct {
-		key       string
-		updatedAt int64
-	}
-	var count int
-	var items []dcItem
-	learnedDCs.Range(func(k, v any) bool {
-		count++
-		if e, ok := v.(learnedDCEntry); ok {
-			items = append(items, dcItem{key: k.(string), updatedAt: e.UpdatedAt})
-		}
-		return true
-	})
-	if count >= learnedDCCap {
-		sort.Slice(items, func(i, j int) bool {
-			return items[i].updatedAt < items[j].updatedAt
+	if !existed {
+		var count int
+		learnedDCs.Range(func(_, _ any) bool {
+			count++
+			return true
 		})
-		toDelete := count - learnedDCLive
-		if toDelete > len(items) {
-			toDelete = len(items)
-		}
-		for i := 0; i < toDelete; i++ {
-			learnedDCs.Delete(items[i].key)
+		if count >= learnedDCCap {
+			type dcItem struct {
+				key       string
+				updatedAt int64
+			}
+			items := make([]dcItem, 0, count)
+			learnedDCs.Range(func(k, v any) bool {
+				if e, ok := v.(learnedDCEntry); ok {
+					items = append(items, dcItem{key: k.(string), updatedAt: e.UpdatedAt})
+				}
+				return true
+			})
+			sort.Slice(items, func(i, j int) bool {
+				return items[i].updatedAt < items[j].updatedAt
+			})
+			toDelete := len(items) - learnedDCLive
+			if toDelete > 0 {
+				for i := 0; i < toDelete; i++ {
+					learnedDCs.Delete(items[i].key)
+				}
+			}
 		}
 	}
 	learnedDCs.Store(ip, learnedDCEntry{DC: dc, IsMedia: isMedia, UpdatedAt: time.Now().Unix()})
@@ -1463,7 +1500,7 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 	now := time.Now()
 	n := len(domains)
 	hosts := make([]string, 0, max)
-	seen := make(map[string]bool, n)
+	seenIdx := make([]bool, n)
 
 	candHosts := make([]string, n)
 	cooling := make([]bool, n)
@@ -1505,7 +1542,7 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 				if d == pref {
 					if tiers[i] <= 1 && !cooling[i] {
 						hosts = append(hosts, candHosts[i])
-						seen[pref] = true
+						seenIdx[i] = true
 					}
 					break
 				}
@@ -1525,11 +1562,10 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 
 	for i := 0; i < n; i++ {
 		idx := (start + i) % n
-		domain := domains[idx]
-		if seen[domain] {
+		if seenIdx[idx] {
 			continue
 		}
-		seen[domain] = true
+		seenIdx[idx] = true
 		if cooling[idx] {
 			continue
 		}
@@ -1627,9 +1663,14 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 	return hosts
 }
 
+var kwsPrefixes = [6]string{"", "kws1.", "kws2.", "kws3.", "kws4.", "kws5."}
+
 // frontHost is the single source of the Cloudflare front naming scheme, shared
 // by candidate building and by the parked-front check.
 func frontHost(dc int, domain string) string {
+	if dc >= 1 && dc <= 5 {
+		return kwsPrefixes[dc] + domain
+	}
 	return fmt.Sprintf("kws%d.%s", dc, domain)
 }
 

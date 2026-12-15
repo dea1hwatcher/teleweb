@@ -738,3 +738,222 @@ func TestWinDivertConflictCoexistenceHelpers(t *testing.T) {
 	// Verify live Toolhelp32 snapshot helper runs safely without admin rights.
 	_ = hasOtherWinDivertBypassRunning()
 }
+
+func refFoldOnesComp(sum uint32) uint16 {
+	for sum > 0xffff {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
+func refAddBytes(sum uint32, b []byte) uint32 {
+	for i := 0; i+1 < len(b); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(b[i : i+2]))
+	}
+	if len(b)&1 != 0 {
+		sum += uint32(b[len(b)-1]) << 8
+	}
+	return sum
+}
+
+func refIPv4Checksums(pkt []byte, ihl int) (ipSum, tcpSum uint16) {
+	ipHdr := append([]byte(nil), pkt[:ihl]...)
+	ipHdr[10], ipHdr[11] = 0, 0
+	ipSum = refFoldOnesComp(refAddBytes(0, ipHdr))
+
+	tcpSeg := append([]byte(nil), pkt[ihl:]...)
+	tcpSeg[16], tcpSeg[17] = 0, 0
+	var s uint32
+	s = refAddBytes(s, pkt[12:16])
+	s = refAddBytes(s, pkt[16:20])
+	s += 6 // TCP proto
+	s += uint32(len(tcpSeg))
+	s = refAddBytes(s, tcpSeg)
+	tcpSum = refFoldOnesComp(s)
+	return ipSum, tcpSum
+}
+
+func refIPv6TCPChecksum(pkt []byte, tcpOff int) uint16 {
+	tcpSeg := append([]byte(nil), pkt[tcpOff:]...)
+	tcpSeg[16], tcpSeg[17] = 0, 0
+	var s uint32
+	s = refAddBytes(s, pkt[8:24])
+	s = refAddBytes(s, pkt[24:40])
+	s += uint32(len(tcpSeg) >> 16)
+	s += uint32(len(tcpSeg) & 0xffff)
+	s += 6 // TCP next header
+	s = refAddBytes(s, tcpSeg)
+	return refFoldOnesComp(s)
+}
+
+func TestRFC1624IncrementalChecksumParity(t *testing.T) {
+	// IPv4 with IP options (IHL=24) and odd TCP payload (7 bytes).
+	for _, payloadLen := range []int{0, 1, 7, 13, 1460} {
+		ihl := 24
+		pkt := make([]byte, ihl+20+payloadLen)
+		pkt[0] = 0x46 // IPv4, IHL=6 (24B)
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		pkt[8] = 64
+		pkt[9] = 6
+		oldSrc := [4]byte{192, 168, 10, 42}
+		oldDst := [4]byte{149, 154, 167, 51}
+		copy(pkt[12:16], oldSrc[:])
+		copy(pkt[16:20], oldDst[:])
+		pkt[20], pkt[21], pkt[22], pkt[23] = 1, 1, 2, 4 // NOP+MSS option
+		oldSP, oldDP := uint16(54321), uint16(443)
+		binary.BigEndian.PutUint16(pkt[ihl:], oldSP)
+		binary.BigEndian.PutUint16(pkt[ihl+2:], oldDP)
+		pkt[ihl+12] = 0x50
+		pkt[ihl+13] = tcpFlagACK
+		for i := ihl + 20; i < len(pkt); i++ {
+			pkt[i] = byte(i*17 ^ 0x5a)
+		}
+		initIPSum, initTCPSum := refIPv4Checksums(pkt, ihl)
+		binary.BigEndian.PutUint16(pkt[10:12], initIPSum)
+		binary.BigEndian.PutUint16(pkt[ihl+16:ihl+18], initTCPSum)
+
+		newSrc := [4]byte{127, 0, 0, 1}
+		newDst := [4]byte{127, 0, 0, 1}
+		newSP, newDP := uint16(20005), uint16(defaultPort)
+		copy(pkt[12:16], newSrc[:])
+		copy(pkt[16:20], newDst[:])
+		binary.BigEndian.PutUint16(pkt[ihl:], newSP)
+		binary.BigEndian.PutUint16(pkt[ihl+2:], newDP)
+		rfc1624UpdateNATv4(pkt, ihl, oldSrc, oldDst, newSrc, newDst, oldSP, oldDP, newSP, newDP)
+
+		wantIP, wantTCP := refIPv4Checksums(pkt, ihl)
+		gotIP := binary.BigEndian.Uint16(pkt[10:12])
+		gotTCP := binary.BigEndian.Uint16(pkt[ihl+16 : ihl+18])
+		if gotIP != wantIP || gotTCP != wantTCP {
+			t.Fatalf("IPv4 len=%d mismatch: got (%#04x,%#04x) want (%#04x,%#04x)", payloadLen, gotIP, gotTCP, wantIP, wantTCP)
+		}
+	}
+
+	// IPv6 with 8-byte Destination Options extension header and odd payload.
+	oldSrc6 := netip.MustParseAddr("2001:db8::42").As16()
+	oldDst6 := netip.MustParseAddr("2001:67c:4e8::1").As16()
+	tcpOff := 48
+	pkt6 := make([]byte, tcpOff+20+11)
+	pkt6[0] = 0x60
+	binary.BigEndian.PutUint16(pkt6[4:6], uint16(len(pkt6)-40))
+	pkt6[6] = 60 // Destination Options
+	pkt6[7] = 64
+	copy(pkt6[8:24], oldSrc6[:])
+	copy(pkt6[24:40], oldDst6[:])
+	pkt6[40] = 6 // next: TCP
+	pkt6[41] = 0 // 8 bytes
+	oldSP6, oldDP6 := uint16(49152), uint16(443)
+	binary.BigEndian.PutUint16(pkt6[tcpOff:], oldSP6)
+	binary.BigEndian.PutUint16(pkt6[tcpOff+2:], oldDP6)
+	pkt6[tcpOff+12] = 0x50
+	pkt6[tcpOff+13] = tcpFlagSYN
+	for i := tcpOff + 20; i < len(pkt6); i++ {
+		pkt6[i] = byte(i * 29)
+	}
+	initTCP6 := refIPv6TCPChecksum(pkt6, tcpOff)
+	binary.BigEndian.PutUint16(pkt6[tcpOff+16:tcpOff+18], initTCP6)
+
+	var addr wdAddr
+	addr[10] = 0x40 // TCPChecksum=1, Impostor=0
+	natTable.mu.Lock()
+	oldFlows, oldFlowsV6, oldPorts, oldFree, oldHead, oldNext := natTable.flows, natTable.flowsV6, natTable.ports, natTable.freePorts, natTable.freeHead, natTable.next
+	natTable.flows = map[natFlowKey]*natEntry{}
+	natTable.flowsV6 = map[natFlowKeyV6]*natEntry{}
+	natTable.ports = map[uint16]*natEntry{}
+	natTable.freePorts, natTable.freeHead, natTable.next = nil, 0, natPortFirst
+	natTable.mu.Unlock()
+	t.Cleanup(func() {
+		natTable.mu.Lock()
+		natTable.flows, natTable.flowsV6, natTable.ports, natTable.freePorts, natTable.freeHead, natTable.next = oldFlows, oldFlowsV6, oldPorts, oldFree, oldHead, oldNext
+		natTable.mu.Unlock()
+	})
+
+	if v := processOut6At(pkt6, &addr, time.Now().UnixNano()); v != v6Rewritten {
+		t.Fatalf("processOut6At verdict = %v, want v6Rewritten", v)
+	}
+	wantTCP6 := refIPv6TCPChecksum(pkt6, tcpOff)
+	gotTCP6 := binary.BigEndian.Uint16(pkt6[tcpOff+16 : tcpOff+18])
+	if gotTCP6 != wantTCP6 {
+		t.Fatalf("processOut6At RFC1624 checksum mismatch: got %#04x want %#04x", gotTCP6, wantTCP6)
+	}
+}
+
+func TestExtractBatchPackets(t *testing.T) {
+	v4 := make([]byte, 40)
+	v4[0] = 0x45
+	binary.BigEndian.PutUint16(v4[2:4], 40)
+	v6 := make([]byte, 64)
+	v6[0] = 0x60
+	binary.BigEndian.PutUint16(v6[4:6], 24)
+
+	var buf []byte
+	buf = append(buf, v4...)
+	buf = append(buf, v6...)
+	buf = append(buf, v4[:12]...) // truncated trailing fragment must be ignored safely
+
+	spans := extractBatchPackets(buf, 8, nil)
+	if len(spans) != 2 {
+		t.Fatalf("spans count = %d, want 2 (%+v)", len(spans), spans)
+	}
+	if spans[0] != (wdPktSpan{0, 40}) || spans[1] != (wdPktSpan{40, 104}) {
+		t.Fatalf("unexpected spans: %+v", spans)
+	}
+	if limited := extractBatchPackets(buf, 1, spans); len(limited) != 1 {
+		t.Fatalf("addrCount=1 cap violated: len=%d", len(limited))
+	}
+}
+
+func TestAllocNatEntry_FreePortsFIFORingAndSelfDialFastPath(t *testing.T) {
+	natTable.mu.Lock()
+	oldFirst, oldLast := natPortFirst, natPortLast
+	oldFlows, oldPorts, oldFree, oldHead, oldNext := natTable.flows, natTable.ports, natTable.freePorts, natTable.freeHead, natTable.next
+	natPortFirst, natPortLast = 20010, 20012
+	natTable.flows = map[natFlowKey]*natEntry{}
+	natTable.ports = map[uint16]*natEntry{}
+	natTable.freePorts, natTable.freeHead, natTable.next = nil, 0, 20010
+	natTable.mu.Unlock()
+	t.Cleanup(func() {
+		natTable.mu.Lock()
+		natPortFirst, natPortLast = oldFirst, oldLast
+		natTable.flows, natTable.ports, natTable.freePorts, natTable.freeHead, natTable.next = oldFlows, oldPorts, oldFree, oldHead, oldNext
+		natTable.mu.Unlock()
+	})
+
+	orig := netip.MustParseAddrPort("149.154.167.51:443")
+	client := netip.MustParseAddr("127.0.0.1")
+	now := time.Now()
+	// Fill all 3 ports via natTable.flows + natTable.ports, marking 20011 expired.
+	for idx, p := range []uint16{20010, 20011, 20012} {
+		e := &natEntry{orig: orig, clientAddr: client, clientPort: uint16(30000 + idx), natPort: p}
+		if p == 20011 {
+			e.lastSeen.Store(now.Add(-10 * time.Minute).UnixNano())
+		} else {
+			e.lastSeen.Store(now.UnixNano())
+		}
+		natTable.mu.Lock()
+		natTable.flows[natFlowKey{srcPort: uint16(30000 + idx)}] = e
+		natTable.ports[p] = e
+		natTable.mu.Unlock()
+	}
+	pruneFlows(now)
+	natTable.mu.Lock()
+	reused := allocNatEntry(orig, client, 39999)
+	natTable.mu.Unlock()
+	if reused == nil || reused.natPort != 20011 {
+		t.Fatalf("expected O(1) reuse of pruned FIFO port 20011, got %+v", reused)
+	}
+
+	// SelfDial fast-path atomic counter checks.
+	selfDialDelete(51111)
+	if selfDialActive.Load() != 0 && isSelfDialPortTarget(51111, orig) {
+		t.Fatal("expected unregistered self-dial port to return false")
+	}
+	selfDialRegisterTarget(51111, orig, time.Minute)
+	if selfDialActive.Load() == 0 || !isSelfDialPortTarget(51111, orig) {
+		t.Fatal("expected registered self-dial port to be detected")
+	}
+	selfDialDeleteTarget(51111, orig)
+	if isSelfDialPortTarget(51111, orig) {
+		t.Fatal("expected deleted self-dial target to return false")
+	}
+}
