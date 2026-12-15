@@ -853,73 +853,37 @@ func fluentCard(gtx layout.Context, bg, stroke color.NRGBA, radius int, content 
 	)
 }
 
-func renderAccentButton(gtx layout.Context, th *material.Theme, btn *widget.Clickable, text string) layout.Dimensions {
+func renderStyledButton(gtx layout.Context, th *material.Theme, btn *widget.Clickable, text string, bg, hoverBg, pressedBg, stroke, hoverStroke, fg color.NRGBA, weight font.Weight, padX int) layout.Dimensions {
 	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		bg := colAccent
-		fg := colOnAccent
 		if btn.Hovered() {
-			bg = colAccentLight
+			bg = hoverBg
+			stroke = hoverStroke
 		}
 		if btn.Pressed() {
-			bg = colAccentDark
+			bg = pressedBg
 		}
-		return fluentCard(gtx, bg, color.NRGBA{}, 6, func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return fluentCard(gtx, bg, stroke, 6, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(padX), Right: unit.Dp(padX)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				lbl := material.Body2(th, text)
 				lbl.Color = fg
-				lbl.Font.Weight = font.SemiBold
+				lbl.Font.Weight = weight
 				lbl.Font.Typeface = fontSegoe
 				return lbl.Layout(gtx)
 			})
 		})
 	})
+}
+
+func renderAccentButton(gtx layout.Context, th *material.Theme, btn *widget.Clickable, text string) layout.Dimensions {
+	return renderStyledButton(gtx, th, btn, text, colAccent, colAccentLight, colAccentDark, color.NRGBA{}, color.NRGBA{}, colOnAccent, font.SemiBold, 18)
 }
 
 func renderStandardButton(gtx layout.Context, th *material.Theme, btn *widget.Clickable, text string) layout.Dimensions {
-	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		bg := colControlBg
-		stroke := colControlStroke
-		fg := colTextPrimary
-		if btn.Hovered() {
-			bg = colControlBgHover
-		}
-		if btn.Pressed() {
-			bg = colControlBgPressed
-		}
-		return fluentCard(gtx, bg, stroke, 6, func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Body2(th, text)
-				lbl.Color = fg
-				lbl.Font.Weight = font.Medium
-				lbl.Font.Typeface = fontSegoe
-				return lbl.Layout(gtx)
-			})
-		})
-	})
+	return renderStyledButton(gtx, th, btn, text, colControlBg, colControlBgHover, colControlBgPressed, colControlStroke, colControlStroke, colTextPrimary, font.Medium, 16)
 }
 
 func renderDangerButton(gtx layout.Context, th *material.Theme, btn *widget.Clickable, text string) layout.Dimensions {
-	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		bg := colErrorContainer
-		stroke := colErrorStroke
-		fg := colTextPrimary
-		if btn.Hovered() {
-			bg = color.NRGBA{R: 0x66, G: 0x2A, B: 0x32, A: 0xFF}
-			stroke = color.NRGBA{R: 0x93, G: 0x35, B: 0x41, A: 0xFF}
-		}
-		if btn.Pressed() {
-			bg = color.NRGBA{R: 0x44, G: 0x1B, B: 0x20, A: 0xFF}
-		}
-		return fluentCard(gtx, bg, stroke, 6, func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Body2(th, text)
-				lbl.Color = fg
-				lbl.Font.Weight = font.SemiBold
-				lbl.Font.Typeface = fontSegoe
-				return lbl.Layout(gtx)
-			})
-		})
-	})
+	return renderStyledButton(gtx, th, btn, text, colErrorContainer, color.NRGBA{R: 0x66, G: 0x2A, B: 0x32, A: 0xFF}, color.NRGBA{R: 0x44, G: 0x1B, B: 0x20, A: 0xFF}, colErrorStroke, color.NRGBA{R: 0x93, G: 0x35, B: 0x41, A: 0xFF}, colTextPrimary, font.SemiBold, 16)
 }
 
 func renderPageHeader(gtx layout.Context, th *material.Theme, title, subtitle string, rightWidget layout.Widget) layout.Dimensions {

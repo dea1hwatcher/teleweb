@@ -1113,9 +1113,7 @@ func TestMTProtoCTRSeekParity(t *testing.T) {
 					return
 				}
 				received = append(received, append([]byte(nil), data...))
-				if ptr != nil {
-					largeFrameBufPool.Put(ptr)
-				}
+				releaseFrame(ptr)
 			}
 		}()
 

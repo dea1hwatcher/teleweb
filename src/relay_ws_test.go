@@ -2414,3 +2414,87 @@ func TestPipeWSTunnel_LogsRedeployHintOnWorker1003(t *testing.T) {
 		t.Fatalf("expected worker 1003 log to contain redeploy hint, got:\n%s", string(logBytes))
 	}
 }
+
+func TestProbeWSRouteMTProto_ResetsCachedWriteDeadline(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	ws := &wsConn{conn: c1, r: bufio.NewReader(c1), host: "kws2.probe-dl.invalid"}
+	peerErr := make(chan error, 1)
+	go func() {
+		srv := &wsConn{conn: c2, r: bufio.NewReader(c2), host: "srv"}
+		for i := 0; i < 2; i++ {
+			_, _, ptr, err := srv.readFrame()
+			releaseFrame(ptr)
+			if err != nil {
+				peerErr <- err
+				return
+			}
+		}
+		// Close after consuming the two outbound probe frames so probeWSRouteMTProto exits cleanly via EOF.
+		_ = c2.Close()
+		peerErr <- nil
+	}()
+
+	err := probeWSRouteMTProto(ws, 2, time.Second)
+	if err == nil {
+		t.Fatal("expected probeWSRouteMTProto to fail on closed peer after handshake frames")
+	}
+	if perr := <-peerErr; perr != nil {
+		t.Fatalf("mock peer failed reading probe frames: %v", perr)
+	}
+	if !ws.writeDeadline.IsZero() || ws.lastWriteTimeout != 0 {
+		t.Fatalf("probeWSRouteMTProto left stale cached write deadline: writeDeadline=%v lastWriteTimeout=%v", ws.writeDeadline, ws.lastWriteTimeout)
+	}
+}
+
+func TestPipeTCPToWSCountWithInit_ReleasesRawPoolOnFeedError(t *testing.T) {
+	clientA, clientB := net.Pipe()
+	wsA, wsB := net.Pipe()
+	defer clientA.Close()
+	defer clientB.Close()
+	defer wsA.Close()
+	_ = wsB.Close() // Force framer.feed's ws.writeFrame to fail as soon as the >4 KiB packet completes.
+
+	init := makeObfuscatedInit(t, 2, 0xEEEEEEEE)
+	block, err := aes.NewCipher(init[8:40])
+	if err != nil {
+		t.Fatal(err)
+	}
+	encStream := cipher.NewCTR(block, init[40:56])
+	encStream.XORKeyStream(make([]byte, 64), make([]byte, 64))
+
+	const payloadLen = 5000 // > mtprotoFramerInitCap (4096) so appendRaw borrows from largeFrameBufPool.
+	rawPkt := make([]byte, 4+payloadLen)
+	binary.LittleEndian.PutUint32(rawPkt[:4], payloadLen)
+	encStream.XORKeyStream(rawPkt, rawPkt)
+
+	framer, err := newMTProtoPacketFramerWithRaw(init, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := &wsConn{conn: wsA, r: bufio.NewReader(wsA), host: "kws2.feed-leak.invalid"}
+
+	// Feed 4500 bytes (incomplete packet > mtprotoFramerInitCap) so rawPoolPtr is leased from largeFrameBufPool.
+	const splitAt = 4500
+	if ferr := framer.feed(rawPkt[:splitAt], ws); ferr != nil {
+		t.Fatalf("unexpected feed error on partial chunk: %v", ferr)
+	}
+	if framer.rawPoolPtr == nil {
+		t.Fatal("precondition failed: expected framer.rawPoolPtr != nil after feeding >4 KiB partial packet")
+	}
+
+	go func() {
+		_, _ = clientB.Write(rawPkt[splitAt:])
+	}()
+
+	err = pipeTCPToWSCountWithFramer(clientA, ws, framer, nil, nil)
+	if err == nil {
+		t.Fatal("expected pipeTCPToWSCountWithFramer to fail when downstream WS is closed")
+	}
+	if framer.rawPoolPtr != nil {
+		framer.releaseRawPoolLocked()
+		t.Fatal("expected defer releaseRawPoolLocked to release framer.rawPoolPtr on framer.feed error")
+	}
+}
