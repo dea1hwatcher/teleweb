@@ -1,14 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net"
-	"net/http"
-	_ "net/http/pprof"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -84,6 +83,12 @@ var (
 	frameBufPool = sync.Pool{
 		New: func() any {
 			b := make([]byte, 64*1024+14)
+			return &b
+		},
+	}
+	largeFrameBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 512*1024+14)
 			return &b
 		},
 	}
@@ -201,6 +206,8 @@ type apiRequest struct {
 	ZoneSNI        *bool   `json:"zoneSni,omitempty"`
 	TLSEvasion     *string `json:"tlsEvasion,omitempty"`
 	StealthMode    *string `json:"stealthMode,omitempty"`
+	OmitApps       *bool   `json:"omitApps,omitempty"`
+	OmitLog        *bool   `json:"omitLog,omitempty"`
 }
 
 func envOr(k, d string) string {
@@ -332,34 +339,38 @@ func fillGCStats(s *Status) {
 // a CLI process reports on a running daemon. A new status field is added
 // here exactly once.
 func buildStatus(apps []App) Status {
-	return buildStatusBase(apps, true)
+	return buildStatusBase(apps, true, true)
 }
 
-func buildStatusBase(apps []App, includeLog bool) Status {
+func buildStatusBase(apps []App, includeLog, includeStealth bool) Status {
 	logTail := ""
 	if includeLog {
 		logTail = tailLog(60)
 	}
+	var stealth *StealthStatus
+	if includeStealth {
+		stealth = detectStealthStatus()
+	}
 	s := Status{
-		Enabled:        readEnabled(),
+		Enabled:        enabledCached(),
 		Port:           defaultPort,
 		Apps:           apps,
 		Log:            logTail,
-		CFPriority:     readCFPriority(),
-		CFBalance:      readCFBalance(),
-		CustomCFDomain: readCustomCFDomain(),
-		CustomCFWorker: readCustomCFWorker(),
-		DCOverrides:    readDCOverridesRaw(),
-		PoolSize:       readPoolSize(),
-		DoHEnabled:     readDoHEnabled(),
-		ForceTestDC:    readForceTestDC(),
-		H2MediaEnabled: readH2MediaEnabled(),
-		DC203DirectTCP: readDC203DirectTCP(),
-		ZoneSNI:        readZoneSNI(),
-		TLSEvasion:     readTLSEvasionMode(),
+		CFPriority:     cfPriorityCached(),
+		CFBalance:      cfBalanceCached(),
+		CustomCFDomain: customCFDomainCached(),
+		CustomCFWorker: customCFWorkerCached(),
+		DCOverrides:    dcOverridesRawCached(),
+		PoolSize:       poolSizeCached(),
+		DoHEnabled:     doHEnabledCached(),
+		ForceTestDC:    forceTestDCCached(),
+		H2MediaEnabled: h2MediaEnabledCached(),
+		DC203DirectTCP: dc203DirectTCPCached(),
+		ZoneSNI:        zoneSNICached(),
+		TLSEvasion:     tlsEvasionModeCached(),
 		Redirector:     localRedirectorHealthy(),
 		IsAndroid:      isAndroidRuntime(),
-		Stealth:        detectStealthStatus(),
+		Stealth:        stealth,
 		LastCFPoP: func() string {
 			if p := lastCFPoP.Load(); p != nil {
 				return *p
@@ -406,7 +417,7 @@ func liveMetrics(s *Status) {
 // live counters, without the app list and the log tail, which status() rebuilds
 // from apps.json and the log file for the API answer.
 func statusMetrics() Status {
-	s := buildStatusBase(nil, false)
+	s := buildStatusBase(nil, false, true)
 	liveMetrics(&s)
 	return s
 }
@@ -419,18 +430,38 @@ func currentStatus() Status {
 }
 
 func status() Status {
+	return statusWithOptions(false, false)
+}
+
+func statusWithOptions(omitApps, omitLog bool) Status {
 	if b, e := os.ReadFile(path("tgws.pid")); e == nil {
 		pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
 		if pid == os.Getpid() {
-			return currentStatus()
+			var apps []App
+			if !omitApps {
+				apps, _ = installedApps()
+			}
+			s := buildStatusBase(apps, !omitLog, true)
+			liveMetrics(&s)
+			return s
 		}
 	}
-	apps, _ := installedApps()
+	var apps []App
+	if !omitApps {
+		apps, _ = installedAppsReadOnly()
+	}
 	running := pidAlive()
 	if b, e := os.ReadFile(path("status.json")); e == nil {
 		var file Status
 		if json.Unmarshal(b, &file) == nil {
-			s := buildStatus(apps)
+			// Reuse daemon's cached Stealth environment probe when fresh so
+			// frequent CLI `tgws api status` polls avoid spawning ksu_susfs/ksud.
+			s := buildStatusBase(apps, !omitLog, file.Stealth == nil || !running)
+			if s.Stealth == nil && file.Stealth != nil {
+				copied := *file.Stealth
+				applyStealthOverrideToStatus(&copied)
+				s.Stealth = &copied
+			}
 			s.Running = running
 			// Live metrics come from the daemon's persisted snapshot: this
 			// process may be a CLI invocation whose own counters are empty.
@@ -470,7 +501,7 @@ func status() Status {
 			return s
 		}
 	}
-	s := buildStatus(apps)
+	s := buildStatusBase(apps, !omitLog, true)
 	s.Running = running
 	if !running {
 		s.Redirector = false
@@ -485,13 +516,59 @@ func writeStatus() {
 	if err != nil {
 		return
 	}
-	_ = writeFileAtomic(path("status.json"), b, 0600)
+	_ = writeFileAtomicNoSync(path("status.json"), b, 0600)
+}
+
+var (
+	statusWriteMu      sync.Mutex
+	lastStatusPath     string
+	lastStatusSnapshot []byte
+	lastStatusWriteAt  time.Time
+)
+
+func writeStatusPeriodic(now time.Time) {
+	s := statusMetrics()
+	// Compare stable metrics excluding Uptime so completely idle ticks reuse
+	// the existing file and merely bump mtime for daemonHealthy().
+	uptime := s.Uptime
+	s.Uptime = 0
+	fingerprint, err := json.Marshal(s)
+	if err != nil {
+		return
+	}
+	dst := path("status.json")
+	statusWriteMu.Lock()
+	sameTarget := lastStatusPath == dst
+	unchanged := sameTarget && bytes.Equal(fingerprint, lastStatusSnapshot)
+	stale := now.Sub(lastStatusWriteAt) >= 10*time.Second
+	if unchanged && !stale && lastStatusSnapshot != nil {
+		statusWriteMu.Unlock()
+		if err := os.Chtimes(dst, now, now); err == nil {
+			return
+		}
+		// File missing/unwritable -> fall through to rewrite
+		statusWriteMu.Lock()
+	}
+	s.Uptime = uptime
+	b, err := json.Marshal(s)
+	if err != nil {
+		statusWriteMu.Unlock()
+		return
+	}
+	if err := writeFileAtomicNoSync(dst, b, 0600); err == nil {
+		lastStatusPath = dst
+		lastStatusSnapshot = fingerprint
+		lastStatusWriteAt = now
+	}
+	statusWriteMu.Unlock()
 }
 
 func executeAPICommand(q apiRequest) (any, error) {
 	switch q.Cmd {
 	case "status":
-		return status(), nil
+		omitApps := q.OmitApps != nil && *q.OmitApps
+		omitLog := q.OmitLog != nil && *q.OmitLog
+		return statusWithOptions(omitApps, omitLog), nil
 	case "resume":
 		if !readEnabled() {
 			return status(), nil
@@ -772,32 +849,13 @@ func loopbackPprofAddr(raw string) string {
 	return net.JoinHostPort(ip.String(), port)
 }
 
-// maybeStartPprof serves net/http/pprof on TELEWEB_PPROF, e.g.
-// TELEWEB_PPROF=127.0.0.1:6060. Off unless the variable is set; used to tell a
-// GC spiral from a dial storm on the device without rebuilding.
-func maybeStartPprof() {
-	addr := loopbackPprofAddr(os.Getenv("TELEWEB_PPROF"))
-	if addr == "" {
-		if raw := os.Getenv("TELEWEB_PPROF"); raw != "" {
-			logf("pprof: TELEWEB_PPROF=%q ignored: profiling only binds a loopback address", raw)
-		}
-		return
+func shouldReleaseIdleHeap(minReleasable uint64) bool {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if ms.HeapIdle <= ms.HeapReleased {
+		return false
 	}
-	go func() {
-		logf("pprof: listening on %s", addr)
-		// Explicit timeouts: a stalled loopback client must not hold a
-		// handler goroutine forever.
-		srv := &http.Server{
-			Addr:              addr,
-			ReadHeaderTimeout: 5 * time.Second,
-			ReadTimeout:       30 * time.Second,
-			WriteTimeout:      120 * time.Second,
-			IdleTimeout:       120 * time.Second,
-		}
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logf("pprof: server exited: %v", err)
-		}
-	}()
+	return ms.HeapIdle-ms.HeapReleased >= minReleasable
 }
 
 func initMemoryTuning() {
@@ -859,7 +917,7 @@ func main() {
 				if e := startRuntimeUnlocked(4*time.Second, 5); e != nil {
 					return e
 				}
-				updateModuleDescription(currentStatusDesc())
+				updateActiveModuleDescription()
 				fmt.Println("TeleWEB transport started")
 				return nil
 			}); e != nil {
@@ -884,7 +942,7 @@ func main() {
 				updateModuleDescription("status: failed ⚠️")
 				os.Exit(1)
 			}
-			updateModuleDescription(currentStatusDesc())
+			updateActiveModuleDescription()
 			return
 		case "serve":
 			serve()
@@ -1092,7 +1150,7 @@ func serveOnPort(port int) {
 					logf("redirector: local redirector stopped unexpectedly; attempting restart")
 					_ = startRedirector()
 				}
-				writeStatus()
+				writeStatusPeriodic(time.Now())
 			}
 		}
 	}()
@@ -1104,14 +1162,17 @@ func serveOnPort(port int) {
 			case <-workerCtx.Done():
 				return
 			case <-t.C:
-				// When there are no active flows, return unused heap pages to OS.
-				// This prevents RSS from lingering at peak watermarks on legacy Android kernels.
-				if atomic.LoadInt64(&active) == 0 {
+				// When there are no active flows, return unused heap pages to OS only
+				// when releasable idle heap exceeds 8 MiB to avoid forced 60s STW GCs.
+				if atomic.LoadInt64(&active) == 0 && shouldReleaseIdleHeap(8<<20) {
 					debug.FreeOSMemory()
 				}
 			}
 		}
 	}()
+	if isAndroidRuntime() {
+		go serveWatchdogLoop(workerCtx)
+	}
 	for {
 		c, e := ln.Accept()
 		if e != nil {

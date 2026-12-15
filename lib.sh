@@ -187,14 +187,19 @@ apply_susfs_hiding() {
 
   [ -n "$susfs_bin" ] || return 0
 
-  # Register paths in SuSFS kernel driver to conceal them from non-root applications
+  # Register paths in SuSFS kernel driver without duplicate entries when MODDIR matches
+  local seen_paths=""
+  local p
   for p in "$TELEWEB_DIR" "$mod_path" /data/adb/modules/teleweb /data/adb/modules_update/teleweb; do
-    if [ -e "$p" ]; then
-      "$susfs_bin" add_sus_path "$p" >/dev/null 2>&1 || true
-      "$susfs_bin" add_sus_mount "$p" >/dev/null 2>&1 || true
-      "$susfs_bin" add_try_umount "$p" 1 >/dev/null 2>&1 || true
-      "$susfs_bin" add_sus_kstat "$p" >/dev/null 2>&1 || true
-    fi
+    [ -e "$p" ] || continue
+    case "$seen_paths" in
+      *"|$p|"*) continue ;;
+    esac
+    seen_paths="${seen_paths}|${p}|"
+    "$susfs_bin" add_sus_path "$p" >/dev/null 2>&1 || true
+    "$susfs_bin" add_sus_mount "$p" >/dev/null 2>&1 || true
+    "$susfs_bin" add_try_umount "$p" 1 >/dev/null 2>&1 || true
+    "$susfs_bin" add_sus_kstat "$p" >/dev/null 2>&1 || true
   done
 }
 
@@ -251,7 +256,24 @@ notify_user() {
   fi
 }
 
-# Wait for system boot completion and Package Manager availability
+# Early boot readiness: only requires /data packages.list or iptables/netd instead of full UI boot.
+wait_for_network_ready() {
+  local count=0
+  local ipt_bin=""
+  for b in /system/bin/iptables /system/xbin/iptables /vendor/bin/iptables; do
+    [ -x "$b" ] && ipt_bin="$b" && break
+  done
+  [ -z "$ipt_bin" ] && command -v iptables >/dev/null 2>&1 && ipt_bin="iptables"
+  while [ "$count" -lt 20 ]; do
+    if [ -f /data/system/packages.list ] || { [ -n "$ipt_bin" ] && "$ipt_bin" -t nat -S OUTPUT >/dev/null 2>&1; }; then
+      break
+    fi
+    sleep 1
+    count=$((count + 1))
+  done
+}
+
+# Full Android system boot wait (for pm/cmd notification & telephony RAT actions)
 wait_for_boot() {
   local count=0
   while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$count" -lt 45 ]; do
@@ -326,7 +348,16 @@ check_latency() {
 # Android 13+ BPF tether offload detachment
 # Strips schedcls_tether_* from ingress queues so forwarded hotspot traffic
 # is evaluated by iptables PREROUTING/FORWARD rather than bypassed by BPF.
+# Optional mode="tc_only" skips the expensive ART `settings` IPC on periodic ticks.
 bpf_tether_offload_detach() {
+  local mode="${1:-boot}"
+  if [ "$mode" != "tc_only" ]; then
+    if [ "$(settings get global tether_offload_disabled 2>/dev/null)" != "1" ]; then
+      settings put global tether_offload_disabled 1 2>/dev/null
+      device_config put tethering override_bpf_offload false 2>/dev/null
+    fi
+  fi
+
   local tc_bin="" tc_busybox=0
   for b in /system/bin/tc /system/xbin/tc /data/adb/ap/bin/tc /data/adb/ksu/bin/tc; do
     if [ -x "$b" ]; then
@@ -339,11 +370,6 @@ bpf_tether_offload_detach() {
   elif [ -z "$tc_bin" ] && [ -x /data/adb/magisk/busybox ] && /data/adb/magisk/busybox tc --help >/dev/null 2>&1; then
     tc_bin="/data/adb/magisk/busybox"
     tc_busybox=1
-  fi
-
-  if [ "$(settings get global tether_offload_disabled 2>/dev/null)" != "1" ]; then
-    settings put global tether_offload_disabled 1 2>/dev/null
-    device_config put tethering override_bpf_offload false 2>/dev/null
   fi
 
   [ -n "$tc_bin" ] || return 0
@@ -382,47 +408,59 @@ bpf_tether_offload_detach() {
   done
 }
 
+write_sysctl_proc() {
+  local p="/proc/sys/$1"
+  local val="$2"
+  if [ -w "$p" ]; then
+    printf '%s\n' "$val" > "$p" 2>/dev/null && return 0
+  fi
+  return 1
+}
+
 # System network tweaks for low-latency Telegram MTProto and hotspot routing
 apply_network_tweaks() {
   # Allow REDIRECT to localhost from incoming tether interfaces
-  sysctl -w net.ipv4.conf.all.route_localnet=1 2>/dev/null || true
-  sysctl -w net.ipv4.conf.default.route_localnet=1 2>/dev/null || true
+  write_sysctl_proc net/ipv4/conf/all/route_localnet 1 || true
+  write_sysctl_proc net/ipv4/conf/default/route_localnet 1 || true
 
   # Loopback routing & local delivery: accept local packets and loose rp_filter
-  sysctl -w net.ipv4.conf.lo.rp_filter=2 2>/dev/null || true
-  sysctl -w net.ipv4.conf.lo.accept_local=1 2>/dev/null || true
+  write_sysctl_proc net/ipv4/conf/lo/rp_filter 2 || true
+  write_sysctl_proc net/ipv4/conf/lo/accept_local 1 || true
 
   # Disable TCP autocorking to prevent 20-40ms latency spikes for MTProto message packets
-  sysctl -w net.ipv4.tcp_autocorking=0 2>/dev/null || true
+  write_sysctl_proc net/ipv4/tcp_autocorking 0 || true
 
   # Enable PLPMTUD (RFC 4821) to prevent PMTU blackholes on cellular networks and hotspots
-  sysctl -w net.ipv4.tcp_mtu_probing=1 2>/dev/null || true
+  write_sysctl_proc net/ipv4/tcp_mtu_probing 1 || true
 
   # Prevent cwnd collapse to 1 MSS during chat idle periods (eliminates 50-200ms latency spike)
-  sysctl -w net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null || true
+  write_sysctl_proc net/ipv4/tcp_slow_start_after_idle 0 || true
 
   # Socket queue & buffer scaling for media bursts
-  sysctl -w net.core.somaxconn=4096 2>/dev/null || true
-  sysctl -w net.ipv4.tcp_max_syn_backlog=4096 2>/dev/null || true
-  sysctl -w net.core.netdev_max_backlog=4096 2>/dev/null || true
-  sysctl -w net.core.rmem_default=262144 2>/dev/null || true
-  sysctl -w net.core.wmem_default=262144 2>/dev/null || true
-  sysctl -w net.core.rmem_max=4194304 2>/dev/null || true
-  sysctl -w net.core.wmem_max=4194304 2>/dev/null || true
-  sysctl -w net.core.optmem_max=65536 2>/dev/null || true
-  sysctl -w net.ipv4.ip_local_port_range="10240 65535" 2>/dev/null || true
-  sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=0 2>/dev/null || true
+  write_sysctl_proc net/core/somaxconn 4096 || true
+  write_sysctl_proc net/ipv4/tcp_max_syn_backlog 4096 || true
+  write_sysctl_proc net/core/netdev_max_backlog 4096 || true
+  write_sysctl_proc net/core/rmem_default 262144 || true
+  write_sysctl_proc net/core/wmem_default 262144 || true
+  write_sysctl_proc net/core/rmem_max 4194304 || true
+  write_sysctl_proc net/core/wmem_max 4194304 || true
+  write_sysctl_proc net/core/optmem_max 65536 || true
+  write_sysctl_proc net/ipv4/ip_local_port_range "10240 65535" || true
+  write_sysctl_proc net/netfilter/nf_conntrack_tcp_be_liberal 0 || true
 
   # Smart queue discipline selection: prefer fq_codel, fallback to fq or codel
   for q in fq_codel fq codel; do
-    if sysctl -w net.core.default_qdisc="$q" >/dev/null 2>&1; then
+    if write_sysctl_proc net/core/default_qdisc "$q"; then
       break
     fi
   done
 
   # Congestion control selection: prefer bbr if available in kernel
-  if grep -q "bbr" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-    sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true
+  local cc_avail=""
+  if read -r cc_avail < /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+    case " $cc_avail " in
+      *" bbr "*) write_sysctl_proc net/ipv4/tcp_congestion_control bbr || true ;;
+    esac
   fi
 }
 
@@ -448,7 +486,7 @@ targeted_conntrack_flush() {
 # Log size limiter to protect device flash storage from excessive wear
 rotate_log_file() {
   local f="$1"
-  [ -f "$f" ] || return 0
+  [ -s "$f" ] || return 0
   local sz
   sz="$(wc -c < "$f" 2>/dev/null || echo 0)"
   # 512 KB = 524288 bytes

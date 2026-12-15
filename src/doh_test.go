@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -823,4 +824,66 @@ func buildTestWireAnswer(t *testing.T, host string, ip [4]byte, _ *dnsmessage.Bu
 		t.Fatal(err)
 	}
 	return wire
+}
+
+func TestResolveDoHRace_SingleflightDeduplicatesConcurrentRequests(t *testing.T) {
+	oldBase := getBaseDir()
+	setBaseDir(t.TempDir())
+	invalidateCfgFileCache("doh_enabled")
+	oldEndpoints := getDoHEndpoints()
+	t.Cleanup(func() {
+		setDoHEndpoints(oldEndpoints)
+		dohCache.Delete("sf-dedup.test.invalid")
+		resetDoHOutage()
+		invalidateCfgFileCache("doh_enabled")
+		setBaseDir(oldBase)
+	})
+	_ = writeDoHEnabled(true)
+	resetDoHOutage()
+	dohCache.Delete("sf-dedup.test.invalid")
+
+	var hits atomic.Int32
+	gate := make(chan struct{})
+	started := make(chan struct{}, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		started <- struct{}{}
+		<-gate
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildTestWireAnswer(t, "sf-dedup.test.invalid", [4]byte{104, 21, 55, 66}, nil))
+	}))
+	defer srv.Close()
+	setDoHEndpoints([]string{srv.URL})
+
+	const callers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			ips, err := resolveDoHRace(ctx, "sf-dedup.test.invalid")
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(ips) != 1 || ips[0].String() != "104.21.55.66" {
+				errs <- fmt.Errorf("unexpected ips %v", ips)
+			}
+		}()
+	}
+
+	<-started
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent caller error: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 1 singleflight upstream DoH request across %d callers, got %d", callers, got)
+	}
 }

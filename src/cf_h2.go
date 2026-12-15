@@ -27,6 +27,7 @@ var (
 	h2ClientsMu            sync.RWMutex
 	h2Clients              = make(map[string]*http.Client)
 	h2LastUsed             = make(map[string]time.Time)
+	h2LastUsedAtomic       sync.Map // host -> *atomic.Int64 (UnixNano) for RLock reads
 	h2FailsMu              sync.RWMutex
 	h2Fails                = make(map[string]time.Time)
 	h2SuccessMu            sync.RWMutex
@@ -40,23 +41,49 @@ var (
 func readH2MediaEnabled() bool         { return readFlag("h2_media_enabled", false) }
 func writeH2MediaEnabled(v bool) error { return writeFlag("h2_media_enabled", v) }
 
+func touchH2LastUsedAtomic(host string, nowNano int64) {
+	if v, ok := h2LastUsedAtomic.Load(host); ok {
+		v.(*atomic.Int64).Store(nowNano)
+		return
+	}
+	a := &atomic.Int64{}
+	a.Store(nowNano)
+	actual, _ := h2LastUsedAtomic.LoadOrStore(host, a)
+	actual.(*atomic.Int64).Store(nowNano)
+}
+
 func getH2Client(host string) *http.Client {
+	h2ClientsMu.RLock()
+	c, ok := h2Clients[host]
+	h2ClientsMu.RUnlock()
+	if ok && c != nil {
+		touchH2LastUsedAtomic(host, time.Now().UnixNano())
+		return c
+	}
+
 	h2ClientsMu.Lock()
 	defer h2ClientsMu.Unlock()
 	if c, ok := h2Clients[host]; ok {
-		h2LastUsed[host] = time.Now()
+		now := time.Now()
+		h2LastUsed[host] = now
+		touchH2LastUsedAtomic(host, now.UnixNano())
 		return c
 	}
 
 	// Bound cache to 8 hosts to avoid socket/memory leaks (deterministic LRU)
 	if len(h2Clients) >= 8 {
 		var oldestHost string
-		var oldestTime time.Time
+		var oldestNano int64
 		for h := range h2Clients {
-			t := h2LastUsed[h]
-			if oldestHost == "" || t.Before(oldestTime) {
+			tNano := h2LastUsed[h].UnixNano()
+			if v, exists := h2LastUsedAtomic.Load(h); exists {
+				if atomicNano := v.(*atomic.Int64).Load(); atomicNano > tNano {
+					tNano = atomicNano
+				}
+			}
+			if oldestHost == "" || tNano < oldestNano {
 				oldestHost = h
-				oldestTime = t
+				oldestNano = tNano
 			}
 		}
 		if oldestHost != "" {
@@ -65,6 +92,7 @@ func getH2Client(host string) *http.Client {
 			}
 			delete(h2Clients, oldestHost)
 			delete(h2LastUsed, oldestHost)
+			h2LastUsedAtomic.Delete(oldestHost)
 		}
 	}
 
@@ -89,12 +117,14 @@ func getH2Client(host string) *http.Client {
 		DisableKeepAlives:   false,
 	}
 
-	c := &http.Client{
+	c = &http.Client{
 		Transport: tr,
 		Timeout:   65 * time.Second,
 	}
+	now := time.Now()
 	h2Clients[host] = c
-	h2LastUsed[host] = time.Now()
+	h2LastUsed[host] = now
+	touchH2LastUsedAtomic(host, now.UnixNano())
 	return c
 }
 
@@ -253,6 +283,52 @@ func resetH2IdleConnections() {
 	}
 }
 
+func encodeAndEncryptH2Reply(body []byte, proto uint32, enc cipher.Stream) (out []byte, pooledPtr *[]byte, pool *sync.Pool) {
+	if len(body) == 0 {
+		return nil, nil, nil
+	}
+	hdrLen := 0
+	words := len(body) / 4
+	switch proto {
+	case 0xEFEFEFEF:
+		if words < 0x7f {
+			hdrLen = 1
+		} else {
+			hdrLen = 4
+		}
+	case 0xEEEEEEEE, 0xDDDDDDDD:
+		hdrLen = 4
+	}
+	totalLen := hdrLen + len(body)
+	if totalLen <= 64*1024+14 {
+		pooledPtr = frameBufPool.Get().(*[]byte)
+		pool = &frameBufPool
+		out = (*pooledPtr)[:totalLen]
+	} else if totalLen <= 512*1024+14 {
+		pooledPtr = largeFrameBufPool.Get().(*[]byte)
+		pool = &largeFrameBufPool
+		out = (*pooledPtr)[:totalLen]
+	} else {
+		out = make([]byte, totalLen)
+	}
+	switch proto {
+	case 0xEFEFEFEF:
+		if words < 0x7f {
+			out[0] = byte(words)
+		} else {
+			out[0] = 0x7f
+			out[1] = byte(words)
+			out[2] = byte(words >> 8)
+			out[3] = byte(words >> 16)
+		}
+	case 0xEEEEEEEE, 0xDDDDDDDD:
+		binary.LittleEndian.PutUint32(out[:4], uint32(len(body)))
+	}
+	copy(out[hdrLen:], body)
+	enc.XORKeyStream(out, out)
+	return out, pooledPtr, pool
+}
+
 func encodeH2Reply(body []byte, proto uint32) []byte {
 	if len(body) == 0 {
 		return nil
@@ -369,15 +445,19 @@ const (
 	h2MaxBufferedBytes   = 4 << 20
 )
 
+const h2ReplyRingCap = 64
+
 type h2ReplySequencer struct {
 	next          uint64
-	buffered      map[uint64][]byte
+	slots         [h2ReplyRingCap][]byte
+	present       [h2ReplyRingCap]bool
+	bufferedCount int
 	bufferedBytes int
 	write         func(body []byte) error
 }
 
 func newH2ReplySequencer(write func(body []byte) error) *h2ReplySequencer {
-	return &h2ReplySequencer{buffered: make(map[uint64][]byte), write: write}
+	return &h2ReplySequencer{write: write}
 }
 
 func markH2HostFail(host string) {
@@ -410,21 +490,28 @@ func (s *h2ReplySequencer) push(seq uint64, body []byte) error {
 			}
 		}
 	} else {
-		if _, exists := s.buffered[seq]; exists {
+		gap := seq - s.next
+		if gap >= h2ReplyRingCap || s.bufferedCount >= h2MaxBufferedReplies || s.bufferedBytes+len(body) > h2MaxBufferedBytes {
+			return fmt.Errorf("H2 reply reorder window exhausted (%d replies, %d bytes): seq=%d", s.bufferedCount, s.bufferedBytes, seq)
+		}
+		idx := seq & (h2ReplyRingCap - 1)
+		if s.present[idx] {
 			return fmt.Errorf("H2 reply seq %d delivered twice", seq)
 		}
-		if len(s.buffered) >= h2MaxBufferedReplies || s.bufferedBytes+len(body) > h2MaxBufferedBytes {
-			return fmt.Errorf("H2 reply reorder window exhausted (%d replies, %d bytes): seq=%d", len(s.buffered), s.bufferedBytes, seq)
-		}
-		s.buffered[seq] = body
+		s.present[idx] = true
+		s.slots[idx] = body
+		s.bufferedCount++
 		s.bufferedBytes += len(body)
 	}
 	for {
-		data, ok := s.buffered[s.next]
-		if !ok {
+		idx := s.next & (h2ReplyRingCap - 1)
+		if !s.present[idx] {
 			return nil
 		}
-		delete(s.buffered, s.next)
+		data := s.slots[idx]
+		s.slots[idx] = nil
+		s.present[idx] = false
+		s.bufferedCount--
 		s.bufferedBytes -= len(data)
 		s.next++
 		if data == nil {
@@ -474,7 +561,22 @@ func h2PostPacket(ctx context.Context, client *http.Client, apiURL, host string,
 		return nil
 	}
 
-	respData, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxWSFrame)+1))
+	var respData []byte
+	if resp.ContentLength > 0 && resp.ContentLength <= int64(maxWSFrame) {
+		respData = make([]byte, int(resp.ContentLength))
+		if _, err := io.ReadFull(resp.Body, respData); err != nil {
+			return nil
+		}
+		if len(respData)%4 != 0 {
+			markH2HostFail(host)
+			return nil
+		}
+		return respData
+	}
+	if resp.ContentLength > int64(maxWSFrame) {
+		return nil
+	}
+	respData, err = io.ReadAll(io.LimitReader(resp.Body, int64(maxWSFrame)+1))
 	if err != nil || len(respData) > maxWSFrame || len(respData)%4 != 0 {
 		if err == nil && len(respData)%4 != 0 {
 			markH2HostFail(host)
@@ -650,23 +752,26 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 		defer helperWG.Done()
 		var lastWriteDeadline time.Time
 		seq := newH2ReplySequencer(func(body []byte) error {
-			encoded := encodeH2Reply(body, framer.proto)
-			encrypted := make([]byte, len(encoded))
-			cltEnc.XORKeyStream(encrypted, encoded)
+			encrypted, bufPtr, pool := encodeAndEncryptH2Reply(body, framer.proto, cltEnc)
 			now := time.Now()
 			if now.Sub(lastWriteDeadline) > 5*time.Second {
 				_ = c.SetWriteDeadline(now.Add(30 * time.Second))
 				lastWriteDeadline = now
 			}
-			if err := writeFull(c, encrypted); err != nil {
+			err := writeFull(c, encrypted)
+			nWritten := len(encrypted)
+			if bufPtr != nil && pool != nil {
+				pool.Put(bufPtr)
+			}
+			if err != nil {
 				setCloseReason("client write error")
 				return err
 			}
 			// Count the full encoded frame (length prefix + body) so the
 			// H2 path's download statistics match the WSS path, which
 			// accounts whole frames.
-			h2DownBytes.Add(int64(len(encoded)))
-			atomic.AddInt64(&trafficDownBytes, int64(len(encoded)))
+			h2DownBytes.Add(int64(nWritten))
+			atomic.AddInt64(&trafficDownBytes, int64(nWritten))
 			lastActivity.Store(time.Now().UnixNano())
 			return nil
 		})

@@ -104,25 +104,53 @@ func dialDoHConn(ctx context.Context, network, addr string) (net.Conn, error) {
 		setConnSockOpts(conn)
 		return wrapStdTLSConn(conn, host), nil
 	}
-	// System DNS failed to resolve or dial the endpoint: fallback to hardcoded bootstrap IPs.
+	// System DNS failed to resolve or dial the endpoint: race bootstrap IPs in parallel.
 	if splitErr == nil {
-		if bootstrapIPs, ok := dohBootstrapIPs[host]; ok {
+		if bootstrapIPs := dohBootstrapIPs[host]; len(bootstrapIPs) > 0 && dialCtx.Err() == nil {
+			raceCtx, cancelRace := context.WithCancel(dialCtx)
+			defer cancelRace()
+			type bootRes struct {
+				conn net.Conn
+				err  error
+			}
+			resCh := make(chan bootRes, len(bootstrapIPs))
 			for _, ip := range bootstrapIPs {
-				if dialCtx.Err() != nil {
-					break
-				}
-				rem := time.Until(dialDeadline)
-				if rem <= 150*time.Millisecond {
-					break
-				}
-				bd := net.Dialer{
-					Timeout: min(500*time.Millisecond, rem),
-					Control: d.Control,
-				}
-				if bConn, bErr := bd.DialContext(dialCtx, network, net.JoinHostPort(ip, port)); bErr == nil {
-					clearDialLinger(bConn)
-					setConnSockOpts(bConn)
-					return wrapStdTLSConn(bConn, host), nil
+				target := net.JoinHostPort(ip, port)
+				go func() {
+					bd := net.Dialer{
+						Timeout: 650 * time.Millisecond,
+						Control: d.Control,
+					}
+					bConn, bErr := bd.DialContext(raceCtx, network, target)
+					if bErr != nil {
+						resCh <- bootRes{err: bErr}
+						return
+					}
+					select {
+					case resCh <- bootRes{conn: bConn}:
+					default:
+						_ = bConn.Close()
+					}
+				}()
+			}
+			for i := 0; i < len(bootstrapIPs); i++ {
+				select {
+				case r := <-resCh:
+					if r.conn != nil {
+						cancelRace()
+						go func(rem int) {
+							for j := 0; j < rem; j++ {
+								if leftover := <-resCh; leftover.conn != nil {
+									_ = leftover.conn.Close()
+								}
+							}
+						}(len(bootstrapIPs) - i - 1)
+						clearDialLinger(r.conn)
+						setConnSockOpts(r.conn)
+						return wrapStdTLSConn(r.conn, host), nil
+					}
+				case <-dialCtx.Done():
+					return nil, dialCtx.Err()
 				}
 			}
 		}
@@ -341,6 +369,8 @@ func parseDoHJSONResponse(body []byte) (ips []netip.Addr, minTTL int, err error)
 	return ips, minTTL, nil
 }
 
+var dohFlight singleflightGroup[[]netip.Addr]
+
 func resolveDoHRace(ctx context.Context, host string) ([]netip.Addr, error) {
 	if !doHEnabledCached() {
 		return nil, errors.New("DoH is disabled")
@@ -365,13 +395,26 @@ func resolveDoHRace(ctx context.Context, host string) ([]netip.Addr, error) {
 		return nil, errDoHOutageCooldown
 	}
 
+	epoch := currentNetworkEpoch()
+	flightKey := fmt.Sprintf("%d:%s", epoch, host)
+	return dohFlight.Do(ctx, flightKey, func(flightCtx context.Context) ([]netip.Addr, error) {
+		if val, ok := dohCache.Load(host); ok {
+			entry := val.(dohCacheEntry)
+			if time.Now().Before(entry.expires) && len(entry.ips) > 0 {
+				return append([]netip.Addr(nil), entry.ips...), nil
+			}
+		}
+		return executeDoHRace(flightCtx, host, epoch)
+	})
+}
+
+func executeDoHRace(ctx context.Context, host string, epoch uint64) ([]netip.Addr, error) {
 	wireQuery, err := buildDoHWireQuery(host)
 	if err != nil {
 		return nil, err
 	}
 
 	// 2. Parallel race across RFC 8484 endpoints
-	epoch := currentNetworkEpoch()
 	client := getDoHClient()
 	type raceResult struct {
 		ips []netip.Addr

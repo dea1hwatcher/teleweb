@@ -439,32 +439,45 @@ func logNonMTProtoRejection(id int64, orig netip.AddrPort, cls string, err error
 // 8-byte tail at offset 56; payload decryption starts at offset 64. The
 // original encrypted bytes must still be forwarded verbatim to the relay —
 // this stream is for inspection and parallel framing only.
-func decryptMTProtoInit(init []byte) (proto uint32, plainTail [8]byte, stream cipher.Stream, err error) {
+func decryptMTProtoInitWithState(init []byte) (proto uint32, plainTail [8]byte, stream cipher.Stream, block cipher.Block, baseIV [16]byte, err error) {
 	if len(init) != 64 {
-		return 0, plainTail, nil, fmt.Errorf("MTProto init length %d, want 64", len(init))
+		return 0, plainTail, nil, nil, baseIV, fmt.Errorf("MTProto init length %d, want 64", len(init))
 	}
-	block, err := aes.NewCipher(init[8:40])
+	block, err = aes.NewCipher(init[8:40])
 	if err != nil {
-		return 0, plainTail, nil, err
+		return 0, plainTail, nil, nil, baseIV, err
 	}
+	copy(baseIV[:], init[40:56])
 	// Normal direct MTProto obfuscation uses an empty secret: the IV is part
-	// of the init itself. Copy it so the stream cannot alias the caller's slice.
-	stream = cipher.NewCTR(block, append([]byte(nil), init[40:56]...))
+	// of the init itself. Copy baseIV so the stream cannot alias the caller's slice.
+	stream = cipher.NewCTR(block, baseIV[:])
 	var zero56 [56]byte
 	stream.XORKeyStream(zero56[:], zero56[:])
 	stream.XORKeyStream(plainTail[:], init[56:64])
 	proto = binary.LittleEndian.Uint32(plainTail[0:4])
 	if proto != 0xEFEFEFEF && proto != 0xEEEEEEEE && proto != 0xDDDDDDDD {
-		return 0, plainTail, nil, fmt.Errorf("unsupported MTProto transport tag %#x", proto)
+		return 0, plainTail, nil, nil, baseIV, fmt.Errorf("unsupported MTProto transport tag %#x", proto)
 	}
-	return proto, plainTail, stream, nil
+	return proto, plainTail, stream, block, baseIV, nil
 }
 
-func parseMTProtoDC(init []byte) (dc int, isMedia bool, ok bool) {
-	_, plainTail, _, err := decryptMTProtoInit(init)
-	if err != nil {
-		return 0, false, false
-	}
+func decryptMTProtoInit(init []byte) (proto uint32, plainTail [8]byte, stream cipher.Stream, err error) {
+	proto, plainTail, stream, _, _, err = decryptMTProtoInitWithState(init)
+	return proto, plainTail, stream, err
+}
+
+type mtprotoInitInfo struct {
+	proto     uint32
+	plainTail [8]byte
+	stream    cipher.Stream
+	block     cipher.Block
+	baseIV    [16]byte
+	dc        int
+	isMedia   bool
+	parsedDC  bool
+}
+
+func parseMTProtoDCFromTail(plainTail [8]byte) (dc int, isMedia, ok bool) {
 	idx := int(int16(binary.LittleEndian.Uint16(plainTail[4:6])))
 	if idx == 0 {
 		return 0, false, false
@@ -480,6 +493,35 @@ func parseMTProtoDC(init []byte) (dc int, isMedia bool, ok bool) {
 		return idx, isMedia, true
 	}
 	return 0, false, false
+}
+
+// inspectMTProtoInit performs a single AES-256-CTR init pass extracting the
+// protocol tag, optional DC target, and payload-ready stream so serveConn,
+// pipeWSTunnel, and mtprotoPacketFramer do not repeat key setup 3-4 times.
+func inspectMTProtoInit(init []byte) (mtprotoInitInfo, error) {
+	proto, plainTail, stream, block, baseIV, err := decryptMTProtoInitWithState(init)
+	if err != nil {
+		return mtprotoInitInfo{}, err
+	}
+	dc, isMedia, ok := parseMTProtoDCFromTail(plainTail)
+	return mtprotoInitInfo{
+		proto:     proto,
+		plainTail: plainTail,
+		stream:    stream,
+		block:     block,
+		baseIV:    baseIV,
+		dc:        dc,
+		isMedia:   isMedia,
+		parsedDC:  ok,
+	}, nil
+}
+
+func parseMTProtoDC(init []byte) (dc int, isMedia bool, ok bool) {
+	_, plainTail, _, err := decryptMTProtoInit(init)
+	if err != nil {
+		return 0, false, false
+	}
+	return parseMTProtoDCFromTail(plainTail)
 }
 
 func mediaForIP(ip netip.Addr) bool {
@@ -730,10 +772,14 @@ func candidateIngressesForDC(dc int) []string {
 type mtprotoPacketFramer struct {
 	proto        uint32
 	stream       cipher.Stream
+	block        cipher.Block
+	baseIV       [16]byte
+	ctrOffset    uint64
 	raw          []byte
 	plain        []byte
 	rawStorage   []byte
 	plainStorage []byte
+	rawPoolPtr   *[]byte
 	initial      []byte
 	headerSent   bool
 }
@@ -745,20 +791,48 @@ func newMTProtoPacketFramer(initial []byte) (*mtprotoPacketFramer, error) {
 const mtprotoFramerInitCap = 4 * 1024
 
 func newMTProtoPacketFramerWithRaw(initial []byte, trackRaw bool) (*mtprotoPacketFramer, error) {
-	proto, _, stream, err := decryptMTProtoInit(initial)
+	proto, _, stream, block, baseIV, err := decryptMTProtoInitWithState(initial)
 	if err != nil {
 		return nil, err
 	}
+	return newMTProtoPacketFramerWithState(initial, trackRaw, proto, stream, block, baseIV, true)
+}
+
+func newMTProtoPacketFramerWithStream(initial []byte, trackRaw bool, proto uint32, stream cipher.Stream) (*mtprotoPacketFramer, error) {
+	if stream == nil {
+		return newMTProtoPacketFramerWithRaw(initial, trackRaw)
+	}
+	return newMTProtoPacketFramerWithState(initial, trackRaw, proto, stream, nil, [16]byte{}, true)
+}
+
+func newMTProtoPacketFramerForFeed(initial []byte, info mtprotoInitInfo) (*mtprotoPacketFramer, error) {
+	if info.block == nil {
+		var err error
+		info.proto, _, info.stream, info.block, info.baseIV, err = decryptMTProtoInitWithState(initial)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return newMTProtoPacketFramerWithState(initial, true, info.proto, info.stream, info.block, info.baseIV, false)
+}
+
+func newMTProtoPacketFramerWithState(initial []byte, trackRaw bool, proto uint32, stream cipher.Stream, block cipher.Block, baseIV [16]byte, initPlain bool) (*mtprotoPacketFramer, error) {
 	var rawBuf []byte
 	var initCopy []byte
 	if trackRaw {
 		rawBuf = make([]byte, 0, mtprotoFramerInitCap)
 		initCopy = append([]byte(nil), initial...)
 	}
-	plainBuf := make([]byte, 0, mtprotoFramerInitCap)
+	var plainBuf []byte
+	if initPlain {
+		plainBuf = make([]byte, 0, mtprotoFramerInitCap)
+	}
 	return &mtprotoPacketFramer{
 		proto:        proto,
 		stream:       stream,
+		block:        block,
+		baseIV:       baseIV,
+		ctrOffset:    64, // decryptMTProtoInit consumed 56 + 8 bytes of keystream
 		raw:          rawBuf,
 		plain:        plainBuf,
 		rawStorage:   rawBuf,
@@ -767,26 +841,50 @@ func newMTProtoPacketFramerWithRaw(initial []byte, trackRaw bool) (*mtprotoPacke
 	}, nil
 }
 
-// nextPacketSize returns total encrypted packet length (including transport
-// length prefix). The prefix is decrypted only in a parallel inspection buffer;
-// the exact original encrypted bytes are forwarded unchanged.
-func (f *mtprotoPacketFramer) nextPacketSize() (int, bool, error) {
-	switch f.proto {
+func addUint64BE(ctr *[16]byte, delta uint64) {
+	carry := delta
+	for i := 15; i >= 0 && carry > 0; i-- {
+		sum := uint64(ctr[i]) + (carry & 0xff)
+		ctr[i] = byte(sum)
+		carry = (carry >> 8) + (sum >> 8)
+	}
+}
+
+func ctrXorAtOffset(block cipher.Block, baseIV [16]byte, offset uint64, dst, src []byte) {
+	blkIdx := offset >> 4
+	inBlk := int(offset & 15)
+	var ctr, ks [16]byte
+	for pos := 0; pos < len(src); {
+		ctr = baseIV
+		addUint64BE(&ctr, blkIdx)
+		block.Encrypt(ks[:], ctr[:])
+		for inBlk < 16 && pos < len(src) {
+			dst[pos] = src[pos] ^ ks[inBlk]
+			pos++
+			inBlk++
+		}
+		blkIdx++
+		inBlk = 0
+	}
+}
+
+func packetSizeFromHeader(proto uint32, hdr []byte, totalAvail int) (int, bool, error) {
+	switch proto {
 	case 0xEFEFEFEF: // abridged: length in 4-byte words; high bit requests Quick ACK
-		if len(f.plain) < 1 {
+		if len(hdr) < 1 {
 			return 0, false, nil
 		}
-		marker := f.plain[0]
+		marker := hdr[0]
 		prefix, words := 1, uint32(marker&0x7f)
 		// Abridged transport uses 0x7f for an ordinary extended length and
 		// 0xff for the same 3-byte length with Quick ACK requested. For short
 		// packets, bit 7 is the Quick ACK flag, not an invalid length marker.
 		if marker == 0x7f || marker == 0xff {
-			if len(f.plain) < 4 {
+			if len(hdr) < 4 {
 				return 0, false, nil
 			}
 			prefix = 4
-			words = uint32(f.plain[1]) | uint32(f.plain[2])<<8 | uint32(f.plain[3])<<16
+			words = uint32(hdr[1]) | uint32(hdr[2])<<8 | uint32(hdr[3])<<16
 		}
 		if words == 0 {
 			return 0, false, fmt.Errorf("zero-length abridged packet")
@@ -795,14 +893,14 @@ func (f *mtprotoPacketFramer) nextPacketSize() (int, bool, error) {
 			return 0, false, fmt.Errorf("abridged packet exceeds limit")
 		}
 		total := prefix + int(words)*4
-		return total, len(f.plain) >= total, nil
+		return total, totalAvail >= total, nil
 	case 0xEEEEEEEE, 0xDDDDDDDD: // intermediate / padded intermediate
-		if len(f.plain) < 4 {
+		if len(hdr) < 4 {
 			return 0, false, nil
 		}
 		// High bit marks Quick ACK in Intermediate/PaddedIntermediate; strip it when
 		// measuring frame size while leaving encrypted wire bytes intact.
-		n := binary.LittleEndian.Uint32(f.plain[:4]) & 0x7fffffff
+		n := binary.LittleEndian.Uint32(hdr[:4]) & 0x7fffffff
 		if n == 0 {
 			return 0, false, fmt.Errorf("zero-length intermediate packet")
 		}
@@ -810,9 +908,16 @@ func (f *mtprotoPacketFramer) nextPacketSize() (int, bool, error) {
 			return 0, false, fmt.Errorf("intermediate packet exceeds limit")
 		}
 		total := 4 + int(n)
-		return total, len(f.plain) >= total, nil
+		return total, totalAvail >= total, nil
 	}
-	return 0, false, fmt.Errorf("unsupported MTProto transport tag %#x", f.proto)
+	return 0, false, fmt.Errorf("unsupported MTProto transport tag %#x", proto)
+}
+
+// nextPacketSize returns total encrypted packet length (including transport
+// length prefix). The prefix is decrypted only in a parallel inspection buffer;
+// the exact original encrypted bytes are forwarded unchanged.
+func (f *mtprotoPacketFramer) nextPacketSize() (int, bool, error) {
+	return packetSizeFromHeader(f.proto, f.plain, len(f.plain))
 }
 
 // shrinkBuffers releases oversized framer buffers once the residual data is
@@ -844,9 +949,19 @@ func shrinkSliceWithBacking(s, backing []byte) []byte {
 	return s
 }
 
+func (f *mtprotoPacketFramer) releaseRawPoolLocked() {
+	if f.rawPoolPtr != nil {
+		largeFrameBufPool.Put(f.rawPoolPtr)
+		f.rawPoolPtr = nil
+	}
+}
+
 func (f *mtprotoPacketFramer) shrinkBuffers() {
 	if f.rawStorage != nil {
 		f.raw = shrinkSliceWithBacking(f.raw, f.rawStorage)
+		if f.rawPoolPtr != nil && cap(f.raw) < cap(*f.rawPoolPtr) {
+			f.releaseRawPoolLocked()
+		}
 	}
 	f.plain = shrinkSliceWithBacking(f.plain, f.plainStorage)
 }
@@ -894,10 +1009,90 @@ func (f *mtprotoPacketFramer) popPacketsMode(wantFrames, wantPackets bool) (fram
 	}
 }
 
+func (f *mtprotoPacketFramer) appendRaw(encrypted []byte) {
+	if len(f.raw)+len(encrypted) <= cap(f.raw) {
+		f.raw = append(f.raw, encrypted...)
+		return
+	}
+	needed := len(f.raw) + len(encrypted)
+	if f.rawStorage != nil && needed <= cap(f.rawStorage) {
+		dst := f.rawStorage[:len(f.raw)]
+		copy(dst, f.raw)
+		f.releaseRawPoolLocked()
+		f.raw = append(dst, encrypted...)
+		return
+	}
+	// Compact back into a pooled 512 KiB buffer before falling back to heap make.
+	if f.rawPoolPtr == nil {
+		if ptr := largeFrameBufPool.Get().(*[]byte); needed <= cap(*ptr) {
+			dst := (*ptr)[:len(f.raw)]
+			copy(dst, f.raw)
+			f.rawPoolPtr = ptr
+			f.raw = append(dst, encrypted...)
+			return
+		} else {
+			largeFrameBufPool.Put(ptr)
+		}
+	} else if needed <= cap(*f.rawPoolPtr) {
+		dst := (*f.rawPoolPtr)[:len(f.raw)]
+		copy(dst, f.raw)
+		f.raw = append(dst, encrypted...)
+		return
+	}
+	f.raw = append(f.raw, encrypted...)
+}
+
 func (f *mtprotoPacketFramer) feed(encrypted []byte, ws *wsConn) error {
 	if len(encrypted) == 0 {
 		return nil
 	}
+	// Fast O(1) CTR seek path: decrypt only 1..4 header bytes at f.ctrOffset without
+	// copying or decrypting entire payloads into f.plain.
+	if f.block != nil && len(f.plain) == 0 {
+		f.appendRaw(encrypted)
+		popped := false
+		for len(f.raw) > 0 {
+			var hdr [4]byte
+			avail := len(f.raw)
+			if avail > 4 {
+				avail = 4
+			}
+			ctrXorAtOffset(f.block, f.baseIV, f.ctrOffset, hdr[:avail], f.raw[:avail])
+			n, ready, err := packetSizeFromHeader(f.proto, hdr[:avail], len(f.raw))
+			if err != nil {
+				if popped {
+					f.shrinkBuffers()
+				}
+				return err
+			}
+			if !ready {
+				break
+			}
+			popped = true
+			frame := f.raw[:n]
+			if !f.headerSent {
+				if err := ws.writeFramePrefix(2, f.initial, frame); err != nil {
+					return err
+				}
+				f.headerSent = true
+				f.initial = nil
+			} else if err := ws.writeFrame(2, frame); err != nil {
+				return err
+			}
+			f.raw = f.raw[n:]
+			f.ctrOffset += uint64(n)
+		}
+		if len(f.raw) == 0 {
+			if f.rawStorage != nil {
+				f.raw = f.rawStorage[:0]
+			}
+			f.releaseRawPoolLocked()
+		} else if popped {
+			f.shrinkBuffers()
+		}
+		return nil
+	}
+
 	prevPlain := len(f.plain)
 	f.plain = append(f.plain, encrypted...)
 	f.stream.XORKeyStream(f.plain[prevPlain:], encrypted)
@@ -908,10 +1103,7 @@ func (f *mtprotoPacketFramer) feed(encrypted []byte, ws *wsConn) error {
 	}
 	for _, frame := range frames {
 		if !f.headerSent {
-			payload := make([]byte, 0, len(f.initial)+len(frame))
-			payload = append(payload, f.initial...)
-			payload = append(payload, frame...)
-			if err := ws.writeFrame(2, payload); err != nil {
+			if err := ws.writeFramePrefix(2, f.initial, frame); err != nil {
 				return err
 			}
 			f.headerSent = true
@@ -919,6 +1111,7 @@ func (f *mtprotoPacketFramer) feed(encrypted []byte, ws *wsConn) error {
 		} else if err := ws.writeFrame(2, frame); err != nil {
 			return err
 		}
+		f.ctrOffset += uint64(len(frame))
 	}
 	if len(f.raw) == 0 && f.rawStorage != nil {
 		f.raw = f.rawStorage[:0]

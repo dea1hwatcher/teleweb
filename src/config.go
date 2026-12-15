@@ -57,10 +57,14 @@ func cfgFileSig(name string) uint64 {
 }
 
 func cachedFileRead(name string, load func() any) any {
-	sig := cfgFileSig(name)
+	return cachedFileReadNamed(name, name, load)
+}
+
+func cachedFileReadNamed(cacheKey, fileName string, load func() any) any {
+	sig := cfgFileSig(fileName)
 	cfgFileCache.mu.Lock()
-	genBefore := cfgFileCache.gens[name]
-	if e, ok := cfgFileCache.entries[name]; ok && e.sig == sig {
+	genBefore := cfgFileCache.gens[cacheKey]
+	if e, ok := cfgFileCache.entries[cacheKey]; ok && e.sig == sig {
 		v := e.value
 		cfgFileCache.mu.Unlock()
 		return v
@@ -69,17 +73,29 @@ func cachedFileRead(name string, load func() any) any {
 
 	v := load()
 
-	newSig := cfgFileSig(name)
+	newSig := cfgFileSig(fileName)
 	cfgFileCache.mu.Lock()
-	if cfgFileCache.gens[name] == genBefore {
-		cfgFileCache.entries[name] = cfgFileEntry{sig: newSig, value: v}
+	if cfgFileCache.gens[cacheKey] == genBefore {
+		cfgFileCache.entries[cacheKey] = cfgFileEntry{sig: newSig, value: v}
 	}
 	cfgFileCache.mu.Unlock()
 	return v
 }
 
+func enabledCached() bool {
+	return cachedFileRead("enabled", func() any { return readEnabled() }).(bool)
+}
+
 func dcOverridesCached() map[int]string {
 	return cachedFileRead("dc-override", func() any { return readDCOverrides() }).(map[int]string)
+}
+
+func dcOverridesRawCached() string {
+	return cachedFileReadNamed("dc-override-raw", "dc-override", func() any { return readDCOverridesRaw() }).(string)
+}
+
+func poolSizeCached() int {
+	return cachedFileRead("pool_size", func() any { return readPoolSizeUncached() }).(int)
 }
 
 func cfPriorityCached() bool {
@@ -164,6 +180,16 @@ func atomicWriteMutexFor(dst string) *sync.Mutex {
 // writeFileAtomic writes data to dst atomically via a unique temporary file in
 // the same directory, synced to disk and chmodded before renaming over dst.
 func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
+	return writeFileAtomicMode(dst, data, perm, true)
+}
+
+// writeFileAtomicNoSync atomically replaces dst via temp file + rename without
+// calling fsync, suited for high-frequency ephemeral telemetry or rebuildable caches.
+func writeFileAtomicNoSync(dst string, data []byte, perm os.FileMode) error {
+	return writeFileAtomicMode(dst, data, perm, false)
+}
+
+func writeFileAtomicMode(dst string, data []byte, perm os.FileMode, syncDisk bool) error {
 	mu := atomicWriteMutexFor(dst)
 	mu.Lock()
 	defer mu.Unlock()
@@ -186,9 +212,11 @@ func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
 			return err
 		}
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
+	if syncDisk {
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return err
+		}
 	}
 	if err := f.Chmod(perm); err != nil {
 		_ = f.Close()
@@ -451,12 +479,14 @@ func writeDCOverrides(raw string) error {
 	if formatted == "" {
 		_ = os.Remove(path("dc-override"))
 		invalidateCfgFileCache("dc-override")
+		invalidateCfgFileCache("dc-override-raw")
 		return nil
 	}
 	if err := writeFileAtomic(path("dc-override"), []byte(formatted+"\n"), 0600); err != nil {
 		return err
 	}
 	invalidateCfgFileCache("dc-override")
+	invalidateCfgFileCache("dc-override-raw")
 	return nil
 }
 

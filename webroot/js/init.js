@@ -30,6 +30,14 @@ let lastResumeAt = 0;
 async function resumeTransport() {
   const now = Date.now();
   if (busy || refreshing || now - lastResumeAt < 5000) return;
+  if (state && !state.enabled) {
+    await refresh();
+    return;
+  }
+  if (state && state.running && now - lastResumeAt < 30000) {
+    await refresh();
+    return;
+  }
   lastResumeAt = now;
   refreshing = true;
   try {

@@ -171,10 +171,78 @@ function kexec(cmd) {
   });
 }
 
+let ksuSpawnDisabled = false;
+
+// Direct binary spawn via KernelSU/MMRL bridge (avoids intermediate sh fork).
+function kspawn(command, args) {
+  return new Promise((resolve, reject) => {
+    const bridge = getRootBridge();
+    if (!bridge || typeof bridge.spawn !== "function" || ksuSpawnDisabled) {
+      reject(new Error("spawn unsupported"));
+      return;
+    }
+    const cb = "tws_" + Math.random().toString(36).slice(2);
+    let done = false;
+    let tid = 0;
+    let stdout = "";
+    let stderr = "";
+    const cleanup = () => {
+      if (tid) { clearTimeout(tid); tid = 0; }
+      delete window[cb];
+    };
+    window[cb] = {
+      stdout: { emit: (ev, data) => { if (ev === "data" && data) stdout += data; } },
+      stderr: { emit: (ev, data) => { if (ev === "data" && data) stderr += data; } },
+      emit: (ev, data) => {
+        if (done) return;
+        if (ev === "exit") {
+          done = true;
+          cleanup();
+          resolve({ errno: typeof data === "number" ? data : 0, stdout, stderr });
+        } else if (ev === "error") {
+          done = true;
+          cleanup();
+          reject(new Error(String(data || "spawn failed")));
+        }
+      }
+    };
+    try {
+      bridge.spawn(command, JSON.stringify(args || []), "{}", cb);
+    } catch (e) {
+      if (!done) {
+        done = true;
+        cleanup();
+        ksuSpawnDisabled = true;
+        reject(e);
+      }
+      return;
+    }
+    tid = setTimeout(() => {
+      if (!done) {
+        done = true;
+        cleanup();
+        reject(new Error("Таймаут выполнения команды"));
+      }
+    }, 20000);
+  });
+}
+
 // API Communication with Go Binary
 async function api(cmd, extra) {
   const payload = b64(JSON.stringify(Object.assign({ cmd }, extra || {})));
-  const r = await kexec(BIN + " api '" + payload + "'");
+  let r;
+  const bridge = getRootBridge();
+  if (bridge && typeof bridge.spawn === "function" && !ksuSpawnDisabled) {
+    try {
+      r = await kspawn(BIN, ["api", payload]);
+    } catch (e) {
+      if (e && e.message === "Таймаут выполнения команды") throw e;
+      ksuSpawnDisabled = true;
+      r = await kexec(BIN + " api '" + payload + "'");
+    }
+  } else {
+    r = await kexec(BIN + " api '" + payload + "'");
+  }
   const line = (r.stdout || "").trim().split("\n").pop();
   let j;
   try {

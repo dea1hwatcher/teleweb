@@ -35,17 +35,31 @@ import (
 // are loaded from exe dir or extracted from embedded assets to state dir.
 
 var (
-	wdDLL     *syscall.LazyDLL
-	wdOpen    *syscall.LazyProc
-	wdRecv    *syscall.LazyProc
-	wdSend    *syscall.LazyProc
-	wdClose   *syscall.LazyProc
-	wdCalcSum *syscall.LazyProc
+	wdDLL      *syscall.LazyDLL
+	wdOpen     *syscall.LazyProc
+	wdRecv     *syscall.LazyProc
+	wdRecvEx   *syscall.LazyProc
+	wdSend     *syscall.LazyProc
+	wdSendEx   *syscall.LazyProc
+	wdClose    *syscall.LazyProc
+	wdCalcSum  *syscall.LazyProc
+	wdSetParam *syscall.LazyProc
+
+	wdHasEx      bool
+	wdSetParamOK bool
 )
 
 const (
-	wdLayerNetwork = 0
-	wdInvalid      = ^uintptr(0)
+	wdLayerNetwork    = 0
+	wdInvalid         = ^uintptr(0)
+	wdParamQueueLen   = 0 // WINDIVERT_PARAM_QUEUE_LENGTH
+	wdParamQueueTime  = 1 // WINDIVERT_PARAM_QUEUE_TIME
+	wdParamQueueSize  = 2 // WINDIVERT_PARAM_QUEUE_SIZE
+	wdQueueLenTarget  = 8192
+	wdQueueTimeTarget = 4000
+	wdQueueSizeTarget = 16 * 1024 * 1024
+	wdBatchMaxAddrs   = 64
+	wdBatchBufSize    = 256 * 1024
 )
 
 func loadWinDivert(dir string) error {
@@ -55,9 +69,14 @@ func loadWinDivert(dir string) error {
 	}
 	wdOpen = wdDLL.NewProc("WinDivertOpen")
 	wdRecv = wdDLL.NewProc("WinDivertRecv")
+	wdRecvEx = wdDLL.NewProc("WinDivertRecvEx")
 	wdSend = wdDLL.NewProc("WinDivertSend")
+	wdSendEx = wdDLL.NewProc("WinDivertSendEx")
 	wdClose = wdDLL.NewProc("WinDivertClose")
 	wdCalcSum = wdDLL.NewProc("WinDivertHelperCalcChecksums")
+	wdSetParam = wdDLL.NewProc("WinDivertSetParam")
+	wdHasEx = wdRecvEx.Find() == nil && wdSendEx.Find() == nil
+	wdSetParamOK = wdSetParam.Find() == nil
 	return nil
 }
 
@@ -210,6 +229,7 @@ func wdOpenHandle(filter string) (uintptr, error) {
 			h, _, callErr = wdOpen.Call(uintptr(unsafe.Pointer(f)), wdLayerNetwork, 0, 0)
 		}
 		if h != wdInvalid && h != 0 {
+			wdConfigureQueue(h)
 			return h, nil
 		}
 		var errno syscall.Errno
@@ -232,16 +252,37 @@ func wdOpenHandle(filter string) (uintptr, error) {
 	return 0, explainWinDivertError(errors.New("WinDivertOpen timed out after retries"))
 }
 
-func wdRecvPacket(h uintptr, pkt []byte) (int, wdAddr, error) {
-	var addr wdAddr
+func wdConfigureQueue(h uintptr) {
+	if !wdSetParamOK || wdSetParam == nil {
+		return
+	}
+	setParam := func(param, val uint64) {
+		if unsafe.Sizeof(uintptr(0)) == 4 {
+			_, _, _ = wdSetParam.Call(h, uintptr(param), uintptr(uint32(val)), uintptr(uint32(val>>32)))
+			return
+		}
+		_, _, _ = wdSetParam.Call(h, uintptr(param), uintptr(val))
+	}
+	setParam(wdParamQueueLen, wdQueueLenTarget)
+	setParam(wdParamQueueTime, wdQueueTimeTarget)
+	setParam(wdParamQueueSize, wdQueueSizeTarget)
+}
+
+func wdRecvPacketInto(h uintptr, pkt []byte, addr *wdAddr) (int, error) {
 	var recvLen uint32
 	ok, _, callErr := wdRecv.Call(h,
 		uintptr(unsafe.Pointer(&pkt[0])), uintptr(len(pkt)),
-		uintptr(unsafe.Pointer(&recvLen)), uintptr(unsafe.Pointer(&addr)))
+		uintptr(unsafe.Pointer(&recvLen)), uintptr(unsafe.Pointer(addr)))
 	if ok == 0 {
-		return 0, addr, callErr
+		return 0, callErr
 	}
-	return int(recvLen), addr, nil
+	return int(recvLen), nil
+}
+
+func wdRecvPacket(h uintptr, pkt []byte) (int, wdAddr, error) {
+	var addr wdAddr
+	n, err := wdRecvPacketInto(h, pkt, &addr)
+	return n, addr, err
 }
 
 func wdSendPacket(h uintptr, pkt []byte, addr *wdAddr) error {
@@ -253,6 +294,146 @@ func wdSendPacket(h uintptr, pkt []byte, addr *wdAddr) error {
 		return callErr
 	}
 	return nil
+}
+
+func wdRecvBatch(h uintptr, pktBuf []byte, addrs []wdAddr) (recvBytes, addrCount int, err error) {
+	var recvLen uint32
+	addrLen := uint32(len(addrs) * int(unsafe.Sizeof(wdAddr{})))
+	var ok uintptr
+	var callErr error
+	if unsafe.Sizeof(uintptr(0)) == 4 {
+		ok, _, callErr = wdRecvEx.Call(h,
+			uintptr(unsafe.Pointer(&pktBuf[0])), uintptr(len(pktBuf)),
+			uintptr(unsafe.Pointer(&recvLen)), 0, 0,
+			uintptr(unsafe.Pointer(&addrs[0])), uintptr(unsafe.Pointer(&addrLen)), 0)
+	} else {
+		ok, _, callErr = wdRecvEx.Call(h,
+			uintptr(unsafe.Pointer(&pktBuf[0])), uintptr(len(pktBuf)),
+			uintptr(unsafe.Pointer(&recvLen)), 0,
+			uintptr(unsafe.Pointer(&addrs[0])), uintptr(unsafe.Pointer(&addrLen)), 0)
+	}
+	if ok == 0 {
+		return 0, 0, callErr
+	}
+	return int(recvLen), int(addrLen) / int(unsafe.Sizeof(wdAddr{})), nil
+}
+
+func wdSendBatch(h uintptr, pktBuf []byte, addrs []wdAddr) error {
+	if len(pktBuf) == 0 || len(addrs) == 0 {
+		return nil
+	}
+	var sendLen uint32
+	addrLen := uintptr(len(addrs) * int(unsafe.Sizeof(wdAddr{})))
+	var ok uintptr
+	var callErr error
+	if unsafe.Sizeof(uintptr(0)) == 4 {
+		ok, _, callErr = wdSendEx.Call(h,
+			uintptr(unsafe.Pointer(&pktBuf[0])), uintptr(len(pktBuf)),
+			uintptr(unsafe.Pointer(&sendLen)), 0, 0,
+			uintptr(unsafe.Pointer(&addrs[0])), addrLen, 0)
+	} else {
+		ok, _, callErr = wdSendEx.Call(h,
+			uintptr(unsafe.Pointer(&pktBuf[0])), uintptr(len(pktBuf)),
+			uintptr(unsafe.Pointer(&sendLen)), 0,
+			uintptr(unsafe.Pointer(&addrs[0])), addrLen, 0)
+	}
+	if ok == 0 {
+		return callErr
+	}
+	return nil
+}
+
+type wdPktSpan struct {
+	off, end int
+}
+
+// extractBatchPackets validates IPv4 TotalLength / IPv6 PayloadLength+40 boundaries
+// across a contiguous WinDivertRecvEx buffer so packet slices stay strictly in bounds.
+func extractBatchPackets(buf []byte, addrCount int, dst []wdPktSpan) []wdPktSpan {
+	dst = dst[:0]
+	off := 0
+	for off < len(buf) && len(dst) < addrCount {
+		rem := buf[off:]
+		if len(rem) < 20 {
+			break
+		}
+		var pktLen int
+		switch rem[0] >> 4 {
+		case 4:
+			pktLen = int(binary.BigEndian.Uint16(rem[2:4]))
+			if pktLen < 20 {
+				return dst
+			}
+		case 6:
+			if len(rem) < 40 {
+				return dst
+			}
+			pktLen = 40 + int(binary.BigEndian.Uint16(rem[4:6]))
+		default:
+			return dst
+		}
+		if off+pktLen > len(buf) {
+			return dst
+		}
+		dst = append(dst, wdPktSpan{off: off, end: off + pktLen})
+		off += pktLen
+	}
+	return dst
+}
+
+func (a *wdAddr) hasValidV4Checksums() bool {
+	return (a[10] & 0x68) == 0x60 // IPChecksum=1, TCPChecksum=1, Impostor=0
+}
+
+func (a *wdAddr) hasValidV6TCPChecksum() bool {
+	return (a[10] & 0x48) == 0x40 // TCPChecksum=1, Impostor=0
+}
+
+func rfc1624AddDiff(acc uint32, oldWord, newWord uint16) uint32 {
+	return acc + uint32(uint16(^oldWord)) + uint32(newWord)
+}
+
+func rfc1624Finish(sum uint32) uint16 {
+	for sum > 0xffff {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
+func rfc1624Diff4(acc uint32, oldB, newB [4]byte) uint32 {
+	acc = rfc1624AddDiff(acc, binary.BigEndian.Uint16(oldB[0:2]), binary.BigEndian.Uint16(newB[0:2]))
+	return rfc1624AddDiff(acc, binary.BigEndian.Uint16(oldB[2:4]), binary.BigEndian.Uint16(newB[2:4]))
+}
+
+func rfc1624Diff16(acc uint32, oldB, newB [16]byte) uint32 {
+	for i := 0; i < 16; i += 2 {
+		acc = rfc1624AddDiff(acc, binary.BigEndian.Uint16(oldB[i:i+2]), binary.BigEndian.Uint16(newB[i:i+2]))
+	}
+	return acc
+}
+
+// rfc1624UpdateNATv4 updates IPv4 header checksum and TCP checksum in O(1) after NAT IP/port rewrite.
+func rfc1624UpdateNATv4(p []byte, ihl int, oldSrc, oldDst, newSrc, newDst [4]byte, oldSport, oldDport, newSport, newDport uint16) {
+	ipDiff := rfc1624Diff4(0, oldSrc, newSrc)
+	ipDiff = rfc1624Diff4(ipDiff, oldDst, newDst)
+
+	oldIPSum := binary.BigEndian.Uint16(p[10:12])
+	binary.BigEndian.PutUint16(p[10:12], rfc1624Finish(uint32(uint16(^oldIPSum))+ipDiff))
+
+	tcpDiff := rfc1624AddDiff(ipDiff, oldSport, newSport)
+	tcpDiff = rfc1624AddDiff(tcpDiff, oldDport, newDport)
+	oldTCPSum := binary.BigEndian.Uint16(p[ihl+16 : ihl+18])
+	binary.BigEndian.PutUint16(p[ihl+16:ihl+18], rfc1624Finish(uint32(uint16(^oldTCPSum))+tcpDiff))
+}
+
+// rfc1624UpdateNATv6 updates TCP checksum in O(1) after IPv6 NAT IP/port rewrite.
+func rfc1624UpdateNATv6(p []byte, tcpOff int, oldSrc, oldDst, newSrc, newDst [16]byte, oldSport, oldDport, newSport, newDport uint16) {
+	tcpDiff := rfc1624Diff16(0, oldSrc, newSrc)
+	tcpDiff = rfc1624Diff16(tcpDiff, oldDst, newDst)
+	tcpDiff = rfc1624AddDiff(tcpDiff, oldSport, newSport)
+	tcpDiff = rfc1624AddDiff(tcpDiff, oldDport, newDport)
+	oldTCPSum := binary.BigEndian.Uint16(p[tcpOff+16 : tcpOff+18])
+	binary.BigEndian.PutUint16(p[tcpOff+16:tcpOff+18], rfc1624Finish(uint32(uint16(^oldTCPSum))+tcpDiff))
 }
 
 func wdCalcChecksums(pkt []byte, addr *wdAddr) {
@@ -296,10 +477,10 @@ const (
 // flags show a completed handshake, or marks it closing on FIN/RST.
 func (e *natEntry) touch(flags byte, now int64) {
 	e.lastSeen.Store(now)
-	if flags&tcpFlagACK != 0 && flags&tcpFlagSYN == 0 {
+	if flags&tcpFlagACK != 0 && flags&tcpFlagSYN == 0 && !e.established.Load() {
 		e.established.Store(true)
 	}
-	if flags&(tcpFlagFIN|tcpFlagRST) != 0 {
+	if flags&(tcpFlagFIN|tcpFlagRST) != 0 && !e.closing.Load() {
 		e.closing.Store(true)
 	}
 }
@@ -336,11 +517,13 @@ var (
 )
 
 var natTable = struct {
-	mu      sync.RWMutex
-	flows   map[natFlowKey]*natEntry
-	flowsV6 map[natFlowKeyV6]*natEntry
-	ports   map[uint16]*natEntry
-	next    uint16
+	mu        sync.RWMutex
+	flows     map[natFlowKey]*natEntry
+	flowsV6   map[natFlowKeyV6]*natEntry
+	ports     map[uint16]*natEntry
+	freePorts []uint16
+	freeHead  int
+	next      uint16
 }{
 	flows:   map[natFlowKey]*natEntry{},
 	flowsV6: map[natFlowKeyV6]*natEntry{},
@@ -501,6 +684,8 @@ func configureNATPortRange() error {
 	}
 	natTable.mu.Lock()
 	natPortFirst, natPortLast = first, last
+	natTable.freePorts = natTable.freePorts[:0]
+	natTable.freeHead = 0
 	natTable.next = first
 	natTable.mu.Unlock()
 	logf("redirector: NAT port pool %d-%d (OS dynamic ranges %v)", first, last, ranges)
@@ -515,22 +700,55 @@ func allocNatEntry(orig netip.AddrPort, clientAddr netip.Addr, clientPort uint16
 	if total <= 0 {
 		return nil
 	}
-	for i := 0; i < total; i++ {
+	stepPort := func() uint16 {
 		p := natTable.next
 		if p >= natPortLast || p < natPortFirst {
 			natTable.next = natPortFirst
+			if p < natPortFirst || p > natPortLast {
+				p = natPortFirst
+			}
 		} else {
 			natTable.next = p + 1
 		}
-		if _, busy := natTable.ports[p]; busy {
-			continue
-		}
-		e := &natEntry{orig: orig, clientAddr: clientAddr, clientPort: clientPort, natPort: p}
-		e.lastSeen.Store(time.Now().UnixNano())
-		natTable.ports[p] = e
-		return e
+		return p
 	}
-	return nil
+
+	var chosen uint16
+	p := stepPort()
+	if _, busy := natTable.ports[p]; !busy {
+		chosen = p
+	} else {
+		for natTable.freeHead < len(natTable.freePorts) {
+			fp := natTable.freePorts[natTable.freeHead]
+			natTable.freeHead++
+			if fp >= natPortFirst && fp <= natPortLast {
+				if _, busy := natTable.ports[fp]; !busy {
+					chosen = fp
+					break
+				}
+			}
+		}
+		if natTable.freeHead >= len(natTable.freePorts) {
+			natTable.freePorts = natTable.freePorts[:0]
+			natTable.freeHead = 0
+		}
+		if chosen == 0 {
+			for i := 1; i < total; i++ {
+				p = stepPort()
+				if _, busy := natTable.ports[p]; !busy {
+					chosen = p
+					break
+				}
+			}
+		}
+	}
+	if chosen == 0 {
+		return nil
+	}
+	e := &natEntry{orig: orig, clientAddr: clientAddr, clientPort: clientPort, natPort: chosen}
+	e.lastSeen.Store(time.Now().UnixNano())
+	natTable.ports[chosen] = e
+	return e
 }
 
 func natGetOrCreate(flow natFlowKey, orig netip.AddrPort, isSYN bool) *natEntry {
@@ -578,6 +796,8 @@ func clearNatTable() {
 	clear(natTable.flows)
 	clear(natTable.flowsV6)
 	clear(natTable.ports)
+	natTable.freePorts = natTable.freePorts[:0]
+	natTable.freeHead = 0
 	natTable.next = natPortFirst
 	natTable.mu.Unlock()
 }
@@ -637,6 +857,14 @@ func pruneFlowMap[K comparable](flows map[K]*natEntry, now time.Time) {
 		if e.lastSeen.Load() < cutoff {
 			delete(flows, k)
 			delete(natTable.ports, e.natPort)
+			if len(natTable.freePorts)-natTable.freeHead < 16384 {
+				if natTable.freeHead > 0 && natTable.freeHead*2 >= len(natTable.freePorts) {
+					n := copy(natTable.freePorts, natTable.freePorts[natTable.freeHead:])
+					natTable.freePorts = natTable.freePorts[:n]
+					natTable.freeHead = 0
+				}
+				natTable.freePorts = append(natTable.freePorts, e.natPort)
+			}
 		}
 	}
 }
@@ -720,10 +948,10 @@ func buildReturnFilterV6() string {
 // Telegram's aggregates is handed straight back to the stack.
 func v6InterceptTarget(dst [16]byte, sport, dport uint16) bool {
 	ip := netip.AddrFrom16(dst)
-	if isSelfDialPortTarget(sport, netip.AddrPortFrom(ip, dport)) {
+	if !isTelegramEndpointV6(ip) {
 		return false
 	}
-	return isTelegramEndpointV6(ip)
+	return !isSelfDialPortTarget(sport, netip.AddrPortFrom(ip, dport))
 }
 
 // ------------------------------ Packet parsing -----------------------------
@@ -1244,7 +1472,7 @@ func stopRedirector() {
 	tryUnloadWinDivertService()
 }
 
-func (r *wdRedirector) runRecvLoop(label string, handle uintptr, active *atomic.Bool, onFailure func(), handlePkt func(p []byte, addr *wdAddr) bool) {
+func (r *wdRedirector) runRecvLoop(label string, handle uintptr, active *atomic.Bool, onFailure func(), handlePkt func(p []byte, addr *wdAddr, now int64) bool) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			logStack(fmt.Sprintf("FATAL panic in WinDivert %s: %v", label, rec))
@@ -1253,33 +1481,114 @@ func (r *wdRedirector) runRecvLoop(label string, handle uintptr, active *atomic.
 			}
 		}
 	}()
-	pkt := make([]byte, winDivertBufferSize)
+
+	handleRecvErr := func(err error, consecErr *int) bool {
+		if !active.Load() {
+			return false
+		}
+		if isFatalWinDivertError(err) {
+			logf("redirector: %s fatal recv error: %v", label, err)
+			if onFailure != nil {
+				onFailure()
+			}
+			return false
+		}
+		*consecErr++
+		if *consecErr <= 3 || *consecErr%50 == 0 {
+			logf("redirector: %s recv: %v (consecutive errors: %d)", label, err, *consecErr)
+		}
+		if *consecErr > 100 {
+			logf("redirector: too many consecutive %s recv errors (%d), terminating", label, *consecErr)
+			if onFailure != nil {
+				onFailure()
+			}
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+		return true
+	}
+
+	var addrs [wdBatchMaxAddrs]wdAddr
+	var sendAddrs [wdBatchMaxAddrs]wdAddr
 	var consecErr int
+
+	if wdHasEx {
+		pktBuf := make([]byte, wdBatchBufSize)
+		sendBuf := make([]byte, wdBatchBufSize)
+		spans := make([]wdPktSpan, 0, wdBatchMaxAddrs)
+		for active.Load() {
+			recvBytes, addrCount, err := wdRecvBatch(handle, pktBuf, addrs[:])
+			if err != nil {
+				if !handleRecvErr(err, &consecErr) {
+					return
+				}
+				continue
+			}
+			consecErr = 0
+			if recvBytes <= 0 || recvBytes > len(pktBuf) || addrCount <= 0 {
+				continue
+			}
+			if addrCount > len(addrs) {
+				addrCount = len(addrs)
+			}
+			spans = extractBatchPackets(pktBuf[:recvBytes], addrCount, spans)
+			if len(spans) == 0 {
+				continue
+			}
+			now := time.Now().UnixNano()
+			allKept := true
+			expectedContig := 0
+			kept := 0
+			sendPos := 0
+			for i, sp := range spans {
+				p := pktBuf[sp.off:sp.end]
+				if handlePkt(p, &addrs[i], now) {
+					if allKept && sp.off == expectedContig {
+						expectedContig = sp.end
+						kept++
+					} else {
+						if allKept {
+							if kept > 0 {
+								copy(sendBuf[:expectedContig], pktBuf[:expectedContig])
+								copy(sendAddrs[:kept], addrs[:kept])
+								sendPos = expectedContig
+							}
+							allKept = false
+						}
+						copy(sendBuf[sendPos:], p)
+						sendPos += len(p)
+						sendAddrs[kept] = addrs[i]
+						kept++
+					}
+				} else {
+					if allKept {
+						if kept > 0 {
+							copy(sendBuf[:expectedContig], pktBuf[:expectedContig])
+							copy(sendAddrs[:kept], addrs[:kept])
+							sendPos = expectedContig
+						}
+						allKept = false
+					}
+				}
+			}
+			if kept > 0 {
+				if allKept {
+					_ = wdSendBatch(handle, pktBuf[:expectedContig], addrs[:kept])
+				} else {
+					_ = wdSendBatch(handle, sendBuf[:sendPos], sendAddrs[:kept])
+				}
+			}
+		}
+		return
+	}
+
+	pkt := make([]byte, winDivertBufferSize)
 	for active.Load() {
-		n, addr, err := wdRecvPacket(handle, pkt)
+		n, err := wdRecvPacketInto(handle, pkt, &addrs[0])
 		if err != nil {
-			if !active.Load() {
+			if !handleRecvErr(err, &consecErr) {
 				return
 			}
-			if isFatalWinDivertError(err) {
-				logf("redirector: %s fatal recv error: %v", label, err)
-				if onFailure != nil {
-					onFailure()
-				}
-				return
-			}
-			consecErr++
-			if consecErr <= 3 || consecErr%50 == 0 {
-				logf("redirector: %s recv: %v (consecutive errors: %d)", label, err, consecErr)
-			}
-			if consecErr > 100 {
-				logf("redirector: too many consecutive %s recv errors (%d), terminating", label, consecErr)
-				if onFailure != nil {
-					onFailure()
-				}
-				return
-			}
-			time.Sleep(50 * time.Millisecond)
 			continue
 		}
 		consecErr = 0
@@ -1287,14 +1596,14 @@ func (r *wdRedirector) runRecvLoop(label string, handle uintptr, active *atomic.
 			continue
 		}
 		p := pkt[:n]
-		if handlePkt(p, &addr) {
-			_ = wdSendPacket(handle, p, &addr)
+		if handlePkt(p, &addrs[0], time.Now().UnixNano()) {
+			_ = wdSendPacket(handle, p, &addrs[0])
 		}
 	}
 }
 
 func (r *wdRedirector) outLoop() {
-	r.runRecvLoop("outLoop", r.hOut, &r.running, r.signalStop, func(p []byte, addr *wdAddr) bool {
+	r.runRecvLoop("outLoop", r.hOut, &r.running, r.signalStop, func(p []byte, addr *wdAddr, now int64) bool {
 		m, ok := parseTCPv4(p)
 		if !ok {
 			if isNonFirstIPv4FragmentForTelegram(p) {
@@ -1323,30 +1632,36 @@ func (r *wdRedirector) outLoop() {
 				return false
 			}
 		}
-		e.touch(m.flags, time.Now().UnixNano())
+		e.touch(m.flags, now)
+		loop4 := [4]byte{127, 0, 0, 1}
 		p[12], p[13], p[14], p[15] = 127, 0, 0, 1
 		p[16], p[17], p[18], p[19] = 127, 0, 0, 1
 		binary.BigEndian.PutUint16(p[m.ihl:], e.natPort)
 		binary.BigEndian.PutUint16(p[m.ihl+2:], defaultPort)
-		wdCalcChecksums(p, addr)
+		if addr.hasValidV4Checksums() {
+			rfc1624UpdateNATv4(p, m.ihl, m.srcIP, m.dstIP, loop4, loop4, m.sport, m.dport, e.natPort, uint16(defaultPort))
+		} else {
+			wdCalcChecksums(p, addr)
+		}
 		return true
 	})
 }
 
 func (r *wdRedirector) retLoop() {
-	r.runRecvLoop("retLoop", r.hRet, &r.running, r.signalStop, func(p []byte, addr *wdAddr) bool {
+	r.runRecvLoop("retLoop", r.hRet, &r.running, r.signalStop, func(p []byte, addr *wdAddr, now int64) bool {
 		m, ok := parseTCPv4(p)
 		if !ok {
 			return true
 		}
-		if m.sport != uint16(defaultPort) || m.srcIP != [4]byte{127, 0, 0, 1} || m.dstIP != [4]byte{127, 0, 0, 1} {
+		loop4 := [4]byte{127, 0, 0, 1}
+		if m.sport != uint16(defaultPort) || m.srcIP != loop4 || m.dstIP != loop4 {
 			return true
 		}
 		e := natReturnEntry(m.dport)
 		if e == nil || !e.orig.Addr().Is4() {
 			return true
 		}
-		e.touch(m.flags, time.Now().UnixNano())
+		e.touch(m.flags, now)
 		o := e.orig.Addr().As4()
 		client := e.clientAddr.As4()
 		copy(p[12:16], o[:])
@@ -1354,7 +1669,11 @@ func (r *wdRedirector) retLoop() {
 		binary.BigEndian.PutUint16(p[m.ihl:], e.orig.Port())
 		binary.BigEndian.PutUint16(p[m.ihl+2:], e.clientPort)
 		addr.clearLoopback()
-		wdCalcChecksums(p, addr)
+		if addr.hasValidV4Checksums() {
+			rfc1624UpdateNATv4(p, m.ihl, loop4, loop4, o, client, uint16(defaultPort), m.dport, e.orig.Port(), e.clientPort)
+		} else {
+			wdCalcChecksums(p, addr)
+		}
 		return true
 	})
 }
@@ -1380,6 +1699,10 @@ const (
 // chain - parse, range check, mapping, rewrite - can be exercised without
 // WinDivert and without a routed IPv6 stack.
 func processOut6(p []byte) v6Verdict {
+	return processOut6At(p, nil, time.Now().UnixNano())
+}
+
+func processOut6At(p []byte, addr *wdAddr, now int64) v6Verdict {
 	m, ok := parseTCPv6(p)
 	if !ok {
 		if isNonFirstIPv6FragmentForTelegram(p) {
@@ -1407,14 +1730,26 @@ func processOut6(p []byte) v6Verdict {
 			return v6Drop
 		}
 	}
-	e.touch(m.flags, time.Now().UnixNano())
+	e.touch(m.flags, now)
 	v6ToLoopback(p, m, e.natPort)
+	if addr != nil {
+		if addr.hasValidV6TCPChecksum() {
+			loop := [16]byte{15: 1}
+			rfc1624UpdateNATv6(p, m.tcpOff, m.srcIP, m.dstIP, loop, loop, m.sport, m.dport, e.natPort, uint16(defaultPort))
+		} else {
+			wdCalcChecksums(p, addr)
+		}
+	}
 	return v6Rewritten
 }
 
 // processRet6 restores the client's view of one reply from the listener and
 // reports whether it rewrote the packet.
 func processRet6(p []byte) bool {
+	return processRet6At(p, nil, time.Now().UnixNano())
+}
+
+func processRet6At(p []byte, addr *wdAddr, now int64) bool {
 	m, ok := parseTCPv6(p)
 	if !ok {
 		return false
@@ -1429,8 +1764,16 @@ func processRet6(p []byte) bool {
 		// No mapping, or the shared port belongs to an IPv4 flow: hand it back.
 		return false
 	}
-	e.touch(m.flags, time.Now().UnixNano())
+	e.touch(m.flags, now)
 	v6FromLoopback(p, m, e.orig, e.clientAddr, e.clientPort)
+	if addr != nil {
+		addr.clearLoopback()
+		if addr.hasValidV6TCPChecksum() {
+			rfc1624UpdateNATv6(p, m.tcpOff, v6Loop, v6Loop, e.orig.Addr().As16(), e.clientAddr.As16(), uint16(defaultPort), m.dport, e.orig.Port(), e.clientPort)
+		} else {
+			wdCalcChecksums(p, addr)
+		}
+	}
 	return true
 }
 
@@ -1442,14 +1785,8 @@ func (r *wdRedirector) out6Loop() {
 		r.closeV6Handles()
 		logf("%s", v6CoverageNotice(hostHasGlobalIPv6()))
 	}
-	r.runRecvLoop("out6Loop", r.hOut6, &r.runningV6, onV6Fail, func(p []byte, addr *wdAddr) bool {
-		switch processOut6(p) {
-		case v6Rewritten:
-			wdCalcChecksums(p, addr)
-		case v6Drop:
-			return false
-		}
-		return true
+	r.runRecvLoop("out6Loop", r.hOut6, &r.runningV6, onV6Fail, func(p []byte, addr *wdAddr, now int64) bool {
+		return processOut6At(p, addr, now) != v6Drop
 	})
 }
 
@@ -1460,11 +1797,8 @@ func (r *wdRedirector) ret6Loop() {
 		r.closeV6Handles()
 		logf("%s", v6CoverageNotice(hostHasGlobalIPv6()))
 	}
-	r.runRecvLoop("ret6Loop", r.hRet6, &r.runningV6, onV6Fail, func(p []byte, addr *wdAddr) bool {
-		if processRet6(p) {
-			addr.clearLoopback()
-			wdCalcChecksums(p, addr)
-		}
+	r.runRecvLoop("ret6Loop", r.hRet6, &r.runningV6, onV6Fail, func(p []byte, addr *wdAddr, now int64) bool {
+		_ = processRet6At(p, addr, now)
 		return true
 	})
 }
@@ -1515,14 +1849,22 @@ func ensureRedirector() error {
 	return errors.New("WinDivert redirector is not active (check WinDivert.dll/.sys next to tgws.exe and administrator rights)")
 }
 
+var (
+	elevatedOnce sync.Once
+	elevatedVal  bool
+)
+
 func isElevated() bool {
-	sid, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
-	if err != nil {
-		return false
-	}
-	t := windows.GetCurrentProcessToken()
-	member, err := t.IsMember(sid)
-	return err == nil && member
+	elevatedOnce.Do(func() {
+		sid, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+		if err != nil {
+			return
+		}
+		t := windows.GetCurrentProcessToken()
+		member, err := t.IsMember(sid)
+		elevatedVal = err == nil && member
+	})
+	return elevatedVal
 }
 
 // ------------------------------ Windows service ----------------------------
