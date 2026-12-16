@@ -27,7 +27,7 @@ func TestChooseNATPortRangeAvoidsDynamicRange(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			first, last, err := chooseNATPortRange(tc.dynStart, tc.dynEnd)
+			first, last, err := chooseNATPortRangeMulti([][2]uint32{{tc.dynStart, tc.dynEnd}})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err=%v, wantErr=%t", err, tc.wantErr)
 			}
@@ -368,7 +368,7 @@ func TestV6FiltersAndInterceptDecision(t *testing.T) {
 		t.Error("a non-Telegram IPv6 destination was taken into the tunnel")
 	}
 	selfDialRegister(49222)
-	defer selfDialExpire(49222)
+	defer selfDialDelete(49222)
 	if v6InterceptTarget(telegram, 49222, 443) {
 		t.Error("the daemon's own dial was taken into the tunnel")
 	}
@@ -425,7 +425,7 @@ func TestProcessOut6AndRet6Pipeline(t *testing.T) {
 	}
 
 	selfDialRegister(40002)
-	defer selfDialExpire(40002)
+	defer selfDialDelete(40002)
 	self := buildV6TCPPacket(client, telegram, 40002, 443, 0x02)
 	if processOut6(self) != v6PassThrough {
 		t.Error("the daemon's own dial was folded into the tunnel")
@@ -956,4 +956,29 @@ func TestAllocNatEntry_FreePortsFIFORingAndSelfDialFastPath(t *testing.T) {
 	if isSelfDialPortTarget(51111, orig) {
 		t.Fatal("expected deleted self-dial target to return false")
 	}
+}
+
+// processOut6 folds one captured outbound IPv6 packet into the tunnel in place
+// and reports what it did with it. Pulled out of the loop so the whole decision
+// chain - parse, range check, mapping, rewrite - can be exercised without
+// WinDivert and without a routed IPv6 stack.
+func processOut6(p []byte) v6Verdict {
+	return processOut6At(p, nil, time.Now().UnixNano())
+}
+
+// processRet6 restores the client's view of one reply from the listener and
+// reports whether it rewrote the packet.
+func processRet6(p []byte) bool {
+	return processRet6At(p, nil, time.Now().UnixNano())
+}
+
+func selfDialRegister(port uint16) {
+	selfDialRegisterTarget(port, netip.AddrPort{}, selfDialGrace)
+}
+
+func selfDialDelete(port uint16) {
+	selfDialMu.Lock()
+	delete(selfDialPorts, port)
+	selfDialActive.Store(int32(len(selfDialPorts)))
+	selfDialMu.Unlock()
 }

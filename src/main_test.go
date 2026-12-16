@@ -1,9 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestInitMemoryTuningDoesNotClampHeap(t *testing.T) {
@@ -746,5 +753,225 @@ func TestStatus_DeadPIDClearsActiveTelemetry(t *testing.T) {
 	got := status()
 	if got.Running || got.Redirector || got.Active != 0 || got.WS != 0 || got.Uptime != 0 {
 		t.Fatalf("expected dead daemon status() to zero active/redirector/uptime, got %+v", got)
+	}
+}
+
+func TestFramerRetainsPartialPacketOwnership(t *testing.T) {
+	// A 400 KiB frame leaves <128 KiB of capacity in a 512 KiB lease.
+	// Exercise tails on both sides of the 4 KiB compaction threshold.
+	for _, size := range []int{2048, 8192} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			f, stream := createFramerForTest(t)
+			defer f.releaseRawPoolLocked()
+			a, b := net.Pipe()
+			defer a.Close()
+			defer b.Close()
+			go io.Copy(io.Discard, b)
+			ws := &wsConn{conn: a}
+			const first = 400*1024 + 4
+			data := make([]byte, first+size)
+			copy(data, []byte{0x7f, 0, 144, 1})
+			copy(data[first:], []byte{0x7f, 0, 64, 0})
+			stream.XORKeyStream(data, data)
+			var leased *[]byte
+			for p := data; len(p) > 0; {
+				n := min(len(p), 32*1024)
+				if err := f.feed(p[:n], ws); err != nil {
+					t.Fatal(err)
+				}
+				if f.rawPoolPtr != nil {
+					leased = f.rawPoolPtr
+				}
+				p = p[n:]
+			}
+			if leased == nil || !bytes.Equal(f.raw, data[first:]) {
+				t.Fatal("partial packet lost")
+			}
+			if size <= cap(f.rawStorage) {
+				if f.rawPoolPtr != nil || &f.raw[0] != &f.rawStorage[:size][0] {
+					t.Fatal("small tail must move to owned storage")
+				}
+			} else if f.rawPoolPtr != leased {
+				t.Fatal("live tail lost its pool lease")
+			}
+		})
+	}
+}
+
+func TestPoolConnAliveAfterTCPEOF(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	peer, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if !isPoolConnAlive(c) {
+		t.Fatal("idle TCP connection rejected")
+	}
+	peer.Close()
+	if err := c.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var one [1]byte
+	if _, err := c.Read(one[:]); err != io.EOF {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+	if isPoolConnAlive(c) {
+		t.Fatal("pool accepted TCP connection after EOF")
+	}
+}
+
+func TestFallbackUsesFinalDC(t *testing.T) {
+	for _, tc := range []struct {
+		tag   int16
+		ip    string
+		force bool
+		dc    int
+		test  bool
+	}{
+		{0, "149.154.167.50", true, 2, true},
+		{2, "149.154.167.43", true, 4, false},
+		{10002, "149.154.167.43", false, 4, false},
+		{0, "149.154.167.40", false, 2, true},
+	} {
+		t.Run(fmt.Sprintf("%d-%s", tc.tag, tc.ip), func(t *testing.T) {
+			learnedDCMu.Lock()
+			old, ok := learnedDCs.LoadAndDelete(tc.ip)
+			learnedDCMu.Unlock()
+			defer func() {
+				learnedDCMu.Lock()
+				defer learnedDCMu.Unlock()
+				if ok {
+					learnedDCs.Store(tc.ip, old)
+				} else {
+					learnedDCs.Delete(tc.ip)
+				}
+			}()
+			_, err, dc, _, test, parsed, _ := resolveInitDCTargetInfo(makeObfuscatedInit(t, tc.tag, 0xeeeeeeee), netip.MustParseAddr(tc.ip), tc.force)
+			if err != nil || parsed || dc != tc.dc || test != tc.test {
+				t.Fatalf("dc=%d test=%t parsed=%t err=%v", dc, test, parsed, err)
+			}
+		})
+	}
+}
+
+func TestConfigExternalUpdates(t *testing.T) {
+	old := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer setBaseDir(old)
+	for _, name := range []string{"cf-domains", "custom-cf-domain", "review-setting"} {
+		invalidateCfgFileCache(name)
+		defer invalidateCfgFileCache(name)
+	}
+	write := func(name, value string) {
+		t.Helper()
+		if err := os.WriteFile(path(name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("cf-domains", "base.example.org")
+	if got := cfDomainsCached(); len(got) != 1 || got[0] != "base.example.org" {
+		t.Fatal(got)
+	}
+	write("custom-cf-domain", "new.example.org")
+	if got := cfDomainsCached(); len(got) != 2 || got[0] != "new.example.org" {
+		t.Fatal(got)
+	}
+	if err := os.Remove(path("custom-cf-domain")); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfDomainsCached(); len(got) != 1 || got[0] != "base.example.org" {
+		t.Fatal(got)
+	}
+	cachedFileRead("review-setting", func() any { write("review-setting", "new"); return "old" })
+	if got := cachedFileRead("review-setting", func() any { return "new" }); got != "new" {
+		t.Fatal("stale value cached under new signature")
+	}
+}
+
+func TestPoolWriteFailurePreservesLiveSize(t *testing.T) {
+	old, prev := getBaseDir(), globalWsPool
+	setBaseDir(t.TempDir())
+	p := newWsPool(context.Background(), 2)
+	globalWsPool = p
+	defer func() { globalWsPool = prev; p.Close(); setBaseDir(old) }()
+	if err := os.Mkdir(path("pool_size"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePoolSize(0); err == nil || p.size.Load() != 2 {
+		t.Fatalf("size=%d err=%v", p.size.Load(), err)
+	}
+}
+
+func TestH2EmptyAckDoesNotReportProgress(t *testing.T) {
+	writes := 0
+	s := newH2ReplySequencer(func(body []byte) error { writes++; return nil })
+	for _, n := range []uint64{1, 0, 2} {
+		data := []byte{}
+		if n == 0 {
+			data = []byte{1, 2, 3, 4}
+		}
+		if err := s.push(n, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if writes != 1 || s.next != 3 || s.bufferedCount != 0 {
+		t.Fatalf("writes=%d next=%d buffered=%d", writes, s.next, s.bufferedCount)
+	}
+}
+
+func TestIPv6FallbackReportsPartialFailure(t *testing.T) {
+	for _, chain := range []string{"", "OUTPUT", "FORWARD"} {
+		run := func(_ string, args ...string) error {
+			if args[3] == chain || args[2] == "-C" || args[len(args)-1] != "DROP" {
+				return errors.New("unavailable")
+			}
+			return nil
+		}
+		err := setupIPv6FilterBlock("ip6tables", []string{"2001:db8::/32"}, run)
+		if (err != nil) != (chain != "") {
+			t.Fatalf("chain=%q err=%v", chain, err)
+		}
+	}
+}
+
+func TestServiceWaitsForStartupResult(t *testing.T) {
+	for _, result := range []error{nil, errors.New("late failure")} {
+		done := make(chan error, 1)
+		ticks := make(chan time.Time, 1)
+		ticks <- time.Time{}
+		progress := 0
+		err := awaitRuntimeStartup(done, ticks, func() { progress++; done <- result })
+		if progress != 1 || err != result {
+			t.Fatalf("progress=%d err=%v", progress, err)
+		}
+	}
+}
+
+func TestWorkerAcceptsMaximumFrame(t *testing.T) {
+	source, err := os.ReadFile("../worker/cloudflare-worker.js")
+	if os.IsNotExist(err) {
+		t.Skip("worker not packaged on this platform branch")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "const MAX_PENDING_BYTES = "
+	_, rest, ok := strings.Cut(string(source), prefix)
+	var mib int
+	if !ok {
+		t.Fatal("missing worker queue bound")
+	}
+	if _, err := fmt.Sscanf(rest, "%d * 1024 * 1024;", &mib); err != nil || mib<<20 < maxWSFrame {
+		t.Fatalf("worker queue=%d MiB, max frame=%d", mib, maxWSFrame)
 	}
 }

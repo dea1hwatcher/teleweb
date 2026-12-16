@@ -724,6 +724,16 @@ func renderNavPane(st *guiState, gtx layout.Context, th *material.Theme) layout.
 	})
 }
 
+func navBackground(bg color.NRGBA) layout.StackChild {
+	return layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+		if bg.A > 0 {
+			rr := clip.UniformRRect(image.Rectangle{Max: gtx.Constraints.Min}, 6)
+			paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+		}
+		return layout.Dimensions{Size: gtx.Constraints.Min}
+	})
+}
+
 func renderNavItem(gtx layout.Context, th *material.Theme, btn *widget.Clickable, icon, label string, selected bool) layout.Dimensions {
 	bg := color.NRGBA{}
 	fg := colTextSecondary
@@ -737,13 +747,7 @@ func renderNavItem(gtx layout.Context, th *material.Theme, btn *widget.Clickable
 	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Stack{}.Layout(gtx,
 			// Background
-			layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-				if bg.A > 0 {
-					rr := clip.UniformRRect(image.Rectangle{Max: gtx.Constraints.Min}, 6)
-					paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
-				}
-				return layout.Dimensions{Size: gtx.Constraints.Min}
-			}),
+			navBackground(bg),
 			// Selected Left Vertical Accent Pill (WinUI 3 NavigationView indicator)
 			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 				if !selected {
@@ -799,13 +803,7 @@ func renderNavFooterBtn(gtx layout.Context, th *material.Theme, btn *widget.Clic
 	}
 	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Stack{}.Layout(gtx,
-			layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-				if bg.A > 0 {
-					rr := clip.UniformRRect(image.Rectangle{Max: gtx.Constraints.Min}, 6)
-					paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
-				}
-				return layout.Dimensions{Size: gtx.Constraints.Min}
-			}),
+			navBackground(bg),
 			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(14), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -1520,42 +1518,17 @@ func renderSettingsSwitchCard(gtx layout.Context, th *material.Theme, sw *widget
 }
 
 func renderTextInputCard(gtx layout.Context, th *material.Theme, ed *widget.Editor, hint, title, subtitle string) layout.Dimensions {
-	return fluentCard(gtx, colCardBg, colCardStroke, 8, func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Body2(th, title)
-							lbl.Color = colTextPrimary
-							lbl.Font.Weight = font.SemiBold
-							lbl.Font.Typeface = fontSegoe
-							return lbl.Layout(gtx)
-						}),
-						layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Caption(th, subtitle)
-							lbl.Color = colTextSecondary
-							lbl.Font.Typeface = fontSegoe
-							return lbl.Layout(gtx)
-						}),
-					)
-				}),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints.Min.X = gtx.Dp(unit.Dp(260))
-					gtx.Constraints.Max.X = gtx.Dp(unit.Dp(260))
-					return fluentCard(gtx, colControlBg, colControlStroke, 4, func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							editor := material.Editor(th, ed, hint)
-							editor.Color = colTextPrimary
-							editor.HintColor = colTextTertiary
-							editor.Font.Typeface = fontSegoe
-							return editor.Layout(gtx)
-						})
-					})
-				}),
-			)
+	return renderSettingsCard(gtx, th, title, subtitle, func(gtx layout.Context) layout.Dimensions {
+		gtx.Constraints.Min.X = gtx.Dp(unit.Dp(260))
+		gtx.Constraints.Max.X = gtx.Dp(unit.Dp(260))
+		return fluentCard(gtx, colControlBg, colControlStroke, 4, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				editor := material.Editor(th, ed, hint)
+				editor.Color = colTextPrimary
+				editor.HintColor = colTextTertiary
+				editor.Font.Typeface = fontSegoe
+				return editor.Layout(gtx)
+			})
 		})
 	})
 }

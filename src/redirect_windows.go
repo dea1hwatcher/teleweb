@@ -525,38 +525,6 @@ var natTable = struct {
 	next:    natPortFirst,
 }
 
-// configureNATPortRange reads the Windows dynamic TCP port range and moves
-// the NAT pool out of it. Registry values are the same source `netsh int ipv4
-// show dynamicport tcp` reports; a missing value means the OS default, which
-// on modern Windows starts at 49152 and never touches our default pool. If
-// no 1024-port window is free we fail closed: the redirector must not run
-// with a pool that can corrupt unrelated local connections.
-// chooseNATPortRange picks a NAT pool disjoint from the OS dynamic range.
-// Kept separate from the registry read so the decision is testable.
-func chooseNATPortRange(dynStart, dynEnd uint32) (uint16, uint16, error) {
-	const minPool = 1024
-	if dynEnd < dynStart {
-		dynEnd = dynStart
-	}
-	disjoint := func(first, last uint32) bool {
-		return last < dynStart || first > dynEnd
-	}
-	first, last := uint32(natPortDefaultFirst), uint32(natPortDefaultLast)
-	if !disjoint(first, last) {
-		// Prefer the high window, then the low one; both must be large
-		// enough to sustain a few thousand concurrent Telegram flows.
-		switch {
-		case uint32(dynEnd)+1+minPool <= 65535:
-			first, last = dynEnd+1, 65535
-		case dynStart >= 1024+minPool+1:
-			first, last = 1024, dynStart-1
-		default:
-			return 0, 0, fmt.Errorf("no NAT port range disjoint from OS dynamic range %d-%d", dynStart, dynEnd)
-		}
-	}
-	return uint16(first), uint16(last), nil
-}
-
 // parseNetshDynamicPortRange extracts start and inclusive end port from the output
 // of `netsh int ipv4 show dynamicport tcp` in a locale-independent way.
 func parseNetshDynamicPortRange(out string) (start, end uint32, ok bool) {
@@ -1688,14 +1656,6 @@ const (
 	v6Drop
 )
 
-// processOut6 folds one captured outbound IPv6 packet into the tunnel in place
-// and reports what it did with it. Pulled out of the loop so the whole decision
-// chain - parse, range check, mapping, rewrite - can be exercised without
-// WinDivert and without a routed IPv6 stack.
-func processOut6(p []byte) v6Verdict {
-	return processOut6At(p, nil, time.Now().UnixNano())
-}
-
 func processOut6At(p []byte, addr *wdAddr, now int64) v6Verdict {
 	m, ok := parseTCPv6(p)
 	if !ok {
@@ -1735,12 +1695,6 @@ func processOut6At(p []byte, addr *wdAddr, now int64) v6Verdict {
 		}
 	}
 	return v6Rewritten
-}
-
-// processRet6 restores the client's view of one reply from the listener and
-// reports whether it rewrote the packet.
-func processRet6(p []byte) bool {
-	return processRet6At(p, nil, time.Now().UnixNano())
 }
 
 func processRet6At(p []byte, addr *wdAddr, now int64) bool {
@@ -1929,23 +1883,19 @@ func svcUninstall() error {
 type telewebService struct{}
 
 func (s *telewebService) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	changes <- svc.Status{State: svc.StartPending}
-	errCh := make(chan error, 1)
-	go func() { errCh <- runDesktop() }()
-	startupTimer := time.NewTimer(20 * time.Second)
-	defer startupTimer.Stop()
-	select {
-	case err := <-errCh:
-		if err != nil {
-			logf("service: start failed: %v", err)
-			return false, 1
-		}
-	case <-startupTimer.C:
-		go func() {
-			if err := <-errCh; err != nil {
-				logf("service: runtime error: %v", err)
-			}
-		}()
+	pending := svc.Status{State: svc.StartPending, WaitHint: 20000, CheckPoint: 1}
+	changes <- pending
+	done := make(chan error, 1)
+	go func() { done <- runDesktop() }()
+	ticker := time.NewTicker(5 * time.Second)
+	err := awaitRuntimeStartup(done, ticker.C, func() {
+		pending.CheckPoint++
+		changes <- pending
+	})
+	ticker.Stop()
+	if err != nil {
+		logf("service: start failed: %v", err)
+		return false, 1
 	}
 	changes <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 	for req := range r {
