@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/netip"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -49,4 +50,39 @@ func setSilentClientAbortMinAge(d time.Duration) {
 
 func prepareUTLSForHTTP1(conn *utls.UConn) error {
 	return prepareUTLSForHTTP1WithProfile(conn, tlsSplitNone)
+}
+
+func setBaseDir(d string) {
+	baseDirMu.Lock()
+	defer baseDirMu.Unlock()
+	baseDir = d
+}
+
+func buildStatus(apps []App) Status {
+	return buildStatusBase(apps, true, true)
+}
+
+func currentStatus() Status {
+	apps, _ := installedApps()
+	s := buildStatus(apps)
+	liveMetrics(&s)
+	return s
+}
+
+func parseMTProtoDC(init []byte) (dc int, isMedia bool, ok bool) {
+	info, err := inspectMTProtoInit(init)
+	return info.dc, info.isMedia, err == nil && info.parsedDC
+}
+
+func newMTProtoPacketFramer(initial []byte) (*mtprotoPacketFramer, error) {
+	return newMTProtoPacketFramerWithRaw(initial, true)
+}
+
+func (f *mtprotoPacketFramer) popPackets() (frames, packets [][]byte, err error) {
+	return f.popPacketsMode(true, true)
+}
+
+func resolveInitDCTarget(init []byte, dstIP netip.Addr, forceTest bool) (dc int, isMedia, isTestDC, parsed, ignoredKnown bool) {
+	_, _, dc, isMedia, isTestDC, parsed, ignoredKnown = resolveInitDCTargetInfo(init, dstIP, forceTest)
+	return dc, isMedia, isTestDC, parsed, ignoredKnown
 }

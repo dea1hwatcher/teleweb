@@ -147,6 +147,10 @@ is_stealth_enabled() {
 
 # Reset module.prop description to static clean default
 reset_description_to_default() {
+  write_module_description "Прозрачный WSS-транспорт для Telegram (DC1-DC5)"
+}
+
+write_module_description() {
   local prop=""
   if [ -d "/data/adb/modules/teleweb" ]; then
     prop="/data/adb/modules/teleweb/module.prop"
@@ -155,7 +159,7 @@ reset_description_to_default() {
   fi
   [ -f "$prop" ] && [ -w "$prop" ] || return 0
 
-  local d="Прозрачный WSS-транспорт для Telegram (DC1-DC5)"
+  local d="$1"
   local desc_current
   desc_current=$(grep "^description=" "$prop" 2>/dev/null)
   if [ "$desc_current" = "description=$d" ]; then
@@ -210,14 +214,6 @@ update_description() { # running | active | error | failed | stopped | disabled
     return 0
   fi
 
-  local prop=""
-  if [ -d "/data/adb/modules/teleweb" ]; then
-    prop="/data/adb/modules/teleweb/module.prop"
-  elif [ -n "$MODDIR" ] && [ -d "$MODDIR" ]; then
-    prop="$MODDIR/module.prop"
-  fi
-  [ -f "$prop" ] && [ -w "$prop" ] || return 0
-
   local d=""
   case "$1" in
     running|active)
@@ -228,19 +224,7 @@ update_description() { # running | active | error | failed | stopped | disabled
       d="status: disabled ❌" ;;
   esac
 
-  local desc_current
-  desc_current=$(grep "^description=" "$prop" 2>/dev/null)
-  if [ "$desc_current" = "description=$d" ]; then
-    return 0
-  fi
-
-  local tmp="$TELEWEB_DIR/module.prop.$$"
-  if awk -v d="$d" 'BEGIN { done = 0 } /^description=/ { print "description=" d; done = 1; next } { print }
-    END { if (!done) print "description=" d }' "$prop" > "$tmp" 2>/dev/null; then
-    chmod 0644 "$tmp" 2>/dev/null
-    mv -f "$tmp" "$prop" 2>/dev/null
-  fi
-  rm -f "$tmp" 2>/dev/null
+  write_module_description "$d"
   return 0
 }
 

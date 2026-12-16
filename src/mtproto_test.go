@@ -67,11 +67,20 @@ func TestWebSocketHostForDC(t *testing.T) {
 	}
 }
 
-func TestPreferredIngressForDC(t *testing.T) {
-	want := map[int]string{1: "149.154.175.50", 2: "149.154.167.220", 3: "", 4: "149.154.167.220", 5: ""}
-	for dc, expected := range want {
-		if got := preferredIngressForDC(dc); got != expected {
-			t.Errorf("preferredIngressForDC(%d)=%q, want %q", dc, got, expected)
+func TestDirectCheckIPsMatchDialEndpoints(t *testing.T) {
+	old := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer setBaseDir(old)
+	for dc := 1; dc <= 5; dc++ {
+		checks := directWSCheckIPsForDC(dc)
+		endpoints := directWSEndpointsForDC(dc, false, false)
+		if len(checks) == 0 || len(checks) != len(endpoints) {
+			t.Fatalf("DC%d checks=%v endpoints=%v", dc, checks, endpoints)
+		}
+		for i, ep := range endpoints {
+			if checks[i] != ep.ip {
+				t.Errorf("DC%d check %s differs from dial endpoint %s", dc, checks[i], ep.ip)
+			}
 		}
 	}
 }
@@ -321,7 +330,7 @@ func TestMTProtoIntermediateAndPaddedTransport(t *testing.T) {
 }
 
 func TestCandidateIngressesForDC(t *testing.T) {
-	dc2Candidates := candidateIngressesForDC(2)
+	dc2Candidates := dcSpecs[2].candidates
 	if len(dc2Candidates) < 4 {
 		t.Fatalf("expected at least 4 candidates for DC2, got %d: %#v", len(dc2Candidates), dc2Candidates)
 	}
@@ -339,7 +348,7 @@ func TestCandidateIngressesForDC(t *testing.T) {
 		}
 	}
 
-	dc1Candidates := candidateIngressesForDC(1)
+	dc1Candidates := dcSpecs[1].candidates
 	if len(dc1Candidates) < 3 || dc1Candidates[0] != "149.154.175.50" {
 		t.Errorf("unexpected DC1 candidates: %#v", dc1Candidates)
 	}
@@ -775,7 +784,7 @@ func TestMTProtoReqPQMultiAndResPQValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generateMTProtoRelayInit: %v", err)
 	}
-	proto, plainTail, decCheckStream, err := decryptMTProtoInit(init[:])
+	proto, plainTail, decCheckStream, _, _, err := decryptMTProtoInitWithState(init[:])
 	if err != nil {
 		t.Fatalf("decryptMTProtoInit on generated relay init failed: %v", err)
 	}

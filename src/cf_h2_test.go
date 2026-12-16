@@ -863,14 +863,14 @@ func TestDialH2Target_UsesDoHAndOrdersEdgeIPs(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := dialH2Target(ctx, "tcp", net.JoinHostPort(testHost, port), "127.0.0.1")
+	conn, err := dialH2Edge(ctx, "tcp", net.JoinHostPort(testHost, port), "127.0.0.1", nil)
 	if err != nil {
-		t.Fatalf("dialH2Target failed via DoH cache: %v", err)
+		t.Fatalf("dialH2Edge failed via DoH cache: %v", err)
 	}
 	_ = conn.Close()
 
 	if cfEdgeIPBlockedRecently("127.0.0.1") {
-		t.Fatal("dialH2Target should clear 127.0.0.1 cooldown via cfEdgeIPMarkReachable")
+		t.Fatal("dialH2Edge should clear 127.0.0.1 cooldown via cfEdgeIPMarkReachable")
 	}
 }
 
@@ -1000,4 +1000,18 @@ func TestResetH2IdleConnections_ClearsAtomicLastUsed(t *testing.T) {
 	if _, exists := h2LastUsedAtomic.Load("orphan-atomic.invalid"); exists {
 		t.Fatal("resetH2IdleConnections left stale orphan key in h2LastUsedAtomic")
 	}
+}
+
+// Exercise the production framing path with an identity stream.
+type identityStream struct{}
+
+func (identityStream) XORKeyStream(dst, src []byte) { copy(dst, src) }
+
+func encodeH2Reply(body []byte, proto uint32) []byte {
+	out, ptr, pool := encodeAndEncryptH2Reply(body, proto, identityStream{})
+	if ptr != nil {
+		out = bytes.Clone(out)
+		pool.Put(ptr)
+	}
+	return out
 }
