@@ -342,19 +342,50 @@ func TestWorkerCooldownAndRateLimit(t *testing.T) {
 	}
 }
 
-func TestDCLearnAndPersistence(t *testing.T) {
-	oldBase := getBaseDir()
+// Drain outstanding writers before switching directories and again before
+// TempDir cleanup. A synchronous flush alone cannot join a pending rename.
+func isolateLearnedDCStorage(t *testing.T) {
+	t.Helper()
 	tmp := t.TempDir()
+	persistLearnedDCWG.Wait()
+	oldDir := getBaseDir()
+	logMu.Lock()
+	oldLog := logFile
+	logFile = nil
+	logMu.Unlock()
 	setBaseDir(tmp)
-	defer func() { setBaseDir(oldBase) }()
+
+	learnedDCMu.Lock()
+	saved := make(map[any]any)
+	learnedDCs.Range(func(k, v any) bool { saved[k] = v; return true })
+	learnedDCs.Clear()
+	dirty, gen := learnedDCDirty, learnedDCGen
+	learnedDCDirty, learnedDCGen = false, 0
+	learnedDCMu.Unlock()
+
+	t.Cleanup(func() {
+		persistLearnedDCWG.Wait()
+		learnedDCMu.Lock()
+		learnedDCs.Clear()
+		for k, v := range saved {
+			learnedDCs.Store(k, v)
+		}
+		learnedDCDirty, learnedDCGen = dirty, gen
+		learnedDCMu.Unlock()
+		closeTestLogAndRestoreDir(oldDir)
+		logMu.Lock()
+		logFile = oldLog
+		logMu.Unlock()
+	})
+}
+
+func TestDCLearnAndPersistence(t *testing.T) {
+	isolateLearnedDCStorage(t)
 
 	// learnDC only accepts addresses inside Telegram aggregates; use an
 	// unassigned DC4 address (149.154.166.0/24, not in knownDCMap or the
 	// static media list) to exercise the learning path.
 	ip := "149.154.166.200"
-	learnedDCs.Delete(ip)
-	defer learnedDCs.Delete(ip)
-
 	if _, _, ok := lookupLearnedDC(ip); ok {
 		t.Fatal("IP should not be learned yet")
 	}
@@ -374,8 +405,8 @@ func TestDCLearnAndPersistence(t *testing.T) {
 		t.Fatalf("mediaForIP(%s) = false; want true", ip)
 	}
 
-	// Trigger persistence and reload
-	persistLearnedDCs()
+	// Verify the asynchronous write itself before reloading.
+	persistLearnedDCWG.Wait()
 
 	// Clear memory map
 	learnedDCs.Delete(ip)
@@ -805,21 +836,7 @@ func TestOrderCFEdgeIPs(t *testing.T) {
 }
 
 func TestLearnDCRejectsNonTelegram(t *testing.T) {
-	origDir := getBaseDir()
-	setBaseDir(t.TempDir())
-	origLog := logFile
-	logMu.Lock()
-	logFile = nil
-	logMu.Unlock()
-	defer func() {
-		setBaseDir(origDir)
-		logMu.Lock()
-		if logFile != nil && logFile != origLog {
-			_ = logFile.Close()
-		}
-		logFile = origLog
-		logMu.Unlock()
-	}()
+	isolateLearnedDCStorage(t)
 
 	learnDC("8.8.8.8", 203, false)
 	if _, ok := learnedDCs.Load("8.8.8.8"); ok {
@@ -843,12 +860,6 @@ func TestLearnDCRejectsNonTelegram(t *testing.T) {
 	if val, ok := learnedDCs.Load("149.154.174.100"); !ok || val.(learnedDCEntry).DC != 3 {
 		t.Fatal("shared ingress endpoint 149.154.174.100 must be learnable as DC3")
 	}
-	// Persist synchronously while baseDir still points at the temp dir so
-	// the goroutines spawned by learnDC find nothing left to write.
-	persistLearnedDCs()
-	learnedDCs.Delete("149.154.174.100")
-	learnedDCs.Delete("149.154.175.52")
-	learnedDCs.Delete("91.105.192.100")
 }
 
 func TestNoteRouteHTTPFailure_RetryAfter(t *testing.T) {
