@@ -69,9 +69,15 @@ func TestMemoryLeak_MTProtoFramer(t *testing.T) {
 
 	ws := &wsConn{conn: client, r: bufio.NewReader(client)}
 
-	runtime.GC()
-	var mBefore runtime.MemStats
-	runtime.ReadMemStats(&mBefore)
+	// Measure retained memory after both generations of sync.Pool expire.
+	retained := func() int64 {
+		runtime.GC()
+		runtime.GC()
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		return int64(stats.HeapAlloc)
+	}
+	before := retained()
 
 	// Stream 20,000 packets with varying sizes
 	payloadSample := make([]byte, 1024)
@@ -122,13 +128,9 @@ func TestMemoryLeak_MTProtoFramer(t *testing.T) {
 		t.Fatalf("f.raw capacity remained %d bytes (> 128KB) after drain; memory compaction failed", cap(f.raw))
 	}
 
-	runtime.GC()
-	var mAfter runtime.MemStats
-	runtime.ReadMemStats(&mAfter)
-
-	growth := int64(mAfter.HeapAlloc) - int64(mBefore.HeapAlloc)
-	t.Logf("Framer 20k packets + 256KB media chunk: HeapAlloc before=%d KB, after=%d KB, growth=%d KB, final raw cap=%d, plain cap=%d",
-		mBefore.HeapAlloc/1024, mAfter.HeapAlloc/1024, growth/1024, cap(f.raw), cap(f.plain))
+	after := retained()
+	growth := after - before
+	t.Logf("retained growth=%d bytes, final raw cap=%d, plain cap=%d", growth, cap(f.raw), cap(f.plain))
 
 	if growth > 1024*1024 {
 		t.Errorf("potential memory leak in framer: heap growth %d bytes (> 1MB)", growth)
@@ -464,16 +466,6 @@ func BenchmarkMTProtoFramer_Feed(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		_ = f.feed(enc, ws)
-	}
-}
-
-func BenchmarkEncodeH2Reply(b *testing.B) {
-	body := make([]byte, 1024)
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		_ = encodeH2Reply(body, 0xEFEFEFEF)
 	}
 }
 

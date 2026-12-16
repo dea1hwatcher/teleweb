@@ -55,7 +55,14 @@ async function runDiagnostics() {
     if (s.redirector) {
       items.push({ ok: true, text: 'Сетевой перехват: драйвер WinDivert активен' });
     } else if (s.running && s.isAndroid) {
-      items.push({ ok: true, text: 'Сетевой перехват: правила iptables настроены' });
+      try {
+        const rules = await api('ruleHealth');
+        items.push({ ok: rules.ipv4, text: rules.ipv4 ? 'Перехват IPv4 подтверждён' : 'Правила перехвата IPv4 не подтверждены' });
+        items.push(rules.ipv6 ? { ok: true, text: 'Перехват IPv6 подтверждён' }
+          : { warn: true, text: 'Перехват IPv6 не подтверждён. Возможен переход на IPv4' });
+      } catch {
+        items.push({ warn: true, text: 'Не удалось проверить правила перехвата' });
+      }
     } else if (s.running) {
       items.push({ warn: true, text: 'Прокси слушает локально (перехват WinDivert неактивен)' });
     } else {

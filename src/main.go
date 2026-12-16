@@ -223,12 +223,6 @@ func getBaseDir() string {
 	return baseDir
 }
 
-func setBaseDir(d string) {
-	baseDirMu.Lock()
-	defer baseDirMu.Unlock()
-	baseDir = d
-}
-
 func path(name string) string { return filepath.Join(getBaseDir(), name) }
 
 func ensureDir() { _ = os.MkdirAll(getBaseDir(), 0700) }
@@ -332,16 +326,12 @@ func fillGCStats(s *Status) {
 	}
 }
 
-// buildStatus assembles the invariant part of every status snapshot: flags
+// buildStatusBase assembles the invariant part of every status snapshot: flags
 // read from the config files, the app list, the log tail and this process's
 // Cloudflare telemetry. Callers overlay the live metrics on top — from
 // process globals inside the daemon, or from the persisted status.json when
 // a CLI process reports on a running daemon. A new status field is added
 // here exactly once.
-func buildStatus(apps []App) Status {
-	return buildStatusBase(apps, true, true)
-}
-
 func buildStatusBase(apps []App, includeLog, includeStealth bool) Status {
 	logTail := ""
 	if includeLog {
@@ -418,13 +408,6 @@ func liveMetrics(s *Status) {
 // from apps.json and the log file for the API answer.
 func statusMetrics() Status {
 	s := buildStatusBase(nil, false, true)
-	liveMetrics(&s)
-	return s
-}
-
-func currentStatus() Status {
-	apps, _ := installedApps()
-	s := buildStatus(apps)
 	liveMetrics(&s)
 	return s
 }
@@ -565,6 +548,8 @@ func writeStatusPeriodic(now time.Time) {
 
 func executeAPICommand(q apiRequest) (any, error) {
 	switch q.Cmd {
+	case "ruleHealth":
+		return map[string]bool{"ipv4": rulesHealthy(), "ipv6": ip6RulesHealthy()}, nil
 	case "status":
 		omitApps := q.OmitApps != nil && *q.OmitApps
 		omitLog := q.OmitLog != nil && *q.OmitLog
@@ -1103,28 +1088,8 @@ func serveOnPort(port int) {
 	if ln6, e6 := net.Listen("tcp6", fmt.Sprintf("%s:%d", listenHost6, port)); e6 == nil {
 		defer ln6.Close()
 		registerShutdownHook(func() { _ = ln6.Close() })
-		go func() {
-			for {
-				c, err := ln6.Accept()
-				if err != nil {
-					if handleAcceptError(err, "tcp6") {
-						return
-					}
-					continue
-				}
-				noteAcceptedConn()
-				go func(conn net.Conn) {
-					defer func() {
-						if r := recover(); r != nil {
-							logStack(fmt.Sprintf("FATAL panic in handleClient remote=%s: %v", conn.RemoteAddr(), r))
-							_ = conn.Close()
-						}
-					}()
-					handleClient(conn)
-				}(c)
-			}
-		}()
-		logf("local proxy listening on %s:%d; IPv6 ready", listenHost6, defaultPort)
+		go acceptClients(ln6, "tcp6")
+		logf("local proxy listening on %s:%d; IPv6 ready", listenHost6, port)
 	}
 	go selfDialJanitor(workerCtx)
 	if redirectorSupported() {
@@ -1134,7 +1099,7 @@ func serveOnPort(port int) {
 			defer stopRedirector()
 		}
 	}
-	logf("local proxy listening on %s:%d; %s; go=%s", listenHost4, defaultPort, procSummary(os.Getpid()), runtimeVersion())
+	logf("local proxy listening on %s:%d; %s; go=%s", listenHost4, port, procSummary(os.Getpid()), runtimeVersion())
 	writeStatus()
 	sleepWake := newSleepWakeDetector()
 	go func() {
@@ -1175,10 +1140,14 @@ func serveOnPort(port int) {
 	if isAndroidRuntime() {
 		go serveWatchdogLoop(workerCtx)
 	}
+	acceptClients(ln, "tcp4")
+}
+
+func acceptClients(ln net.Listener, network string) {
 	for {
 		c, e := ln.Accept()
 		if e != nil {
-			if handleAcceptError(e, "tcp4") {
+			if handleAcceptError(e, network) {
 				return
 			}
 			continue

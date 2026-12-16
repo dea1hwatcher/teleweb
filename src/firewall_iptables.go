@@ -574,38 +574,45 @@ func cleanupTetherMSS(bin string) {
 	}
 }
 
-// setupIPv6FilterBlock rejects non-root direct Telegram IPv6 traffic with a TCP
-// reset when the kernel lacks IPv6 NAT support. Root (uid 0) stays excluded on
-// OUTPUT so the daemon's own sockets are never blocked from fallback probes.
-func setupIPv6FilterBlock(bin string, cidrs []string) {
+// Install fallback rules for both local and tethered traffic. Try every
+// prefix even if individual rules fail and report incomplete coverage.
+func setupIPv6FilterBlock(bin string, cidrs []string, run func(string, ...string) error) error {
 	if bin == "" {
-		return
+		return fmt.Errorf("ip6tables unavailable")
 	}
+	var failures int
 	for _, cidr := range cidrs {
-		// OUTPUT: prefer root-excluding filter rule, falling back if xt_owner is absent.
-		outSpecs := [][]string{
-			{"-p", "tcp", "-d", cidr, "-m", "owner", "!", "--uid-owner", "0", "-j", "REJECT", "--reject-with", "tcp-reset"},
-			{"-p", "tcp", "-d", cidr, "-m", "owner", "!", "--uid-owner", "0", "-j", "DROP"},
-			{"-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset"},
-			{"-p", "tcp", "-d", cidr, "-j", "DROP"},
-		}
-		for _, spec := range outSpecs {
-			if runCmd(bin, append([]string{"-t", "filter", "-C", "OUTPUT"}, spec...)...) == nil {
-				break
-			}
-			if runCmd(bin, append([]string{"-t", "filter", "-I", "OUTPUT", "1"}, spec...)...) == nil {
-				break
-			}
-		}
-		// FORWARD: tethered clients have no uid; reset or drop direct Telegram IPv6.
-		if runCmd(bin, "-t", "filter", "-C", "FORWARD", "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
-			if runCmd(bin, "-t", "filter", "-I", "FORWARD", "1", "-p", "tcp", "-d", cidr, "-j", "REJECT", "--reject-with", "tcp-reset") != nil {
-				if runCmd(bin, "-t", "filter", "-C", "FORWARD", "-p", "tcp", "-d", cidr, "-j", "DROP") != nil {
-					_ = runCmd(bin, "-t", "filter", "-I", "FORWARD", "1", "-p", "tcp", "-d", cidr, "-j", "DROP")
-				}
+		for _, chain := range []string{"OUTPUT", "FORWARD"} {
+			if !ensureIPv6Filter(bin, chain, cidr, run) {
+				failures++
 			}
 		}
 	}
+	if failures != 0 {
+		return fmt.Errorf("%d IPv6 filter rules could not be installed", failures)
+	}
+	return nil
+}
+
+func ensureIPv6Filter(bin, chain, cidr string, run func(string, ...string) error) bool {
+	// Prefer a root exemption on OUTPUT where xt_owner is supported.
+	for _, owner := range []bool{true, false} {
+		if owner && chain != "OUTPUT" {
+			continue
+		}
+		base := []string{"-p", "tcp", "-d", cidr}
+		if owner {
+			base = append(base, "-m", "owner", "!", "--uid-owner", "0")
+		}
+		for _, target := range [][]string{{"-j", "REJECT", "--reject-with", "tcp-reset"}, {"-j", "DROP"}} {
+			spec := append(base, target...)
+			if run(bin, append([]string{"-t", "filter", "-C", chain}, spec...)...) == nil ||
+				run(bin, append([]string{"-t", "filter", "-I", chain, "1"}, spec...)...) == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func cleanupIPv6FilterBlock(bin string, cidrs []string) {
@@ -708,8 +715,9 @@ func setupRules() error {
 			// direct Telegram IPv6 to force immediate fallback to IPv4 WSS and
 			// persist failure state so cross-process watchdog retries later.
 			recordIPv6RuleState(false, true)
-			setupIPv6FilterBlock(ip6tables, telegramV6)
-			if strings.Contains(err.Error(), "Table does not exist") || strings.Contains(err.Error(), "can't initialize") {
+			if filterErr := setupIPv6FilterBlock(ip6tables, telegramV6, runCmd); filterErr != nil {
+				logf("redirect: IPv6 NAT failed (%v), fallback incomplete: %v", err, filterErr)
+			} else if strings.Contains(err.Error(), "Table does not exist") || strings.Contains(err.Error(), "can't initialize") {
 				logf("redirect: kernel lacks IPv6 NAT table; blocking direct Telegram IPv6 to force instant IPv4 fallback")
 			} else {
 				logf("redirect: IPv6 rules failed: %v — blocked direct Telegram IPv6 to force instant IPv4 fallback", err)
@@ -862,7 +870,9 @@ func retryFailedIPv6Rules() {
 	_, uids := installedApps()
 	if err := iptSetup(bin, uids, telegramV6, "TELEWEB", "IPv6"); err != nil {
 		recordIPv6RuleState(false, true)
-		setupIPv6FilterBlock(bin, telegramV6)
+		if filterErr := setupIPv6FilterBlock(bin, telegramV6, runCmd); filterErr != nil {
+			logf("redirect: IPv6 fallback retry incomplete: %v", filterErr)
+		}
 		unsupported := strings.Contains(err.Error(), "Table does not exist") || strings.Contains(err.Error(), "can't initialize")
 		ip6RetryBackoffSec.Store(nextIPv6RetryBackoffSec(interval, unsupported))
 		if !unsupported {

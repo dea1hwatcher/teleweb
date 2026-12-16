@@ -28,12 +28,8 @@ func writeEnabled(v bool) error {
 }
 
 // cfgFileCache memoizes config-file parses for the hot per-connection path.
-// Entries are validated by a single Stat (mtime+size) signature, so a dial
-// performs one cheap syscall instead of several full file reads and regex
-// passes, while external edits are picked up on the next call. The signature is
-// the whole invalidation mechanism: there is no time limit, which holds while
-// the filesystem reports nanosecond mtime (ext4, f2fs and NTFS all do) and a
-// rewrite of a flag file changes its size or timestamp.
+// Check mtime and size for each source on every lookup. In-process writes
+// and dynamic domain refreshes also invalidate the corresponding generation.
 var cfgFileCache = struct {
 	mu      sync.Mutex
 	entries map[string]cfgFileEntry
@@ -44,7 +40,7 @@ var cfgFileCache = struct {
 }
 
 type cfgFileEntry struct {
-	sig   uint64
+	sig   [2]uint64
 	value any
 }
 
@@ -61,7 +57,14 @@ func cachedFileRead(name string, load func() any) any {
 }
 
 func cachedFileReadNamed(cacheKey, fileName string, load func() any) any {
-	sig := cfgFileSig(fileName)
+	signature := func() [2]uint64 {
+		sig := [2]uint64{cfgFileSig(fileName)}
+		if cacheKey == "cf-domains" {
+			sig[1] = cfgFileSig("custom-cf-domain")
+		}
+		return sig
+	}
+	sig := signature()
 	cfgFileCache.mu.Lock()
 	genBefore := cfgFileCache.gens[cacheKey]
 	if e, ok := cfgFileCache.entries[cacheKey]; ok && e.sig == sig {
@@ -73,10 +76,14 @@ func cachedFileReadNamed(cacheKey, fileName string, load func() any) any {
 
 	v := load()
 
-	newSig := cfgFileSig(fileName)
+	// A concurrent external rename does not increment our local generation.
+	// Never publish a pre-rename value with the post-rename signature.
+	if signature() != sig {
+		return v
+	}
 	cfgFileCache.mu.Lock()
 	if cfgFileCache.gens[cacheKey] == genBefore {
-		cfgFileCache.entries[cacheKey] = cfgFileEntry{sig: newSig, value: v}
+		cfgFileCache.entries[cacheKey] = cfgFileEntry{sig: sig, value: v}
 	}
 	cfgFileCache.mu.Unlock()
 	return v

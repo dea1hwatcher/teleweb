@@ -107,7 +107,7 @@ func getH2Client(host string) *http.Client {
 	}
 	tr := &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialH2TLS(ctx, network, addr, host, tlsCfg)
+			return dialH2Edge(ctx, network, addr, host, tlsCfg)
 		},
 		TLSClientConfig:     tlsCfg,
 		ForceAttemptHTTP2:   true,
@@ -126,14 +126,6 @@ func getH2Client(host string) *http.Client {
 	h2LastUsed[host] = now
 	touchH2LastUsedAtomic(host, now.UnixNano())
 	return c
-}
-
-func dialH2Target(ctx context.Context, network, addr, serverHost string) (net.Conn, error) {
-	return dialH2Edge(ctx, network, addr, serverHost, nil)
-}
-
-func dialH2TLS(ctx context.Context, network, addr, serverHost string, tlsCfg *tls.Config) (net.Conn, error) {
-	return dialH2Edge(ctx, network, addr, serverHost, tlsCfg)
 }
 
 func dialH2Edge(ctx context.Context, network, addr, serverHost string, tlsCfg *tls.Config) (net.Conn, error) {
@@ -334,36 +326,6 @@ func encodeAndEncryptH2Reply(body []byte, proto uint32, enc cipher.Stream) (out 
 	return out, pooledPtr, pool
 }
 
-func encodeH2Reply(body []byte, proto uint32) []byte {
-	if len(body) == 0 {
-		return nil
-	}
-	switch proto {
-	case 0xEFEFEFEF: // Abridged
-		words := len(body) / 4
-		if words < 0x7f {
-			out := make([]byte, 1+len(body))
-			out[0] = byte(words)
-			copy(out[1:], body)
-			return out
-		}
-		out := make([]byte, 4+len(body))
-		out[0] = 0x7f
-		out[1] = byte(words)
-		out[2] = byte(words >> 8)
-		out[3] = byte(words >> 16)
-		copy(out[4:], body)
-		return out
-	case 0xEEEEEEEE, 0xDDDDDDDD: // Intermediate / Padded Intermediate
-		out := make([]byte, 4+len(body))
-		binary.LittleEndian.PutUint32(out[:4], uint32(len(body)))
-		copy(out[4:], body)
-		return out
-	default:
-		return body
-	}
-}
-
 func stripPaddedIntermediate(body []byte) ([]byte, error) {
 	if len(body) < 24 {
 		return nil, fmt.Errorf("padded MTProto packet too short (%d bytes)", len(body))
@@ -519,7 +481,7 @@ func (s *h2ReplySequencer) push(seq uint64, body []byte) error {
 		s.bufferedCount--
 		s.bufferedBytes -= len(data)
 		s.next++
-		if data == nil {
+		if len(data) == 0 {
 			continue
 		}
 		if err := s.write(data); err != nil {
