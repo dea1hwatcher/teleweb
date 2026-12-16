@@ -24,7 +24,8 @@ const ALLOWED_DESTINATIONS = new Set([
 
 const TELEGRAM_PORT = 443;
 const CONNECT_TIMEOUT_MS = 3000;
-const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+// Accept one full Go maxWSFrame even when it fills the entire queue.
+const MAX_PENDING_BYTES = 16 * 1024 * 1024;
 const MAX_PENDING_MESSAGES = 512;
 const WORKER_VERSION = "2026-12-14";
 const UTF8_ENCODER = new TextEncoder();

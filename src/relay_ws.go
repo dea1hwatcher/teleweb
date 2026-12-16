@@ -255,7 +255,7 @@ func resolveInitDCTargetInfo(init []byte, dstIP netip.Addr, forceTest bool) (inf
 	if explicitTest {
 		dc -= 10000
 	}
-	isTestDC = testDCRouting(dc, forceTest, explicitTest)
+	dstIP = dstIP.Unmap()
 	if parsed {
 		// If the destination IP is an authoritative known Telegram endpoint,
 		// check if parsed DC contradicts it. In direct MTProto connections,
@@ -267,12 +267,15 @@ func resolveInitDCTargetInfo(init []byte, dstIP netip.Addr, forceTest bool) (inf
 			parsed = false
 		}
 	}
+	if !parsed && !isCDN203IP(dstIP) {
+		dc, explicitTest = knownTestDCMap[dstIP.String()]
+		if !explicitTest {
+			dc = dcFor(dstIP)
+		}
+		isMedia = mediaForIP(dstIP)
+	}
+	isTestDC = testDCRouting(dc, forceTest, explicitTest)
 	return info, nil, dc, isMedia, isTestDC, parsed, ignoredKnown
-}
-
-func resolveInitDCTarget(init []byte, dstIP netip.Addr, forceTest bool) (dc int, isMedia, isTestDC, parsed, ignoredKnown bool) {
-	_, _, dc, isMedia, isTestDC, parsed, ignoredKnown = resolveInitDCTargetInfo(init, dstIP, forceTest)
-	return dc, isMedia, isTestDC, parsed, ignoredKnown
 }
 
 func serveConn(c net.Conn, orig netip.AddrPort) {
@@ -301,7 +304,7 @@ func serveConn(c net.Conn, orig netip.AddrPort) {
 	}
 	initInfo, initErr, dc, isMedia, isTestDC, parsed, ignoredKnown := resolveInitDCTargetInfo(init, orig.Addr(), forceTestDCCached())
 	if ignoredKnown {
-		logf("conn #%d %s: ignoring random CTR noise in init (parsed DC%d, known DC%d)", id, orig, dc, knownDCMap[orig.Addr().String()])
+		logf("conn #%d %s: ignoring random CTR noise in init (parsed DC%d, known DC%d)", id, orig, initInfo.dc, dc)
 	}
 	if parsed {
 		if !isTestDC {
@@ -323,13 +326,6 @@ func serveConn(c net.Conn, orig netip.AddrPort) {
 			logNonMTProtoRejection(id, orig, cls, initErr)
 			return
 		}
-		if testDC, ok := knownTestDCMap[orig.Addr().String()]; ok {
-			dc = testDC
-			isTestDC = true
-		} else {
-			dc = dcFor(orig.Addr())
-		}
-		isMedia = mediaForIP(orig.Addr())
 		logf("conn #%d %s: DC not recognized in init, fallback by IP -> DC%d (test=%t) media=%t", id, orig, dc, isTestDC, isMedia)
 	}
 	if cdn203Dispatch(orig, dc) {
@@ -760,6 +756,21 @@ func pauseBeforeFailedRouteClose(ctx context.Context) {
 	}
 }
 
+func watchRelayStall(stop <-chan struct{}, interval time.Duration, check func() bool) {
+	ticker := time.NewTicker(max(10*time.Millisecond, min(interval, time.Second)))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if check() {
+				return
+			}
+		}
+	}
+}
+
 func pipeWSTunnel(c net.Conn, ws *wsConn, init []byte, id int64, dc int, isMedia bool, targetIP string, guessedDC bool) {
 	initInfo, initErr := inspectMTProtoInit(init)
 	pipeWSTunnelWithInit(c, ws, init, initInfo, initErr == nil, id, dc, isMedia, targetIP, guessedDC)
@@ -903,116 +914,59 @@ func pipeWSTunnelWithInit(c net.Conn, ws *wsConn, init []byte, initInfo mtprotoI
 		}
 	}
 
-	if !isMedia {
-		if ws != nil && ws.isWorker {
-			go func() {
-				tick := stallClose / 8
-				if tick > time.Second {
-					tick = time.Second
-				}
-				if tick < 10*time.Millisecond {
-					tick = 10 * time.Millisecond
-				}
-				ticker := time.NewTicker(tick)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-stopIdle:
-						return
-					case <-ticker.C:
-						if stalled() {
-							bytes, _, _, _ := pendingUpSnapshot()
-							logf("conn #%d DC%d: %s silent for >%v with %d B awaiting answer; cutting stalled relay",
-								id, dc, ws.host, stallClose, bytes)
-							reportStall()
-							closeBoth()
-							return
-						}
-					}
-				}
-			}()
-		} else if frontDur := getFrontChatResponseTimeout(); frontDur > 0 {
-			go func() {
-				tick := frontDur / 8
-				if tick > time.Second {
-					tick = time.Second
-				}
-				if tick < 10*time.Millisecond {
-					tick = 10 * time.Millisecond
-				}
-				ticker := time.NewTicker(tick)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-stopIdle:
-						return
-					case <-ticker.C:
-						pending, _, sentAt, _ := pendingUpSnapshot()
-						if pending > 0 && sentAt > 0 && time.Since(time.Unix(0, sentAt)) >= frontDur {
-							host := ""
-							if ws != nil {
-								host = ws.host
-							}
-							logf("conn #%d DC%d: front %s silent for >%v with %d B awaiting answer; cutting stalled relay",
-								id, dc, host, frontDur, pending)
-							if host != "" {
-								noteDomainFailureForScope(host, false)
-							}
-							closeBoth()
-							return
-						}
-					}
-				}
-			}()
-		}
+	host := ""
+	if ws != nil {
+		host = ws.host
 	}
-
 	if isMedia {
-		go func() {
-			stallDur := getMediaStallTimeout()
-			if stallDur <= 0 {
-				stallDur = mediaStallTimeout
+		stallDur := getMediaStallTimeout()
+		if stallDur <= 0 {
+			stallDur = mediaStallTimeout
+		}
+		go watchRelayStall(stopIdle, stallDur/4, func() bool {
+			since := mediaPendingSince.Load()
+			lastProgress := max(since, lastDownNs.Load())
+			if since <= 0 || mediaPendingUp.Load() < mediaMinPendingUp ||
+				mediaPendingDown.Load() >= mediaMinMeaningfulDown ||
+				time.Since(time.Unix(0, lastProgress)) < stallDur {
+				return false
 			}
-			tick := stallDur / 4
-			if tick > time.Second {
-				tick = time.Second
+			logf("conn #%d DC%d media relay stalled on %s (>%v with %d B sent, <4KB received); cutting stalled relay",
+				id, dc, host, stallDur, mediaPendingUp.Load())
+			strikes, blockedFor := globalMediaCircuitBreaker.RecordStall(dc)
+			if host != "" {
+				parkFront(host, blockedFor, fmt.Sprintf("media relay stall strike %d", strikes), nil)
+				noteDomainFailureForScope(host, true)
 			}
-			if tick < 10*time.Millisecond {
-				tick = 10 * time.Millisecond
+			closeBoth()
+			return true
+		})
+	} else if ws != nil && ws.isWorker {
+		go watchRelayStall(stopIdle, stallClose/8, func() bool {
+			if !stalled() {
+				return false
 			}
-			ticker := time.NewTicker(tick)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopIdle:
-					return
-				case <-ticker.C:
-					since := mediaPendingSince.Load()
-					lastProgress := since
-					if downNs := lastDownNs.Load(); downNs > lastProgress {
-						lastProgress = downNs
-					}
-					if since > 0 &&
-						mediaPendingUp.Load() >= mediaMinPendingUp &&
-						mediaPendingDown.Load() < mediaMinMeaningfulDown &&
-						time.Since(time.Unix(0, lastProgress)) >= stallDur {
-						host := ""
-						if ws != nil {
-							host = ws.host
-						}
-						logf("conn #%d DC%d media relay stalled on %s (>%v with %d B sent, <4KB received); cutting stalled relay",
-							id, dc, host, stallDur, mediaPendingUp.Load())
-						strikes, blockedFor := globalMediaCircuitBreaker.RecordStall(dc)
-						if host != "" {
-							parkFront(host, blockedFor, fmt.Sprintf("media relay stall strike %d", strikes), nil)
-							noteDomainFailureForScope(host, true)
-						}
-						closeBoth()
-						return
-					}
-				}
+			bytes, _, _, _ := pendingUpSnapshot()
+			logf("conn #%d DC%d: %s silent for >%v with %d B awaiting answer; cutting stalled relay",
+				id, dc, host, stallClose, bytes)
+			reportStall()
+			closeBoth()
+			return true
+		})
+	} else if frontDur := getFrontChatResponseTimeout(); frontDur > 0 {
+		go watchRelayStall(stopIdle, frontDur/8, func() bool {
+			pending, _, sentAt, _ := pendingUpSnapshot()
+			if pending <= 0 || sentAt <= 0 || time.Since(time.Unix(0, sentAt)) < frontDur {
+				return false
 			}
-		}()
+			logf("conn #%d DC%d: front %s silent for >%v with %d B awaiting answer; cutting stalled relay",
+				id, dc, host, frontDur, pending)
+			if host != "" {
+				noteDomainFailureForScope(host, false)
+			}
+			closeBoth()
+			return true
+		})
 	}
 
 	var wg sync.WaitGroup

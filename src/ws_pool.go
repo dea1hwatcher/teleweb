@@ -149,20 +149,17 @@ func isPoolConnAlive(c net.Conn) bool {
 	if c == nil {
 		return false
 	}
-	// An already-expired deadline probes socket EOF/reset non-blockingly without
-	// stalling 1-15ms per WsPool.Get hit on Windows timer ticks.
-	_ = c.SetReadDeadline(time.Now())
+	// A past deadline can mask even a previously observed TCP EOF.
+	if c.SetReadDeadline(time.Now().Add(2*time.Millisecond)) != nil {
+		return false
+	}
 	var one [1]byte
 	n, err := c.Read(one[:])
-	_ = c.SetReadDeadline(time.Time{})
-	if err != nil {
-		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-			return true
-		}
-		return false // EOF, reset, or broken pipe
+	if c.SetReadDeadline(time.Time{}) != nil || n != 0 {
+		return false
 	}
-	// Unexpected unread data before MTProto handshake means socket is out of sync.
-	return n == 0
+	timeout, ok := err.(net.Error)
+	return ok && timeout.Timeout()
 }
 
 func (entry *poolEntry) isStaleOrBlocked(isMedia bool, now time.Time) bool {
@@ -565,15 +562,15 @@ func writePoolSize(sz int) error {
 		sz = 4
 	}
 	ensureDir()
+	if err := writeFileAtomic(path("pool_size"), []byte(strconv.Itoa(sz)), 0600); err != nil {
+		return err
+	}
+	invalidateCfgFileCache("pool_size")
 	if globalWsPool != nil {
 		globalWsPool.size.Store(int32(sz))
 		if sz == 0 {
 			globalWsPool.drainAll()
 		}
 	}
-	err := writeFileAtomic(path("pool_size"), []byte(strconv.Itoa(sz)), 0600)
-	if err == nil {
-		invalidateCfgFileCache("pool_size")
-	}
-	return err
+	return nil
 }

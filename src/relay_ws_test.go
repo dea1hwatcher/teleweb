@@ -1366,7 +1366,7 @@ func TestPipeWSTunnel_FrontChatResponseWatchdog(t *testing.T) {
 	}()
 
 	// Send one encrypted Intermediate packet (4-byte length = 4, 4-byte body).
-	_, _, encStream, err := decryptMTProtoInit(init)
+	_, _, encStream, _, _, err := decryptMTProtoInitWithState(init)
 	if err != nil {
 		t.Fatalf("decryptMTProtoInit failed: %v", err)
 	}

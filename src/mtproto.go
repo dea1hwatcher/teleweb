@@ -432,7 +432,7 @@ func logNonMTProtoRejection(id int64, orig netip.AddrPort, cls string, err error
 	}
 }
 
-// decryptMTProtoInit decrypts the obfuscated MTProto init header's control
+// decryptMTProtoInitWithState decrypts the obfuscated MTProto init header's control
 // tail and returns the transport tag plus a CTR stream positioned exactly at
 // payload offset 64. Obfuscated2 keeps bytes 0:56 as key/IV material: the
 // keystream is advanced over those 56 bytes before decrypting the encrypted
@@ -461,20 +461,14 @@ func decryptMTProtoInitWithState(init []byte) (proto uint32, plainTail [8]byte, 
 	return proto, plainTail, stream, block, baseIV, nil
 }
 
-func decryptMTProtoInit(init []byte) (proto uint32, plainTail [8]byte, stream cipher.Stream, err error) {
-	proto, plainTail, stream, _, _, err = decryptMTProtoInitWithState(init)
-	return proto, plainTail, stream, err
-}
-
 type mtprotoInitInfo struct {
-	proto     uint32
-	plainTail [8]byte
-	stream    cipher.Stream
-	block     cipher.Block
-	baseIV    [16]byte
-	dc        int
-	isMedia   bool
-	parsedDC  bool
+	proto    uint32
+	stream   cipher.Stream
+	block    cipher.Block
+	baseIV   [16]byte
+	dc       int
+	isMedia  bool
+	parsedDC bool
 }
 
 func parseMTProtoDCFromTail(plainTail [8]byte) (dc int, isMedia, ok bool) {
@@ -505,23 +499,14 @@ func inspectMTProtoInit(init []byte) (mtprotoInitInfo, error) {
 	}
 	dc, isMedia, ok := parseMTProtoDCFromTail(plainTail)
 	return mtprotoInitInfo{
-		proto:     proto,
-		plainTail: plainTail,
-		stream:    stream,
-		block:     block,
-		baseIV:    baseIV,
-		dc:        dc,
-		isMedia:   isMedia,
-		parsedDC:  ok,
+		proto:    proto,
+		stream:   stream,
+		block:    block,
+		baseIV:   baseIV,
+		dc:       dc,
+		isMedia:  isMedia,
+		parsedDC: ok,
 	}, nil
-}
-
-func parseMTProtoDC(init []byte) (dc int, isMedia bool, ok bool) {
-	_, plainTail, _, err := decryptMTProtoInit(init)
-	if err != nil {
-		return 0, false, false
-	}
-	return parseMTProtoDCFromTail(plainTail)
 }
 
 func mediaForIP(ip netip.Addr) bool {
@@ -702,10 +687,9 @@ func directWSCheckIPsForDC(dc int) []string {
 const cdn203IP = "91.105.192.100"
 
 // dcSpec is the single source of truth for per-DC endpoint tables: the
-// preferred ingress IP, the direct-dial candidate list, the Cloudflare Worker
+// ingress candidates used to detect shared IPs, the Cloudflare Worker
 // ?dst= target and the test-DC endpoint (empty when Telegram defines none).
 type dcSpec struct {
-	ingress    string
 	candidates []string
 	workerDst  string
 	testIP     string
@@ -713,56 +697,32 @@ type dcSpec struct {
 
 var dcSpecs = map[int]dcSpec{
 	1: {
-		ingress:    "149.154.175.50",
 		candidates: []string{"149.154.175.50", "149.154.175.51", "149.154.175.53", "149.154.175.54", "149.154.175.55", "149.154.174.100"},
 		workerDst:  "149.154.175.50",
 		testIP:     "149.154.175.10",
 	},
 	2: {
-		ingress:    "149.154.167.220",
 		candidates: []string{"149.154.167.220", "149.154.167.99", "149.154.167.51", "149.154.167.50", "149.154.167.41", "149.154.167.35", "149.154.167.36"},
 		workerDst:  "149.154.167.51",
 		testIP:     "149.154.167.40",
 	},
 	3: {
-		ingress:    "",
 		candidates: []string{"149.154.175.100", "149.154.175.101", "149.154.174.100"},
 		workerDst:  "149.154.175.100",
 		testIP:     "149.154.175.117",
 	},
 	4: {
-		ingress:    "149.154.167.220",
 		candidates: []string{"149.154.167.220", "149.154.167.99", "149.154.167.91", "149.154.167.92"},
 		workerDst:  "149.154.167.91",
 	},
 	5: {
-		ingress:    "",
 		candidates: []string{"91.108.56.100", "91.108.56.101", "91.108.56.116", "91.108.56.126", "91.108.56.198", "149.154.171.5", "149.154.170.100"},
 		workerDst:  "149.154.171.5",
 	},
 	203: {
-		ingress:    cdn203IP,
 		candidates: []string{cdn203IP},
 		workerDst:  cdn203IP,
 	},
-}
-
-func preferredIngressForDC(dc int) string {
-	if overrides := dcOverridesCached(); len(overrides) > 0 {
-		if ip, ok := overrides[dc]; ok && ip != "" {
-			return ip
-		}
-	}
-	return dcSpecs[dc].ingress
-}
-
-func candidateIngressesForDC(dc int) []string {
-	if overrides := dcOverridesCached(); len(overrides) > 0 {
-		if ip, ok := overrides[dc]; ok && ip != "" {
-			return []string{ip}
-		}
-	}
-	return dcSpecs[dc].candidates
 }
 
 // mtprotoPacketFramer converts the encrypted TCP byte stream into WebSocket
@@ -782,10 +742,6 @@ type mtprotoPacketFramer struct {
 	rawPoolPtr   *[]byte
 	initial      []byte
 	headerSent   bool
-}
-
-func newMTProtoPacketFramer(initial []byte) (*mtprotoPacketFramer, error) {
-	return newMTProtoPacketFramerWithRaw(initial, true)
 }
 
 const mtprotoFramerInitCap = 4 * 1024
@@ -920,7 +876,7 @@ func (f *mtprotoPacketFramer) nextPacketSize() (int, bool, error) {
 	return packetSizeFromHeader(f.proto, f.plain, len(f.plain))
 }
 
-// shrinkBuffers releases oversized framer buffers once the residual data is
+// shrinkSliceWithBacking releases oversized framer buffers once the residual data is
 // small, so one large media packet does not pin megabytes for the lifetime of
 // the connection.
 func shrinkSliceWithBacking(s, backing []byte) []byte {
@@ -958,23 +914,18 @@ func (f *mtprotoPacketFramer) releaseRawPoolLocked() {
 
 func (f *mtprotoPacketFramer) shrinkBuffers() {
 	if f.rawStorage != nil {
-		f.raw = shrinkSliceWithBacking(f.raw, f.rawStorage)
-		if f.rawPoolPtr != nil && cap(f.raw) < cap(*f.rawPoolPtr) {
-			f.releaseRawPoolLocked()
+		// Reslicing advances the start and reduces capacity without changing
+		// ownership. Release the lease only after moving the live suffix.
+		if f.rawPoolPtr != nil {
+			if len(f.raw) <= cap(f.rawStorage) {
+				f.raw = append(f.rawStorage[:0], f.raw...)
+				f.releaseRawPoolLocked()
+			}
+		} else {
+			f.raw = shrinkSliceWithBacking(f.raw, f.rawStorage)
 		}
 	}
 	f.plain = shrinkSliceWithBacking(f.plain, f.plainStorage)
-}
-
-// popPackets drains every complete packet currently buffered and advances the
-// framer past them. It returns, per packet, both the original encrypted frame
-// (with the transport length prefix, forwarded verbatim by the WSS relay) and
-// the decrypted packet (same prefix, POSTed by the H2 bridge). Consumers that
-// only feed the decrypted side -- the H2 bridge -- leave raw empty and get nil
-// frames. This is the single framing loop shared by both transports, which
-// previously carried two divergent copies.
-func (f *mtprotoPacketFramer) popPackets() (frames, packets [][]byte, err error) {
-	return f.popPacketsMode(true, true)
 }
 
 func (f *mtprotoPacketFramer) popPacketsMode(wantFrames, wantPackets bool) (frames, packets [][]byte, err error) {
@@ -1039,7 +990,9 @@ func (f *mtprotoPacketFramer) appendRaw(encrypted []byte) {
 		f.raw = append(dst, encrypted...)
 		return
 	}
+	// The requested size exceeds the entire lease, so append allocates.
 	f.raw = append(f.raw, encrypted...)
+	f.releaseRawPoolLocked()
 }
 
 func (f *mtprotoPacketFramer) feed(encrypted []byte, ws *wsConn) error {
