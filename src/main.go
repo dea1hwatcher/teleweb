@@ -509,8 +509,7 @@ var (
 	lastStatusWriteAt  time.Time
 )
 
-func writeStatusPeriodic(now time.Time) {
-	s := statusMetrics()
+func writeStatusPeriodic(now time.Time, s Status) {
 	// Compare stable metrics excluding Uptime so completely idle ticks reuse
 	// the existing file and merely bump mtime for daemonHealthy().
 	uptime := s.Uptime
@@ -1117,7 +1116,7 @@ func serveOnPort(port int) {
 					logf("redirector: local redirector stopped unexpectedly; attempting restart")
 					_ = startRedirector()
 				}
-				writeStatusPeriodic(time.Now())
+				writeStatusPeriodic(time.Now(), statusMetrics())
 			}
 		}
 	}()
