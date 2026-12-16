@@ -975,3 +975,65 @@ func TestWorkerAcceptsMaximumFrame(t *testing.T) {
 		t.Fatalf("worker queue=%d MiB, max frame=%d", mib, maxWSFrame)
 	}
 }
+
+func TestPeriodicStatusHeartbeatAndRewrite(t *testing.T) {
+	oldDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	defer setBaseDir(oldDir)
+	statusWriteMu.Lock()
+	oldSnapPath, oldSnap, oldWriteAt := lastStatusPath, lastStatusSnapshot, lastStatusWriteAt
+	lastStatusPath, lastStatusSnapshot, lastStatusWriteAt = "", nil, time.Time{}
+	statusWriteMu.Unlock()
+	t.Cleanup(func() {
+		statusWriteMu.Lock()
+		lastStatusPath, lastStatusSnapshot, lastStatusWriteAt = oldSnapPath, oldSnap, oldWriteAt
+		statusWriteMu.Unlock()
+	})
+	dst := path("status.json")
+	read := func() Status {
+		t.Helper()
+		b, err := os.ReadFile(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got Status
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	// Supply a fixed snapshot so RSS and GC fluctuations cannot force a rewrite.
+	t0 := time.Unix(1700000000, 0)
+	s := Status{Running: true, Uptime: 1}
+	writeStatusPeriodic(t0, s)
+	if err := os.Chtimes(dst, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	t1 := t0.Add(4 * time.Second)
+	s.Uptime = 5
+	writeStatusPeriodic(t1, s)
+	st, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ModTime().Equal(t1) || read().Uptime != 1 {
+		t.Fatalf("idle tick must only refresh mtime to %v, got %v", t1, st.ModTime())
+	}
+	s.Uptime = 11
+	writeStatusPeriodic(t0.Add(10*time.Second), s)
+	if got := read().Uptime; got != 11 {
+		t.Fatalf("stale snapshot uptime=%d, want 11", got)
+	}
+	s.Active = 2
+	writeStatusPeriodic(t0.Add(11*time.Second), s)
+	if got := read().Active; got != 2 {
+		t.Fatalf("changed metrics not persisted, active=%d", got)
+	}
+	if err := os.Remove(dst); err != nil {
+		t.Fatal(err)
+	}
+	writeStatusPeriodic(t0.Add(12*time.Second), s)
+	if got := read().Active; got != 2 {
+		t.Fatalf("missing snapshot not restored, active=%d", got)
+	}
+}
