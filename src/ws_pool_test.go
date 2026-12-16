@@ -264,14 +264,10 @@ func TestWsPoolRefillSyncsWithExhaustedRoutes(t *testing.T) {
 	})
 
 	// Mark direct DC2 ingresses as recently failed.
-	for _, cip := range candidateIngressesForDC(2) {
+	for _, cip := range directWSCheckIPsForDC(2) {
 		directDialMarkFail(cip)
 		c := cip
 		t.Cleanup(func() { directDialMarkReachable(c) })
-	}
-	if pref := preferredIngressForDC(2); pref != "" {
-		directDialMarkFail(pref)
-		t.Cleanup(func() { directDialMarkReachable(pref) })
 	}
 
 	parkFront(frontHost(2, testDomain), 4*time.Minute, "test park", nil)
@@ -571,10 +567,7 @@ func TestWsPoolRefill_DiscardsStaleEpochOnWake(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Block direct DC2 fallbacks so dialTelegramWS relies strictly on the CF front.
-	if pref := preferredIngressForDC(2); pref != "" {
-		directDialMarkFail(pref)
-	}
-	for _, cip := range candidateIngressesForDC(2) {
+	for _, cip := range directWSCheckIPsForDC(2) {
 		directDialMarkFail(cip)
 	}
 
@@ -780,10 +773,7 @@ func TestWsPoolRefill_RechecksCooldownBeforeNextBatchSlot(t *testing.T) {
 		_ = writeCustomCFWorker(prevWorker)
 		cfHostCache.Delete(routeKey(2, false))
 	})
-	if pref := preferredIngressForDC(2); pref != "" {
-		directDialMarkFail(pref)
-	}
-	for _, cip := range candidateIngressesForDC(2) {
+	for _, cip := range directWSCheckIPsForDC(2) {
 		directDialMarkFail(cip)
 	}
 

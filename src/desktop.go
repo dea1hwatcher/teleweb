@@ -60,24 +60,8 @@ func selfDialRegisterTarget(port uint16, dst netip.AddrPort, ttl time.Duration) 
 	selfDialMu.Unlock()
 }
 
-func selfDialRegister(port uint16) {
-	selfDialRegisterTarget(port, netip.AddrPort{}, selfDialGrace)
-}
-
-// selfDialExpire extends the retention of port for a short grace period after close.
-func selfDialExpire(port uint16) {
-	selfDialRegister(port)
-}
-
 func selfDialExpireTarget(port uint16, dst netip.AddrPort) {
 	selfDialRegisterTarget(port, dst, selfDialGrace)
-}
-
-func selfDialDelete(port uint16) {
-	selfDialMu.Lock()
-	delete(selfDialPorts, port)
-	selfDialActive.Store(int32(len(selfDialPorts)))
-	selfDialMu.Unlock()
 }
 
 func selfDialDeleteTarget(port uint16, dst netip.AddrPort) {
@@ -492,6 +476,18 @@ func cmdRun() {
 				stopAllRuntime()
 				os.Exit(1)
 			}
+		}
+	}
+}
+
+// Only the startup result can authorize a transition to Running.
+func awaitRuntimeStartup(done <-chan error, ticks <-chan time.Time, progress func()) error {
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-ticks:
+			progress()
 		}
 	}
 }

@@ -137,9 +137,8 @@ func TestDCOverridesParsing(t *testing.T) {
 		t.Errorf("overrides mismatch: %#v", overrides)
 	}
 
-	// Check preferredIngressForDC respects override
-	if got := preferredIngressForDC(1); got != "149.154.175.55" {
-		t.Errorf("preferredIngressForDC(1) = %q, want %q", got, "149.154.175.55")
+	if got := directWSCheckIPsForDC(1); len(got) != 1 || got[0] != "149.154.175.55" {
+		t.Errorf("directWSCheckIPsForDC(1) ignored override: %v", got)
 	}
 
 	// Invalid input format validation
@@ -425,7 +424,7 @@ func TestDC203FrontHostAndSpecs(t *testing.T) {
 	if !ok {
 		t.Fatal("dcSpecs[203] not found")
 	}
-	if spec.ingress != cdn203IP || len(spec.candidates) == 0 || spec.candidates[0] != cdn203IP || spec.workerDst != cdn203IP {
+	if len(spec.candidates) == 0 || spec.candidates[0] != cdn203IP || spec.workerDst != cdn203IP {
 		t.Fatalf("unexpected dcSpecs[203]: %+v", spec)
 	}
 }
