@@ -520,17 +520,9 @@ func TestMemoryLeak_WsPool_DisabledDrain(t *testing.T) {
 // be relayed verbatim, server pings must be answered, and a server close must
 // tear both directions down without leaking goroutines.
 func TestPipeWSTunnelRoundTrip(t *testing.T) {
-	oldDir := baseDir
-	baseDir = t.TempDir()
-	t.Cleanup(func() {
-		baseDir = oldDir
-		logMu.Lock()
-		if logFile != nil {
-			_ = logFile.Close()
-			logFile = nil
-		}
-		logMu.Unlock()
-	})
+	oldDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	t.Cleanup(func() { closeTestLogAndRestoreDir(oldDir) })
 
 	runtime.GC()
 	initialGoroutines := runtime.NumGoroutine()
@@ -577,7 +569,7 @@ func TestPipeWSTunnelRoundTrip(t *testing.T) {
 
 		serverWS := &wsConn{conn: serverPeer, r: sr}
 		op, payload, bufPtr, err := serverWS.readFrame()
-		releaseFrame(bufPtr)
+		defer releaseFrame(bufPtr)
 		if err != nil {
 			serverErr <- err
 			return
@@ -587,7 +579,7 @@ func TestPipeWSTunnelRoundTrip(t *testing.T) {
 			return
 		}
 		op, payload, bufPtr, err = serverWS.readFrame()
-		releaseFrame(bufPtr)
+		defer releaseFrame(bufPtr)
 		if err != nil {
 			serverErr <- err
 			return
@@ -607,7 +599,7 @@ func TestPipeWSTunnelRoundTrip(t *testing.T) {
 			return
 		}
 		op, payload, bufPtr, err = serverWS.readFrame()
-		releaseFrame(bufPtr)
+		defer releaseFrame(bufPtr)
 		if err != nil {
 			serverErr <- err
 			return
