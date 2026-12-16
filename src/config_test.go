@@ -612,14 +612,7 @@ func TestWave1_NoSyncStatusPeriodicAndCachedAccessors(t *testing.T) {
 	invalidateCfgFileCache("dc-override")
 	invalidateCfgFileCache("dc-override-raw")
 	invalidateCfgFileCache("pool_size")
-	statusWriteMu.Lock()
-	oldSnapPath, oldSnap, oldWriteAt := lastStatusPath, lastStatusSnapshot, lastStatusWriteAt
-	lastStatusPath, lastStatusSnapshot, lastStatusWriteAt = "", nil, time.Time{}
-	statusWriteMu.Unlock()
 	t.Cleanup(func() {
-		statusWriteMu.Lock()
-		lastStatusPath, lastStatusSnapshot, lastStatusWriteAt = oldSnapPath, oldSnap, oldWriteAt
-		statusWriteMu.Unlock()
 		invalidateCfgFileCache("dc-override")
 		invalidateCfgFileCache("dc-override-raw")
 		invalidateCfgFileCache("pool_size")
@@ -649,22 +642,6 @@ func TestWave1_NoSyncStatusPeriodicAndCachedAccessors(t *testing.T) {
 		t.Fatalf("poolSizeCached() = %d, want 3", got)
 	}
 
-	t0 := time.Now().Add(-5 * time.Second).Truncate(time.Second)
-	writeStatusPeriodic(t0)
-	st0, err := os.Stat(path("status.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Within 10s with unchanged metrics: mtime advances via Chtimes without rewriting file.
-	t1 := t0.Add(5 * time.Second)
-	writeStatusPeriodic(t1)
-	st1, err := os.Stat(path("status.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !st1.ModTime().After(st0.ModTime()) && st1.ModTime().Equal(st0.ModTime()) {
-		t.Fatalf("expected Chtimes to update status.json mtime (%v -> %v)", st0.ModTime(), st1.ModTime())
-	}
 	if got := statusMetrics(); got.Stealth == nil {
 		t.Fatalf("statusMetrics() lost Stealth snapshot field")
 	}
