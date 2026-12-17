@@ -54,6 +54,18 @@ jobs:
             node tests/webui/test_static.js
           fi
 
+      - uses: actions/setup-node@v4
+        if: hashFiles('tests/worker/package-lock.json') != '' && hashFiles('worker/cloudflare-worker.js') != ''
+        with:
+          node-version: "24"
+
+      - name: Run local Worker integration tests
+        if: hashFiles('tests/worker/package-lock.json') != '' && hashFiles('worker/cloudflare-worker.js') != ''
+        working-directory: tests/worker
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
