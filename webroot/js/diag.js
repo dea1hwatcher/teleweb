@@ -8,10 +8,12 @@ async function testCFEndpoint(type) {
   resEl.innerHTML = '<span style="color:var(--md-sys-color-on-surface-variant);">Проверка соединения…</span>';
   if (btn) btn.disabled = true;
   try {
-    const d = await api('cftest', { target: target });
-    if (d && (d.reachable || d.ok)) {
+    const d = await api('cftest', { target, probeMTProto: true });
+    if (d && d.reachable && d.mtproto_ok === false) {
+      resEl.textContent = `WSS доступен за ${d.latency_ms} мс. Ошибка MTProto — ${d.error || "нет ответа"}`;
+    } else if (d && (d.reachable || d.ok)) {
       const popInfo = d.pop ? ` · PoP: ${escapeHTML(d.pop)}` : '';
-      resEl.innerHTML = `<span style="color:var(--status-ok, #6dd58c);font-weight:500;">✓ Доступен (${d.latency_ms} мс${popInfo})</span>`;
+      resEl.innerHTML = `<span style="color:var(--status-ok, #6dd58c);font-weight:500;">✓ WSS (${d.latency_ms} мс${popInfo})${d.mtproto_ok ? " · MTProto DC2 " + Number(d.mtproto_ms) + " мс" : ""}</span>`;
     } else {
       const err = (d && d.error) ? d.error : 'соединение не удалось';
       resEl.innerHTML = `<span style="color:var(--status-bad, #ffb4ab);font-weight:500;">✗ Недоступен (${escapeHTML(err)})</span>`;
@@ -78,10 +80,15 @@ async function runDiagnostics() {
 
     // 4. Cloudflare Edge probe
     try {
-      const cfRes = await api('cftest', {});
+      const cfRes = await api('cftest', { probeMTProto: true });
       if (cfRes && (cfRes.reachable || cfRes.ok)) {
         const pop = cfRes.pop ? ` · PoP: ${cfRes.pop}` : '';
-        items.push({ ok: true, text: `Cloudflare Edge: доступен (${cfRes.latency_ms} мс${pop})` });
+        items.push({ ok: true, text: `WSS доступен (${cfRes.latency_ms} мс${pop})` });
+        if (typeof cfRes.mtproto_ok === "boolean") {
+          items.push({ ok: cfRes.mtproto_ok, text: cfRes.mtproto_ok
+            ? `MTProto DC2 · resPQ за ${cfRes.mtproto_ms} мс`
+            : `MTProto DC2 · ${cfRes.error || "нет ответа"}` });
+        }
       } else {
         items.push({ ok: false, text: `Cloudflare Edge: сбой проверки (${cfRes.error || 'таймаут'})` });
       }

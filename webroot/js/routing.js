@@ -32,6 +32,10 @@ bindConfigToggle("swDoH", "dohEnabled",
   "Защищенный Multi-DoH включен", "Multi-DoH выключен");
 bindConfigToggle("swH2Media", "h2MediaEnabled",
   "HTTP/2 ускорение медиа включено", "HTTP/2 ускорение медиа выключено");
+bindConfigToggle("swMediaQueue", "mediaQueue",
+  "Очередь медиа включена", "Очередь медиа выключена");
+bindConfigToggle("swMediaDirectDNS", "mediaDirectDNS",
+  "Прямой WSS через DNS включён", "Прямой WSS через DNS выключен");
 bindConfigToggle("swForceTestDC", "forceTestDc",
   "Тестовые DC Telegram форсированы", "Тестовые DC отключены");
 bindConfigToggle("swDC203", "dc203DirectTcp",

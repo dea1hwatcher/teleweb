@@ -730,6 +730,7 @@ var dcSpecs = map[int]dcSpec{
 // relay silently discards bytes after the first packet in a frame, so forwarding
 // arbitrary TCP Read() chunks as frames is not safe.
 type mtprotoPacketFramer struct {
+	onPacket     func(int, uint64)
 	proto        uint32
 	stream       cipher.Stream
 	block        cipher.Block
@@ -995,6 +996,25 @@ func (f *mtprotoPacketFramer) appendRaw(encrypted []byte) {
 	f.releaseRawPoolLocked()
 }
 
+// Only complete, successfully forwarded transport packets can start
+// response timers. The peer may reply before writeFrame returns.
+func (f *mtprotoPacketFramer) sendPacket(ws *wsConn, frame []byte) error {
+	generation := ws.replies.Load()
+	if !f.headerSent {
+		if err := ws.writeFramePrefix(2, f.initial, frame); err != nil {
+			return err
+		}
+		f.headerSent = true
+		f.initial = nil
+	} else if err := ws.writeFrame(2, frame); err != nil {
+		return err
+	}
+	if f.onPacket != nil {
+		f.onPacket(len(frame), generation)
+	}
+	return nil
+}
+
 func (f *mtprotoPacketFramer) feed(encrypted []byte, ws *wsConn) error {
 	if len(encrypted) == 0 {
 		return nil
@@ -1023,13 +1043,7 @@ func (f *mtprotoPacketFramer) feed(encrypted []byte, ws *wsConn) error {
 			}
 			popped = true
 			frame := f.raw[:n]
-			if !f.headerSent {
-				if err := ws.writeFramePrefix(2, f.initial, frame); err != nil {
-					return err
-				}
-				f.headerSent = true
-				f.initial = nil
-			} else if err := ws.writeFrame(2, frame); err != nil {
+			if err := f.sendPacket(ws, frame); err != nil {
 				return err
 			}
 			f.raw = f.raw[n:]
@@ -1055,13 +1069,7 @@ func (f *mtprotoPacketFramer) feed(encrypted []byte, ws *wsConn) error {
 		return err
 	}
 	for _, frame := range frames {
-		if !f.headerSent {
-			if err := ws.writeFramePrefix(2, f.initial, frame); err != nil {
-				return err
-			}
-			f.headerSent = true
-			f.initial = nil
-		} else if err := ws.writeFrame(2, frame); err != nil {
+		if err := f.sendPacket(ws, frame); err != nil {
 			return err
 		}
 		f.ctrOffset += uint64(len(frame))
