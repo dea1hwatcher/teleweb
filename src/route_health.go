@@ -241,6 +241,10 @@ func routeCacheFresh(key, host string) bool {
 }
 
 type routeHealthState struct {
+	// Server restrictions survive a network handover, unlike local failures.
+	providerUntil time.Time
+	// retryAt permits one early retry of a network timeout, never a provider refusal.
+	retryAt  time.Time
 	count    int
 	failures int
 	last     time.Time
@@ -306,7 +310,7 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 	}
 	if sec, err := strconv.Atoi(raw); err == nil {
 		if sec > 0 {
-			return time.Duration(sec) * time.Second, true
+			return time.Duration(min(sec, 86400)) * time.Second, true
 		}
 		return 0, false
 	}
@@ -361,7 +365,7 @@ func isWorkerInCooldown(host string, optDC ...int) bool {
 			if now.Before(cd.until) {
 				return true
 			}
-			workerCooldowns.Delete(k)
+			workerCooldowns.CompareAndDelete(k, v)
 		}
 	}
 	if v, ok := workerCooldowns.Load(host); ok {
@@ -369,7 +373,7 @@ func isWorkerInCooldown(host string, optDC ...int) bool {
 		if now.Before(cd.until) {
 			return true
 		}
-		workerCooldowns.Delete(host)
+		workerCooldowns.CompareAndDelete(host, v)
 	}
 	return false
 }
@@ -388,7 +392,7 @@ func workerCooldownRemaining(host string, optDC ...int) time.Duration {
 			if now.Before(cd.until) {
 				maxRem = cd.until.Sub(now)
 			} else {
-				workerCooldowns.Delete(k)
+				workerCooldowns.CompareAndDelete(k, v)
 			}
 		}
 	}
@@ -399,20 +403,32 @@ func workerCooldownRemaining(host string, optDC ...int) time.Duration {
 				maxRem = rem
 			}
 		} else {
-			workerCooldowns.Delete(host)
+			workerCooldowns.CompareAndDelete(host, v)
 		}
 	}
 	return maxRem
 }
 
+var workerLimitMu sync.Mutex
+
 func markWorkerCooldownDC(host string, dc int, retryAfter time.Duration) {
+	workerLimitMu.Lock()
+	defer workerLimitMu.Unlock()
 	key := host
 	if dc > 0 {
 		key = workerCooldownKey(host, dc)
 	}
 	var strikes int
 	if v, ok := workerCooldowns.Load(key); ok {
-		strikes = v.(workerCooldownState).strikes + 1
+		prev := v.(workerCooldownState)
+		if time.Now().Before(prev.until) {
+			if until := time.Now().Add(min(retryAfter, 24*time.Hour)); until.After(prev.until) {
+				prev.until = until
+				workerCooldowns.Store(key, prev)
+			}
+			return
+		}
+		strikes = prev.strikes + 1
 	} else {
 		strikes = 1
 	}
@@ -442,7 +458,11 @@ func markWorkerCooldownDC(host string, dc int, retryAfter time.Duration) {
 
 func markWorkerRateLimit(host string, dc int, err error) {
 	var rle *RateLimitError
-	if errors.As(err, &rle) && rle.StatusCode == http.StatusTooManyRequests {
+	if errors.As(err, &rle) && rle.StatusCode == http.StatusForbidden {
+		markWorkerCooldownDC(host, 0, max(5*time.Minute, rle.RetryAfter))
+		return
+	}
+	if rle != nil && rle.StatusCode == http.StatusTooManyRequests {
 		wait := rle.RetryAfter
 		if !rle.HasRetryAfter || wait <= 0 {
 			wait = nextUTCMidnightCooldown(time.Now())
@@ -977,17 +997,6 @@ func routeCoolingDown(host string) bool {
 	return ok && time.Now().Before(state.until)
 }
 
-// clearRouteHealth resets the failure history after a successful dial so a
-// single later timeout cannot inherit a fully grown 30-minute backoff.
-func clearRouteHealth(host string) {
-	if host == "" {
-		return
-	}
-	routeHealthMu.Lock()
-	delete(routeHealth, host)
-	routeHealthMu.Unlock()
-}
-
 // backgroundDialCtxKey marks dials that are not driven by a client connection
 // (currently WsPool refills). Their failures say nothing about what a client
 // would experience, and letting them write to the shared route-health table let
@@ -1051,12 +1060,20 @@ const (
 // host-specific (429/403), and a park must never shorten a longer cooldown
 // already recorded for the host.
 func parkFront(host string, park time.Duration, reason string, err error) {
+	parkFrontUntil(host, park, reason, err, false)
+}
+
+func parkFrontUntil(host string, park time.Duration, reason string, err error, timeout bool) {
 	now := time.Now()
 	parkJittered := jitterDuration(park, 0.10)
 	routeHealthMu.Lock()
 	state := routeHealth[host]
 	if until := now.Add(parkJittered); until.After(state.until) {
 		state.until = until
+		state.retryAt = time.Time{}
+		if timeout && !now.Before(state.providerUntil) {
+			state.retryAt = now.Add(park * 4 / 5)
+		}
 	}
 	logNow := state.busyAt.IsZero() || now.Sub(state.busyAt) >= serverBusyLogInterval
 	if logNow {
@@ -1077,7 +1094,7 @@ func noteServerBusy(host string, err error) {
 
 // noteFrontUnreachable handles a dial or read timeout towards a front.
 func noteFrontUnreachable(host string, err error) {
-	parkFront(host, frontTimeoutPark, "front unreachable", err)
+	parkFrontUntil(host, frontTimeoutPark, "front unreachable", err, true)
 }
 
 func isLocalNetworkDownError(err error) bool {
@@ -1529,6 +1546,11 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 
 	candHosts := make([]string, n)
 	cooling := make([]bool, n)
+	until := make([]time.Time, n)
+	protected := make([]bool, n)
+	fallback := -1
+	var earliest time.Time
+	var restricted bool
 	tiers := make([]int, n)
 	rtts := make([]time.Duration, n)
 
@@ -1546,6 +1568,11 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 	for i, h := range candHosts {
 		if st, ok := routeHealth[h]; ok && now.Before(st.until) {
 			cooling[i] = true
+			blocked := now.Before(st.providerUntil)
+			until[i], protected[i] = st.until, blocked
+			if fallback < 0 || (restricted && !blocked) || (restricted == blocked && st.until.Before(earliest)) {
+				fallback, earliest, restricted = i, st.until, blocked
+			}
 		}
 	}
 	routeHealthMu.RUnlock()
@@ -1601,7 +1628,11 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 		host := candHosts[idx]
 		switch tiers[idx] {
 		case 0:
-			tierA = append(tierA, tierAItem{host: host, rtt: rtts[idx], rotIdx: i, active: active})
+			rtt := rtts[idx]
+			if isMedia {
+				rtt = mediaRankRTT(dc, host, rtt, now)
+			}
+			tierA = append(tierA, tierAItem{host: host, rtt: rtt, rotIdx: i, active: active})
 		case 1:
 			tierB = append(tierB, tierFrontItem{host: host, active: active})
 		default:
@@ -1668,22 +1699,20 @@ func frontCandidatesForRaceForScope(dc int, isMedia bool, domains []string, star
 
 	hosts = appendTierHosts(hosts, tierC, max)
 
-	// When every front is parked, still return one candidate preferring lowest
-	// tier and fastest RTT rather than collapsing to direct-only dials.
-	if len(hosts) == 0 {
-		bestHost := candHosts[start%n]
-		bestTier := 3
-		bestRTT := time.Duration(0)
-		for i := 0; i < n; i++ {
-			idx := (start + i) % n
-			tier, rtt := tiers[idx], rtts[idx]
-			if tier < bestTier || (tier == bestTier && rtt > 0 && (bestRTT == 0 || rtt < bestRTT)) {
-				bestTier = tier
-				bestRTT = rtt
-				bestHost = candHosts[idx]
+	// Retain a structural candidate even if all are restricted. Admission
+	// enforces the provider deadline before any socket or DNS work.
+	if len(hosts) == 0 && fallback >= 0 {
+		// Equivalent short parks differ only by jitter. Retain the proven
+		// quality/RTT order within that group.
+		for i := range domains {
+			if !cooling[i] || protected[i] != restricted || until[i].Sub(earliest) > time.Second {
+				continue
+			}
+			if tiers[i] < tiers[fallback] || (tiers[i] == tiers[fallback] && rtts[i] > 0 && (rtts[fallback] == 0 || rtts[i] < rtts[fallback])) {
+				fallback = i
 			}
 		}
-		hosts = append(hosts, bestHost)
+		hosts = append(hosts, candHosts[fallback])
 	}
 	return hosts
 }
@@ -1810,7 +1839,31 @@ func currentNetworkEpoch() uint64 {
 }
 
 func bumpNetworkEpoch() uint64 {
-	return networkEpoch.Add(1)
+	setupNetwork.Lock()
+	cancel := setupNetwork.cancel
+	setupNetwork.ctx, setupNetwork.cancel = context.WithCancel(context.Background())
+	epoch := networkEpoch.Add(1)
+	setupNetwork.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return epoch
+}
+
+func resetFrontNetworkFailures() {
+	routeHealthMu.Lock()
+	now := time.Now()
+	for host, state := range routeHealth {
+		if now.Before(state.providerUntil) {
+			state.until = state.providerUntil
+			state.retryAt = time.Time{}
+			state.count = 0
+			routeHealth[host] = state
+		} else {
+			delete(routeHealth, host)
+		}
+	}
+	routeHealthMu.Unlock()
 }
 
 // resetTransientStateOnWake clears idle sockets and transient route/DNS/edge
@@ -1823,10 +1876,12 @@ func resetTransientStateOnWake(reason string) {
 	resetDoHIdleConnections()
 	resetH2IdleConnections()
 	clearDoHCache()
+	dnsCacheMu.Lock()
+	dnsCacheServers = nil
+	dnsCacheAt = time.Time{}
+	dnsCacheMu.Unlock()
 
-	routeHealthMu.Lock()
-	clear(routeHealth)
-	routeHealthMu.Unlock()
+	resetFrontNetworkFailures()
 
 	h2FailsMu.Lock()
 	clear(h2Fails)
@@ -1846,7 +1901,7 @@ func resetTransientStateOnWake(reason string) {
 
 	if globalWsPool != nil {
 		globalWsPool.DiscardIdle()
-		globalWsPool.ResetAllBackoffs()
+		globalWsPool.resetBackoffs()
 	}
 }
 
@@ -1900,7 +1955,7 @@ func sweepRouteCaches() {
 	workerCooldowns.Range(func(key, val any) bool {
 		if cd, ok := val.(workerCooldownState); ok {
 			if now.After(cd.until) {
-				workerCooldowns.Delete(key)
+				workerCooldowns.CompareAndDelete(key, val)
 			}
 		}
 		return true
@@ -1998,7 +2053,10 @@ func noteEarlyRemoteClose(key, host string, err error, age time.Duration, up, do
 	series := state.count // log value: position within the current EOF series
 	if state.count >= 2 {
 		state.failures++
-		state.until = now.Add(routeBackoffWithJitter(state.failures))
+		if until := now.Add(routeBackoffWithJitter(state.failures)); until.After(state.until) {
+			state.until = until
+			state.retryAt = time.Time{}
+		}
 		state.count = 0
 	}
 	routeHealth[host] = state
@@ -2077,6 +2135,13 @@ func routeHTTPRejection(msg string) int {
 	return routeRejectNone
 }
 
+func noteProviderResponse(host string, resp *http.Response) {
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		wait, has := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		noteRouteHTTPFailure(host, &RateLimitError{StatusCode: resp.StatusCode, RetryAfter: wait, HasRetryAfter: has})
+	}
+}
+
 func noteRouteHTTPFailure(host string, err error) {
 	if host == "" || err == nil {
 		return
@@ -2087,10 +2152,13 @@ func noteRouteHTTPFailure(host string, err error) {
 
 	switch routeHTTPRejection(msg) {
 	case routeRejectServer:
-		// 5xx comes from the shared upstream behind every front, not from the
-		// host itself: park it briefly and never escalate (see noteServerBusy).
-		noteServerBusy(host, err)
-		return
+		// Use a short busy park unless the server supplies a retry deadline.
+		var limit *RateLimitError
+		if !errors.As(err, &limit) || limit.RetryAfter <= 0 {
+			noteServerBusy(host, err)
+			return
+		}
+		reason = "HTTP 503 (Retry-After)"
 	case routeRejectRateLimit:
 		reason = "HTTP 429 (Rate Limit)"
 	case routeRejectForbidden:
@@ -2111,27 +2179,35 @@ func noteRouteHTTPFailure(host string, err error) {
 	now := time.Now()
 	routeHealthMu.Lock()
 	state := routeHealth[host]
-	// A failure long after the previous series must start a fresh escalation:
-	// without this decay a single 429 weeks later inherits the fully grown
-	// backoff accumulated by past incidents. 10 min exceeds any cooldown this
-	// loop can produce below the sweep threshold, so ongoing incidents keep
-	// escalating while a quiet host starts over at the base 30s.
+	// No new provider attempt may start during this window. Late responses
+	// from overlapping attempts can only extend an explicit Retry-After.
+	var rle *RateLimitError
+	var retry time.Duration
+	if errors.As(err, &rle) {
+		retry = min(rle.RetryAfter, 24*time.Hour)
+	}
+	if now.Before(state.providerUntil) {
+		if until := now.Add(retry); until.After(state.providerUntil) {
+			state.providerUntil = until
+			if until.After(state.until) {
+				state.until = until
+			}
+			routeHealth[host] = state
+		}
+		routeHealthMu.Unlock()
+		return
+	}
 	if !state.last.IsZero() && now.Sub(state.last) > 10*time.Minute {
 		state.failures = 0
 	}
 	state.failures++
-	cooldown = routeBackoffWithJitter(state.failures)
-	var rle *RateLimitError
-	if errors.As(err, &rle) && rle.RetryAfter > 0 {
-		if rle.RetryAfter > cooldown {
-			cooldown = rle.RetryAfter
-		}
-	}
-	if cooldown > 5*time.Minute {
-		cooldown = 5 * time.Minute
-	}
+	cooldown = max(retry, min(routeBackoffWithJitter(state.failures), 5*time.Minute))
 	wasCooling := now.Before(state.until)
-	state.until = now.Add(cooldown)
+	state.providerUntil = now.Add(cooldown)
+	state.retryAt = time.Time{}
+	if state.providerUntil.After(state.until) {
+		state.until = state.providerUntil
+	}
 	state.last = now
 	routeHealth[host] = state
 	capRouteHealthLocked()

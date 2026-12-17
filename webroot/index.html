@@ -251,6 +251,23 @@
           </span>
         </label>
 
+        <label class="list-item clickable state">
+          <span class="li-icon"><svg class="icon s20" aria-hidden="true"><use href="#i-motion"/></svg></span>
+          <span class="li-text">
+            <span class="li-primary">Очередь медиа</span>
+            <span class="li-secondary">Эксперимент. От 3 до 5 одновременных медиасессий, ожидание до 5 секунд. Чаты без ограничений.</span>
+          </span>
+          <span class="li-trail"><input type="checkbox" class="switch" role="switch" id="swMediaQueue" aria-label="Очередь медиа"></span>
+        </label>
+        <label class="list-item clickable state">
+          <span class="li-icon"><svg class="icon s20" aria-hidden="true"><use href="#i-science"/></svg></span>
+          <span class="li-text">
+            <span class="li-primary">Прямой WSS для медиа через DNS</span>
+            <span class="li-secondary">Эксперимент. Одна дополнительная сессия на DC. DNS-резолвер увидит имя узла Telegram.</span>
+          </span>
+          <span class="li-trail"><input type="checkbox" class="switch" role="switch" id="swMediaDirectDNS" aria-label="Прямой WSS через DNS"></span>
+        </label>
+
         <!-- Telegram Test DC -->
         <label class="list-item clickable state">
           <span class="li-icon"><svg class="icon s20" aria-hidden="true"><use href="#i-science"/></svg></span>
@@ -392,6 +409,14 @@
               <span class="stat-num" id="trafficDown">0 Б</span>
             </span>
           </div>
+        </div>
+        <div class="list-item">
+          <span class="li-text">
+            <span class="li-primary">Медиасессии</span>
+            <span class="li-secondary" id="mediaActivity">—</span>
+            <span class="li-secondary" id="mediaRates">—</span>
+            <span class="li-secondary" id="mediaProgress">—</span>
+          </span>
         </div>
       </div>
     </div>

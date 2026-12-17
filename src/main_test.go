@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -741,6 +744,7 @@ func TestStatus_DeadPIDClearsActiveTelemetry(t *testing.T) {
 		WS:         4,
 		Uptime:     95,
 		PoolHits:   12,
+		Media:      mediaStatus{Active: 2, Waiting: 3, Connecting: 1, Pending: 2, Bps5: 1024},
 	}
 	raw, err := json.Marshal(stale)
 	if err != nil {
@@ -751,7 +755,7 @@ func TestStatus_DeadPIDClearsActiveTelemetry(t *testing.T) {
 	}
 
 	got := status()
-	if got.Running || got.Redirector || got.Active != 0 || got.WS != 0 || got.Uptime != 0 {
+	if got.Running || got.Redirector || got.Active != 0 || got.WS != 0 || got.Uptime != 0 || got.Media != (mediaStatus{}) {
 		t.Fatalf("expected dead daemon status() to zero active/redirector/uptime, got %+v", got)
 	}
 }
@@ -1035,5 +1039,540 @@ func TestPeriodicStatusHeartbeatAndRewrite(t *testing.T) {
 	writeStatusPeriodic(t0.Add(12*time.Second), s)
 	if got := read().Active; got != 2 {
 		t.Fatalf("missing snapshot not restored, active=%d", got)
+	}
+}
+
+func isolateRecoveryTest(t *testing.T) {
+	t.Helper()
+	prevDir := getBaseDir()
+	setBaseDir(t.TempDir())
+	routeHealthMu.Lock()
+	oldRoutes := routeHealth
+	routeHealth = make(map[string]routeHealthState)
+	routeHealthMu.Unlock()
+	dcDomainAffinityMu.Lock()
+	affinity, had := dcDomainAffinity[2]
+	delete(dcDomainAffinity, 2)
+	dcDomainAffinityMu.Unlock()
+	oldFails := directDialFails
+	directDialFails = newFailCache(time.Minute)
+	prevCB := globalMediaCircuitBreaker
+	globalMediaCircuitBreaker = newMediaCircuitBreaker()
+	t.Cleanup(func() {
+		globalMediaCircuitBreaker = prevCB
+		directDialFails = oldFails
+		dcDomainAffinityMu.Lock()
+		if had {
+			dcDomainAffinity[2] = affinity
+		} else {
+			delete(dcDomainAffinity, 2)
+		}
+		dcDomainAffinityMu.Unlock()
+		routeHealthMu.Lock()
+		routeHealth = oldRoutes
+		routeHealthMu.Unlock()
+		closeTestLogAndRestoreDir(prevDir)
+	})
+}
+
+func TestRecoveryKeepsRestrictionsAndCoalescesBurst(t *testing.T) {
+	isolateRecoveryTest(t)
+	const limited = "kws2.quota.invalid"
+	const slow = "kws2.delayed.invalid"
+	const denied = "kws2.denied.invalid"
+	state := func() routeHealthState {
+		routeHealthMu.RLock()
+		defer routeHealthMu.RUnlock()
+		return routeHealth[limited]
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 5 {
+		wg.Add(1)
+		go func() { defer wg.Done(); <-start; noteRouteHTTPFailure(limited, errors.New("HTTP 429")) }()
+	}
+	close(start)
+	wg.Wait()
+	if s := state(); s.failures != 1 || time.Until(s.until) > 34*time.Second {
+		t.Fatalf("burst escalated: %+v", s)
+	}
+	noteRouteHTTPFailure(limited, &RateLimitError{StatusCode: 429, HasRetryAfter: true, RetryAfter: 240 * time.Second})
+	expected := state().until
+	noteRouteHTTPFailure(limited, errors.New("HTTP 429"))
+	if s := state(); s.until != expected || time.Until(s.until) < 235*time.Second || s.failures != 1 {
+		t.Fatalf("lost Retry-After: %+v", s)
+	}
+	noteRouteHTTPFailure(denied, errors.New("HTTP 403"))
+	noteRouteHTTPFailure(slow, context.DeadlineExceeded)
+	domains := []string{"quota.invalid", "denied.invalid", "delayed.invalid"}
+	if got := frontCandidatesForRace(2, domains, 0, 3); len(got) != 1 || got[0] != slow {
+		t.Fatalf("recovery candidate: %v", got)
+	}
+	if got := frontCandidatesForRace(2, domains[:2], 0, 3); len(got) != 1 {
+		t.Fatalf("missing fallback: %v", got)
+	}
+	if _, err := reserveFront(context.Background(), limited, currentNetworkEpoch()); !errors.Is(err, errFrontCooling) {
+		t.Fatal("provider restriction bypassed")
+	}
+	resetFrontNetworkFailures()
+	if routeCoolingDown(slow) || !routeCoolingDown(denied) || state().until != expected {
+		t.Fatal("incorrect selective reset")
+	}
+}
+
+func TestCancelledDirectDialIsNeutral(t *testing.T) {
+	isolateRecoveryTest(t)
+	spec := dcSpecs[2]
+	defer func() { dcSpecs[2] = spec }()
+	local := spec
+	local.testIP = "127.0.0.1"
+	dcSpecs[2] = local
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := dialTelegramWS(ctx, 2, false, true)
+	if !errors.Is(err, context.Canceled) || directDialBlockedRecently(local.testIP) {
+		t.Fatalf("cancelled dial penalized: %v", err)
+	}
+}
+
+func TestRecoveryEpochAndFrontReservation(t *testing.T) {
+	isolateRecoveryTest(t)
+	now := time.Unix(100, 0)
+	a, b := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	d := routeChangeDetector{active: a}
+	for i, s := range []struct {
+		ip   netip.Addr
+		want bool
+	}{
+		{a, false}, {b, false}, {a, false}, {b, false}, {b, true}, {b, false}, {netip.Addr{}, false}, {b, false}, {b, true},
+	} {
+		if d.observe(s.ip, now.Add(time.Duration(i)*time.Second)) != s.want {
+			t.Fatalf("network event %d", i)
+		}
+	}
+	ctx, stop, epoch := networkSetupContext(context.Background())
+	defer stop()
+	const host = "kws2.reserved.invalid"
+	release, err := reserveFront(ctx, host, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	done := make(chan error, 1)
+	go func() {
+		unlock, err := reserveFront(ctx, host, epoch)
+		if unlock != nil {
+			unlock()
+		}
+		done <- err
+	}()
+	bumpNetworkEpoch()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("obsolete setup still active")
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) && !errors.Is(err, errNetworkEpochChanged) {
+		t.Fatalf("duplicate reservation: %v", err)
+	}
+	unlock, err := reserveFront(context.Background(), host, currentNetworkEpoch())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+}
+
+func TestMediaIncompletePacketNeverArmsWatchdog(t *testing.T) {
+	prevFirst, prevGap := mediaTotals.first.Load(), mediaTotals.maxGap.Load()
+	defer mediaTotals.first.Store(prevFirst)
+	defer mediaTotals.maxGap.Store(prevGap)
+	f, stream := createFramerForTest(t)
+	defer f.releaseRawPoolLocked()
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	ws := &wsConn{conn: a}
+	frame := make([]byte, 4100)
+	copy(frame, []byte{0x7f, 0, 4, 0})
+	stream.XORKeyStream(frame, frame)
+	var p mediaProgress
+	defer p.finish()
+	now := time.Unix(100, 0).UnixNano()
+	f.onPacket = func(n int, seq uint64) {
+		if ws.replies.Load() == seq {
+			p.sent(int64(n), now)
+		}
+	}
+	if err := f.feed(frame[:1500], ws); err != nil {
+		t.Fatal(err)
+	}
+	if p.up != 0 || p.stalled(now+int64(time.Minute), mediaStallTimeout) {
+		t.Fatal("watchdog started before WS write")
+	}
+	go io.Copy(io.Discard, b)
+	if err := f.feed(frame[1500:], ws); err != nil {
+		t.Fatal(err)
+	}
+	if p.up != 4100 || !p.stalled(now+int64(time.Minute), mediaStallTimeout) {
+		t.Fatalf("missing completed frame: %+v", p)
+	}
+	p.received(1, now+int64(14*time.Second), 2)
+	if p.stalled(now+int64(16*time.Second), mediaStallTimeout) {
+		t.Fatal("partial data failed to extend watchdog")
+	}
+	p.sent(2048, now+int64(18*time.Second))
+	p.writing = true
+	if p.stalled(now+int64(time.Minute), mediaStallTimeout) {
+		t.Fatal("slow client write penalized the upstream")
+	}
+	p.writing = false
+	if !p.stalled(now+int64(30*time.Second), mediaStallTimeout) {
+		t.Fatal("additional uploads masked a stall")
+	}
+}
+
+func TestSharedMediaPreflight(t *testing.T) {
+	isolateRecoveryTest(t)
+	const host = "kws2.coalesced.invalid"
+	h2FailsMu.Lock()
+	oldFails := h2Fails
+	h2Fails = make(map[string]time.Time)
+	h2FailsMu.Unlock()
+	h2SuccessMu.Lock()
+	oldSuccess := h2Success
+	h2Success = make(map[string]time.Time)
+	h2SuccessMu.Unlock()
+	h2OutageMu.Lock()
+	prevCount, prevUntil, prevProbe := h2ConsecPreflightFails, h2OutageUntil, h2OutageProbeInFlight
+	h2OutageMu.Unlock()
+	resetH2OutageState()
+	defer func() {
+		h2FailsMu.Lock()
+		h2Fails = oldFails
+		h2FailsMu.Unlock()
+		h2SuccessMu.Lock()
+		h2Success = oldSuccess
+		h2SuccessMu.Unlock()
+		h2OutageMu.Lock()
+		h2ConsecPreflightFails, h2OutageUntil, h2OutageProbeInFlight = prevCount, prevUntil, prevProbe
+		h2OutageMu.Unlock()
+	}()
+	var calls atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	client := &http.Client{Transport: fakeRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.Method != "HEAD" {
+			t.Errorf("unexpected method %s", req.Method)
+		}
+		if calls.Add(1) == 1 {
+			close(entered)
+		}
+		select {
+		case <-release:
+		case <-req.Context().Done():
+		}
+		return nil, errors.New("mock unavailable")
+	})}
+	done := make(chan bool, 8)
+	for range 8 {
+		go func() { done <- checkH2Preflight(context.Background(), host, client) }()
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("missing preflight")
+	}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if checkH2Preflight(cancelCtx, host, client) {
+		t.Error("canceled caller got success")
+	}
+	close(release)
+	for range 8 {
+		if <-done {
+			t.Error("bad preflight accepted")
+		}
+	}
+	h2OutageMu.Lock()
+	n, paused := h2ConsecPreflightFails, !h2OutageUntil.IsZero()
+	h2OutageMu.Unlock()
+	if n != 1 || paused || calls.Load() != 1 {
+		t.Fatalf("calls=%d failures=%d paused=%t", calls.Load(), n, paused)
+	}
+}
+
+func TestDiagnosticMTProtoResult(t *testing.T) {
+	for _, valid := range []bool{false, true} {
+		a, b := net.Pipe()
+		ws := &wsConn{conn: a, r: bufio.NewReader(a)}
+		peer := &wsConn{conn: b, r: bufio.NewReader(b)}
+		done := make(chan error, 1)
+		go func() {
+			defer b.Close()
+			_, init, ptr, err := peer.readFrame()
+			if err != nil {
+				done <- err
+				return
+			}
+			defer releaseFrame(ptr)
+			_, _, dec, _, _, err := decryptMTProtoInitWithState(init)
+			if err != nil {
+				done <- err
+				return
+			}
+			enc, err := newMTProtoServerDecryptStream(init)
+			if err != nil {
+				done <- err
+				return
+			}
+			_, req, buf, err := peer.readFrame()
+			if err != nil {
+				done <- err
+				return
+			}
+			defer releaseFrame(buf)
+			if len(req) != reqPQMultiLen {
+				done <- errors.New("bad probe request")
+				return
+			}
+			dec.XORKeyStream(req, req)
+			reply := make([]byte, 60)
+			binary.LittleEndian.PutUint32(reply, 56)
+			binary.LittleEndian.PutUint32(reply[20:], 36)
+			binary.LittleEndian.PutUint32(reply[24:], resPQCtor)
+			copy(reply[28:], req[28:44])
+			if !valid {
+				reply[28] ^= 1
+			}
+			enc.XORKeyStream(reply, reply)
+			done <- peer.writeFrame(2, reply)
+		}()
+		result := endpointProbeResult(ws, true, "front.invalid", "kws2.front.invalid", "127.0.0.1", 8)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if result["ok"] != valid || result["mtproto_ok"] != valid || result["reachable"] != true || result["latency_ms"] != int64(8) {
+			t.Fatalf("valid=%t result=%v", valid, result)
+		}
+	}
+}
+
+func TestMediaCountersAndSpeedScope(t *testing.T) {
+	var counters mediaCounters
+	for sec := int64(40); sec <= 100; sec++ {
+		counters.record(sec, 100)
+	}
+	if s := counters.status(100); s.Bps5 != 100 || s.Bps15 != 100 || s.Bps60 != 100 {
+		t.Fatalf("rates=%+v", s)
+	}
+	counters.record(105, 1000)
+	counters.record(44, 1000)
+	if s := counters.status(106); s.Bps5 != 200 {
+		t.Fatalf("late bucket overwrite: %+v", s)
+	}
+	if s := counters.status(166); s.Bps60 != 0 {
+		t.Fatal("stale rate")
+	}
+	mediaSpeeds.Lock()
+	prev := mediaSpeeds.values
+	mediaSpeeds.values = make(map[mediaRoute]mediaSpeed)
+	mediaSpeeds.Unlock()
+	defer func() { mediaSpeeds.Lock(); mediaSpeeds.values = prev; mediaSpeeds.Unlock() }()
+	const host = "kws2.media-speed.invalid"
+	k := mediaRoute{2, host}
+	now := time.Now()
+	base := 100 * time.Millisecond
+	for i := 1; i <= 3; i++ {
+		storeMediaSpeed(k, currentNetworkEpoch(), 4<<20, now)
+		rtt := mediaRankRTT(2, host, base, now)
+		if i < 3 && rtt != base || i == 3 && (rtt >= base || rtt < 90*time.Millisecond) {
+			t.Fatalf("sample %d: %v", i, rtt)
+		}
+	}
+	if mediaRankRTT(4, host, base, now) != base || mediaRankRTT(2, host, base, now.Add(time.Hour)) != base {
+		t.Fatal("cross-DC or stale media ranking")
+	}
+}
+
+func TestExperimentalDirectMedia(t *testing.T) {
+	isolateRecoveryTest(t)
+	ctx := context.Background()
+	if mediaQueueEnabled() || mediaDirectDNSEnabled() {
+		t.Fatal("experiments enabled by default")
+	}
+	for _, key := range []string{"media_direct_dns", "media_queue"} {
+		if err := writeFlag(key, true); err != nil {
+			t.Fatal(err)
+		}
+		defer invalidateCfgFileCache(key)
+	}
+	if !allowDirectTrial(ctx, 2, true, false) || !mediaQueueEnabled() {
+		t.Fatal("opt-in lost")
+	}
+	if allowDirectTrial(ctx, 203, true, false) || allowDirectTrial(ctx, 2, true, true) || allowDirectTrial(ctx, 2, false, false) || allowDirectTrial(withBackgroundDial(ctx), 2, true, false) {
+		t.Fatal("trial outside scope")
+	}
+	globalMediaCircuitBreaker.RecordStall(2)
+	if allowDirectTrial(ctx, 2, true, false) {
+		t.Fatal("circuit breaker ignored")
+	}
+	globalMediaCircuitBreaker.Reset()
+	if err := writeDCOverrides("2:149.154.167.51"); err != nil {
+		t.Fatal(err)
+	}
+	defer invalidateCfgFileCache("dc-override")
+	if allowDirectTrial(ctx, 2, true, false) {
+		t.Fatal("override ignored")
+	}
+	const host = "kws2-1.web.telegram.org"
+	ips := []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("91.105.192.100"), netip.MustParseAddr("149.154.167.220"), netip.MustParseAddr("149.154.167.99")}
+	if ip := trialEndpoint(ips, host, []directWSEndpoint{{ip: "149.154.167.220", host: host}}); ip != "149.154.167.99" {
+		t.Fatalf("unexpected trial IP %s", ip)
+	}
+	var state directTrialState
+	epoch, now := currentNetworkEpoch(), time.Now()
+	trial := state.begin(epoch, now)
+	if trial == nil || state.begin(epoch, now) != nil {
+		t.Fatal("must admit only one session")
+	}
+	trial.finish(true)
+	if state.begin(epoch, now.Add(89*time.Second)) != nil {
+		t.Fatal("premature retry")
+	}
+	next := state.begin(epoch, now.Add(91*time.Second))
+	if next == nil || !next.alternate {
+		t.Fatal("alternate missing")
+	}
+	next.finish(false)
+}
+
+func TestAdaptiveQueueFairnessAndCancellation(t *testing.T) {
+	now := time.Now()
+	q := mediaScheduler{active: map[*mediaLease]bool{}}
+	for range 3 {
+		q.active[&mediaLease{dc: 2, since: now}] = true
+	}
+	first := &mediaLease{dc: 2, since: now}
+	other := &mediaLease{dc: 4, since: now}
+	q.waiting = []*mediaLease{first, other}
+	if q.next(now) != nil || q.next(now.Add(2*time.Second)) != other || q.next(now.Add(3*time.Second)) != first {
+		t.Fatal("unfair fourth slot")
+	}
+	q.active[&mediaLease{dc: 2, since: now}] = true
+	if q.next(now.Add(time.Second)) != other {
+		t.Fatal("unserved DC starved")
+	}
+	for l := range q.active {
+		l.lastPayload.Store(now.UnixNano())
+	}
+	if q.next(now.Add(time.Second)) != nil {
+		t.Fatal("fifth session while four flowing")
+	}
+	q.active[&mediaLease{dc: 4, since: now}] = true
+	if q.next(now.Add(time.Minute)) != nil {
+		t.Fatal("exceeded lifetime limit")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := q.acquire(ctx, 2); !errors.Is(err, context.Canceled) || len(q.waiting) != 2 {
+		t.Fatal("leaked canceled waiter")
+	}
+	var fresh mediaScheduler
+	lease, err := fresh.acquire(context.Background(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh.release(lease)
+	if len(fresh.active) != 0 || len(fresh.waiting) != 0 {
+		t.Fatal("leaked lease")
+	}
+}
+
+func TestOneEarlyTimeoutAfterExhaustion(t *testing.T) {
+	isolateRecoveryTest(t)
+	const host = "kws2.exhausted.invalid"
+	now := time.Now()
+	ctx := context.Background()
+	epoch := currentNetworkEpoch()
+	noteFrontUnreachable(host, context.DeadlineExceeded)
+	if release, err := reserveFront(ctx, host, epoch); err == nil {
+		release()
+		t.Fatal("timeout immediately retried")
+	}
+	routeHealthMu.Lock()
+	st := routeHealth[host]
+	st.retryAt = now.Add(-time.Millisecond)
+	routeHealth[host] = st
+	routeHealthMu.Unlock()
+	if waitForFrontRecovery(withBackgroundDial(ctx), host) || !waitForFrontRecovery(ctx, host) {
+		t.Fatal("recovery eligibility")
+	}
+	release, err := reserveFront(ctx, host, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if release, err := reserveFront(ctx, host, epoch); err == nil {
+		release()
+		t.Fatal("duplicate timeout retry")
+	}
+	for _, code := range []int{403, 429, 503} {
+		h := fmt.Sprintf("kws2.provider%d.invalid", code)
+		noteProviderResponse(h, &http.Response{StatusCode: code, Header: http.Header{"Retry-After": {"900"}}})
+		resetFrontNetworkFailures()
+		routeHealthMu.RLock()
+		until := routeHealth[h].providerUntil
+		routeHealthMu.RUnlock()
+		if time.Until(until) < 899*time.Second || waitForFrontRecovery(ctx, h) {
+			t.Fatalf("HTTP %d restriction shortened", code)
+		}
+	}
+}
+
+func TestRejectedWorkerLimitDoesNotShrink(t *testing.T) {
+	isolateRecoveryTest(t)
+	const host = "coalescing.invalid"
+	prev, exists := workerCooldowns.LoadAndDelete(host)
+	defer func() {
+		workerCooldowns.Delete(host)
+		if exists {
+			workerCooldowns.Store(host, prev)
+		}
+	}()
+	markWorkerCooldownDC(host, 0, 20*time.Minute)
+	markWorkerCooldownDC(host, 0, 10*time.Second)
+	v, ok := workerCooldowns.Load(host)
+	if !ok || v.(workerCooldownState).strikes != 1 || workerCooldownRemaining(host, 2) < 19*time.Minute {
+		t.Fatal("duplicate worker failure overwrote restriction")
+	}
+}
+
+func TestMediaSpeedExcludesIdleAndClientBackpressure(t *testing.T) {
+	s := mediaSample{}
+	first := time.Unix(100, 0)
+	s.delivered(first, first.Add(20*time.Second), 16384)
+	s.delivered(first.Add(20*time.Second+time.Millisecond), first.Add(21*time.Second), 16384)
+	s.delivered(first.Add(time.Minute), first.Add(time.Minute), 16384)
+	if s.elapsed != time.Millisecond || s.bytes != 16384 {
+		t.Fatalf("active time=%v bytes=%d", s.elapsed, s.bytes)
+	}
+}
+
+func TestMediaOptionsAPIRoundTrip(t *testing.T) {
+	isolateRecoveryTest(t)
+	defer invalidateCfgFileCache("media_direct_dns")
+	defer invalidateCfgFileCache("media_queue")
+	for _, on := range []bool{true, false} {
+		req := fmt.Sprintf(`{"cmd":"setConfig","mediaDirectDNS":%t,"mediaQueue":%t}`, on, on)
+		out, err := executeAPIJSON([]byte(req))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var resp struct {
+			OK   bool
+			Data Status
+		}
+		if err := json.Unmarshal(out, &resp); err != nil || !resp.OK || resp.Data.MediaDirectDNS != on || resp.Data.MediaQueue != on {
+			t.Fatalf("config roundtrip: %v, %s", err, out)
+		}
 	}
 }
