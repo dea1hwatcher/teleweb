@@ -124,6 +124,9 @@ type App struct {
 }
 
 type Status struct {
+	Media             mediaStatus    `json:"media"`
+	MediaQueue        bool           `json:"mediaQueue"`
+	MediaDirectDNS    bool           `json:"mediaDirectDNS"`
 	Enabled           bool           `json:"enabled"`
 	Running           bool           `json:"running"`
 	Uptime            int64          `json:"uptime"`
@@ -190,6 +193,9 @@ type StealthStatus struct {
 }
 
 type apiRequest struct {
+	MediaQueue     *bool   `json:"mediaQueue,omitempty"`
+	MediaDirectDNS *bool   `json:"mediaDirectDNS,omitempty"`
+	ProbeMTProto   bool    `json:"probeMTProto,omitempty"`
 	Cmd            string  `json:"cmd"`
 	Target         *string `json:"target,omitempty"`
 	Enabled        *bool   `json:"enabled,omitempty"`
@@ -355,6 +361,8 @@ func buildStatusBase(apps []App, includeLog, includeStealth bool) Status {
 		DoHEnabled:     doHEnabledCached(),
 		ForceTestDC:    forceTestDCCached(),
 		H2MediaEnabled: h2MediaEnabledCached(),
+		MediaQueue:     mediaQueueEnabled(),
+		MediaDirectDNS: mediaDirectDNSEnabled(),
 		DC203DirectTCP: dc203DirectTCPCached(),
 		ZoneSNI:        zoneSNICached(),
 		TLSEvasion:     tlsEvasionModeCached(),
@@ -400,6 +408,7 @@ func liveMetrics(s *Status) {
 	s.TrafficUpBytes = up
 	s.TrafficDownBytes = down
 	s.TrafficTotalBytes = up + down
+	s.Media = mediaTotals.status(time.Now().Unix())
 	fillGCStats(s)
 }
 
@@ -451,6 +460,7 @@ func statusWithOptions(omitApps, omitLog bool) Status {
 			if running {
 				s.Uptime = file.Uptime
 				s.Active = file.Active
+				s.Media = file.Media
 				s.WS = file.WS
 				// The redirector state belongs to the live daemon, not this process.
 				s.Redirector = file.Redirector
@@ -647,6 +657,16 @@ func executeAPICommand(q apiRequest) (any, error) {
 				return nil, err
 			}
 		}
+		if q.MediaQueue != nil {
+			if err := writeFlag("media_queue", *q.MediaQueue); err != nil {
+				return nil, err
+			}
+		}
+		if q.MediaDirectDNS != nil {
+			if err := writeFlag("media_direct_dns", *q.MediaDirectDNS); err != nil {
+				return nil, err
+			}
+		}
 		if q.H2MediaEnabled != nil {
 			if err := writeH2MediaEnabled(*q.H2MediaEnabled); err != nil {
 				return nil, err
@@ -763,7 +783,7 @@ func executeAPICommand(q apiRequest) (any, error) {
 		if q.Target != nil {
 			target = *q.Target
 		}
-		return runCFTestProbe(target)
+		return runEndpointProbe(target, q.ProbeMTProto)
 	default:
 		return nil, fmt.Errorf("unknown command: %s", q.Cmd)
 	}
@@ -1101,6 +1121,7 @@ func serveOnPort(port int) {
 	logf("local proxy listening on %s:%d; %s; go=%s", listenHost4, port, procSummary(os.Getpid()), runtimeVersion())
 	writeStatus()
 	sleepWake := newSleepWakeDetector()
+	routeChanges := routeChangeDetector{active: defaultRouteSource()}
 	go func() {
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
@@ -1109,8 +1130,18 @@ func serveOnPort(port int) {
 			case <-workerCtx.Done():
 				return
 			case <-t.C:
+				source := defaultRouteSource()
+				if workerCtx.Err() != nil {
+					return
+				}
 				if drift, woke := sleepWake.observe(time.Now(), sleepWakeDriftThreshold); woke {
+					routeChanges = routeChangeDetector{active: source}
 					resetTransientStateOnWake(fmt.Sprintf("sleep/doze wake (+%s)", drift.Round(time.Second)))
+				} else if routeChanges.observe(source, time.Now()) {
+					resetTransientStateOnWake("default route changed or restored")
+					if globalWsPool != nil && readEnabled() {
+						globalWsPool.rotate()
+					}
 				}
 				if redirectorSupported() && readEnabled() && !localRedirectorHealthy() {
 					logf("redirector: local redirector stopped unexpectedly; attempting restart")

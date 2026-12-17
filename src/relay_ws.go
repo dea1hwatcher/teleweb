@@ -351,25 +351,51 @@ func serveConn(c net.Conn, orig netip.AddrPort) {
 	}
 	recordDCConnection(dc)
 
-	// HTTP/2 Media Multiplexing route
-	if isMedia && h2MediaEnabledCached() {
-		if tryBridgeH2Media(c, init, id, dc, isTestDC) {
+	var session *mediaSession
+	var watched *watchedClientConn
+	clientConn := c
+	ctx := context.Background()
+	if isMedia {
+		session = &mediaSession{}
+		queued := !isTestDC && mediaQueueEnabled()
+		useH2 := !isTestDC && h2MediaEnabledCached()
+		if queued || useH2 {
+			ctx, watched = watchClientDuringDial(ctx, c)
+			defer watched.Close()
+			clientConn = watched
+		}
+		if queued {
+			setup, stop, _ := networkSetupContext(ctx)
+			queueCtx, done := context.WithTimeout(setup, 5*time.Second)
+			session.lease, err = mediaQueue.acquire(queueCtx, dc)
+			done()
+			stop()
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					logf("DC%d media queue: %v", dc, err)
+				}
+				return
+			}
+		}
+		mediaTotals.connecting.Add(1)
+		defer session.finish()
+		if useH2 && bridgeH2Media(ctx, clientConn, init, id, dc, isTestDC, session) {
 			return
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	clientConn := c
 	var ws *wsConn
 	if globalWsPool != nil && globalWsPool.size.Load() > 0 {
 		ws = globalWsPool.Get(dc, isMedia, isTestDC)
 	}
 	if ws == nil {
-		var watched *watchedClientConn
-		ctx, watched = watchClientDuringDial(ctx, c)
-		defer watched.Close()
-		clientConn = watched
+		if watched == nil {
+			ctx, watched = watchClientDuringDial(ctx, c)
+			defer watched.Close()
+			clientConn = watched
+		}
 
 		var err error
 		ws, err = dialTelegramWS(ctx, dc, isMedia, isTestDC)
@@ -386,6 +412,8 @@ func serveConn(c net.Conn, orig netip.AddrPort) {
 			globalWsPool.Refill(dc, isMedia, isTestDC)
 		}
 	}
+	session.start()
+	ws.media = session
 	atomic.AddInt64(&wsCount, 1)
 	defer atomic.AddInt64(&wsCount, -1)
 	defer ws.Close()
@@ -820,9 +848,22 @@ func pipeWSTunnelWithInit(c net.Conn, ws *wsConn, init []byte, initInfo mtprotoI
 		sawKeyNotFound     atomic.Bool
 	)
 
-	var mediaPendingSince atomic.Int64
-	var mediaPendingUp atomic.Int64
-	var mediaPendingDown atomic.Int64
+	trial := ws.trial
+	ws.trial = nil // The active relay now owns the lease through both copy loops.
+	var progress mediaProgress
+	var sample mediaSample
+	if isMedia {
+		sample = mediaSample{dc: dc, host: ws.host, epoch: currentNetworkEpoch()}
+		defer func() {
+			progress.finish()
+			if ws.streamFrameLeft > 0 || ws.streamFragmented {
+				mediaTotals.partial.Add(1)
+			}
+			if trial != nil {
+				trial.finish(atomic.LoadInt64(&downBytes) == 0 && (trial.sent.Load() || trial.remoteClosed.Load()))
+			}
+		}()
+	}
 
 	startNano := time.Now().UnixNano()
 	lastDownNs.Store(startNano)
@@ -833,16 +874,19 @@ func pipeWSTunnelWithInit(c net.Conn, ws *wsConn, init []byte, initInfo mtprotoI
 		}
 	}
 
-	noteUp := func(n int) {
+	noteUp := func(n int, generation uint64) {
 		now := time.Now().UnixNano()
-		if isMedia {
-			// Start the stall clock only once cumulative pending upload reaches
-			// mediaMinPendingUp; small keep-alives/ACKs must not pre-age the window.
-			if mediaPendingUp.Add(int64(n)) >= mediaMinPendingUp {
-				mediaPendingSince.CompareAndSwap(0, now)
-			}
-		}
 		upStateMu.Lock()
+		defer upStateMu.Unlock()
+		if trial != nil {
+			trial.sent.Store(true)
+		}
+		if generation != ws.replies.Load() {
+			return
+		}
+		if isMedia {
+			progress.sent(int64(n), now)
+		}
 		lastUpNs = now
 		if upSinceDownBytes == 0 {
 			upWriteCount = 0
@@ -852,21 +896,19 @@ func pipeWSTunnelWithInit(c net.Conn, ws *wsConn, init []byte, initInfo mtprotoI
 			secondUpNs = now
 		}
 		upWriteCount++
-		upStateMu.Unlock()
 	}
 
-	noteDown := func(now int64) {
-		lastDownNs.Store(now)
+	noteDown := func(now int64, n int) {
 		upStateMu.Lock()
+		ws.replies.Add(1)
+		lastDownNs.Store(now)
 		upSinceDownBytes = 0
 		upWriteCount = 0
-		upStateMu.Unlock()
-		// Any server frame while no >=1KB media burst is pending confirms the socket
-		// is alive and resets small uplink byte accumulation.
-		if isMedia && mediaPendingSince.Load() == 0 {
-			mediaPendingUp.Store(0)
-			mediaPendingDown.Store(0)
+		if isMedia {
+			progress.received(int64(n), now, dc)
+			progress.writing = true
 		}
+		upStateMu.Unlock()
 	}
 
 	stallClose := getRelayStallClose()
@@ -924,15 +966,18 @@ func pipeWSTunnelWithInit(c net.Conn, ws *wsConn, init []byte, initInfo mtprotoI
 			stallDur = mediaStallTimeout
 		}
 		go watchRelayStall(stopIdle, stallDur/4, func() bool {
-			since := mediaPendingSince.Load()
-			lastProgress := max(since, lastDownNs.Load())
-			if since <= 0 || mediaPendingUp.Load() < mediaMinPendingUp ||
-				mediaPendingDown.Load() >= mediaMinMeaningfulDown ||
-				time.Since(time.Unix(0, lastProgress)) < stallDur {
+			upStateMu.Lock()
+			now := time.Now().UnixNano()
+			stalled := progress.stalled(now, stallDur)
+			if !progress.writing {
+				progress.gap(now)
+			}
+			sent := progress.up
+			upStateMu.Unlock()
+			if !stalled || closeStarted.Load() {
 				return false
 			}
-			logf("conn #%d DC%d media relay stalled on %s (>%v with %d B sent, <4KB received); cutting stalled relay",
-				id, dc, host, stallDur, mediaPendingUp.Load())
+			logf("conn #%d DC%d media stalled on %s after %v (%d B sent)", id, dc, host, stallDur, sent)
 			strikes, blockedFor := globalMediaCircuitBreaker.RecordStall(dc)
 			if host != "" {
 				parkFront(host, blockedFor, fmt.Sprintf("media relay stall strike %d", strikes), nil)
@@ -1028,6 +1073,9 @@ func pipeWSTunnelWithInit(c net.Conn, ws *wsConn, init []byte, initInfo mtprotoI
 				op, payload, bufPtr, readErr = ws.readFrame()
 			}
 			if readErr != nil {
+				if trial != nil && !closeStarted.Load() {
+					trial.remoteClosed.Store(true)
+				}
 				if !strings.Contains(readErr.Error(), "use of closed network connection") {
 					if !sawKeyNotFound.Load() {
 						reportEarlyClose(routeKey(dc, isMedia), ws.host, readErr, time.Since(startedAt), atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
@@ -1080,16 +1128,7 @@ func pipeWSTunnelWithInit(c net.Conn, ws *wsConn, init []byte, initInfo mtprotoI
 							logf("conn #%d DC%d (media=%t): upstream returned -404 (KEY_NOT_FOUND); forwarding to client for key renegotiation", id, dc, isMedia)
 						}
 					}
-					noteDown(nowNs)
-					if isMedia {
-						down := mediaPendingDown.Add(int64(len(payload)))
-						if down >= mediaMinMeaningfulDown {
-							mediaPendingSince.Store(0)
-							mediaPendingUp.Store(0)
-							mediaPendingDown.Store(0)
-							globalMediaCircuitBreaker.RecordResponsive(dc)
-						}
-					}
+					noteDown(nowNs, len(payload))
 					if now.Sub(lastWriteDeadline) > 5*time.Second {
 						_ = c.SetWriteDeadline(now.Add(30 * time.Second))
 						lastWriteDeadline = now
@@ -1099,6 +1138,15 @@ func pipeWSTunnelWithInit(c net.Conn, ws *wsConn, init []byte, initInfo mtprotoI
 						logf("conn #%d DC%d write WSS->client finished: %v (up=%d down=%d)", id, dc, readErr, atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
 						closeBoth()
 						return
+					}
+					if isMedia {
+						delivered := time.Now()
+						upStateMu.Lock()
+						progress.writing = false
+						progress.last = delivered.UnixNano()
+						upStateMu.Unlock()
+						sample.delivered(now, delivered, len(payload))
+						ws.media.delivered(delivered, len(payload))
 					}
 					atomic.AddInt64(&downBytes, int64(len(payload)))
 					atomic.AddInt64(&trafficDownBytes, int64(len(payload)))
@@ -1119,6 +1167,9 @@ func pipeWSTunnelWithInit(c net.Conn, ws *wsConn, init []byte, initInfo mtprotoI
 				_ = ws.writeFrame(10, payload)
 				releaseFrame(bufPtr)
 			case 8:
+				if trial != nil {
+					trial.remoteClosed.Store(true)
+				}
 				wsCode, detail := formatWSCloseDetail(payload)
 				releaseFrame(bufPtr)
 				up := atomic.LoadInt64(&upBytes)
@@ -1159,6 +1210,9 @@ func pipeWSTunnelWithInit(c net.Conn, ws *wsConn, init []byte, initInfo mtprotoI
 }
 
 type wsConn struct {
+	replies          atomic.Uint64
+	trial            *directTrial
+	media            *mediaSession
 	conn             net.Conn
 	host             string
 	cfRay            string
@@ -1167,6 +1221,7 @@ type wsConn struct {
 	mu               sync.Mutex
 	maskRng          *randv2.ChaCha8
 	writeDeadline    time.Time
+	probeDeadline    time.Time
 	lastWriteTimeout time.Duration
 	fragOpcode       byte
 	fragData         []byte
@@ -1233,7 +1288,7 @@ func (a *adaptiveRelayReader) release() {
 	a.ptr = nil
 }
 
-func pipeTCPToWSCountWithInit(src net.Conn, ws *wsConn, initial []byte, initInfo mtprotoInitInfo, hasInit bool, counter *int64, activity *atomic.Int64, onWrite ...func(n int)) error {
+func pipeTCPToWSCountWithInit(src net.Conn, ws *wsConn, initial []byte, initInfo mtprotoInitInfo, hasInit bool, counter *int64, activity *atomic.Int64, onWrite ...func(int, uint64)) error {
 	var (
 		framer *mtprotoPacketFramer
 		err    error
@@ -1253,8 +1308,11 @@ func pipeTCPToWSCountWithInit(src net.Conn, ws *wsConn, initial []byte, initInfo
 	return pipeTCPToWSCountWithFramer(src, ws, framer, counter, activity, onWrite...)
 }
 
-func pipeTCPToWSCountWithFramer(src net.Conn, ws *wsConn, framer *mtprotoPacketFramer, counter *int64, activity *atomic.Int64, onWrite ...func(n int)) error {
+func pipeTCPToWSCountWithFramer(src net.Conn, ws *wsConn, framer *mtprotoPacketFramer, counter *int64, activity *atomic.Int64, onWrite ...func(int, uint64)) error {
 	defer framer.releaseRawPoolLocked()
+	if len(onWrite) > 0 {
+		framer.onPacket = onWrite[0]
+	}
 	r := newAdaptiveRelayReader()
 	defer r.release()
 	for {
@@ -1268,9 +1326,6 @@ func pipeTCPToWSCountWithFramer(src net.Conn, ws *wsConn, framer *mtprotoPacketF
 				atomic.AddInt64(counter, int64(n))
 			}
 			atomic.AddInt64(&trafficUpBytes, int64(n))
-			if len(onWrite) > 0 && onWrite[0] != nil {
-				onWrite[0](n)
-			}
 			if err := framer.feed(buf[:n], ws); err != nil {
 				return err
 			}
@@ -1297,9 +1352,11 @@ func probeWSRouteMTProto(ws *wsConn, dc int16, timeout time.Duration) error {
 	wire := req
 	encStream.XORKeyStream(wire[:], wire[:])
 
-	_ = ws.conn.SetDeadline(time.Now().Add(timeout))
+	ws.probeDeadline = time.Now().Add(timeout)
+	_ = ws.conn.SetDeadline(ws.probeDeadline)
 	defer func() {
 		_ = ws.conn.SetDeadline(time.Time{})
+		ws.probeDeadline = time.Time{}
 		ws.writeDeadline = time.Time{}
 		ws.lastWriteTimeout = 0
 	}()
@@ -1358,7 +1415,12 @@ func probeWSRouteMTProto(ws *wsConn, dc int16, timeout time.Duration) error {
 
 func sha1Sum(b []byte) []byte { h := sha1.Sum(b); return h[:] }
 
-func (w *wsConn) Close() error { return w.conn.Close() }
+func (w *wsConn) Close() error {
+	if w.trial != nil {
+		w.trial.finish(false)
+	}
+	return w.conn.Close()
+}
 
 func (w *wsConn) nextMaskKey() ([4]byte, error) {
 	if w.maskRng == nil {
@@ -1444,6 +1506,9 @@ func (w *wsConn) writeFramePrefix(op byte, prefix, p []byte) error {
 	minRem := writeTimeout - writeTimeout/4
 	if w.writeDeadline.IsZero() || writeTimeout != w.lastWriteTimeout || w.writeDeadline.Sub(now) < minRem {
 		dl := now.Add(writeTimeout)
+		if !w.probeDeadline.IsZero() && w.probeDeadline.Before(dl) {
+			dl = w.probeDeadline
+		}
 		_ = w.conn.SetWriteDeadline(dl)
 		w.writeDeadline = dl
 		w.lastWriteTimeout = writeTimeout

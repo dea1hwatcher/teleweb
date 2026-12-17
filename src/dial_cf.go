@@ -185,7 +185,8 @@ func androidDNSServers() []string {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	out, err := androidDNSInflight.Do(ctx, "android-dns", func(context.Context) ([]string, error) {
+	epoch := currentNetworkEpoch()
+	out, err := androidDNSInflight.Do(ctx, fmt.Sprintf("android-dns/%d", epoch), func(context.Context) ([]string, error) {
 		return discoverAndroidDNSServers(), nil
 	})
 	if err != nil || len(out) == 0 {
@@ -193,8 +194,10 @@ func androidDNSServers() []string {
 	}
 
 	dnsCacheMu.Lock()
-	dnsCacheServers = out
-	dnsCacheAt = time.Now()
+	if epoch == currentNetworkEpoch() {
+		dnsCacheServers = out
+		dnsCacheAt = time.Now()
+	}
 	dnsCacheMu.Unlock()
 	return append([]string(nil), out...)
 }
@@ -421,7 +424,8 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 }
 
 func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*wsConn, error) {
-	epoch := currentNetworkEpoch()
+	ctx, releaseSetup, epoch := networkSetupContext(ctx)
+	defer releaseSetup()
 	hosts := wsHostsForDC(dc, isMedia)
 	if len(hosts) == 0 {
 		return nil, fmt.Errorf("unknown DC: %d", dc)
@@ -449,24 +453,20 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 	worker := customCFWorkerCached()
 	domains := cfDomainsCached()
 
-	// When every Cloudflare front for this DC is parked, the candidate list
-	// would collapse to direct-only dials, which are blocked on censored
-	// networks, so the client gets an instant close. Wait for the nearest park
-	// to expire (bounded by the caller's dial budget), and
-	// frontCandidatesForRace additionally keeps one dialable front for the
-	// case where the whole pool is parked for longer than the budget.
-	if !isTest && worker == "" {
-		if wait, parked := allFrontsParked(dc, isMedia); parked && wait > 0 {
-			if pause := clampFrontRetryWait(ctx, wait); pause > 0 {
-				if !sleepWithContext(ctx, pause) {
-					return nil, ctx.Err()
-				}
-			}
-		}
-	}
-
+	var recoveryHost string
 	var candidates []dialCandidate
 	var deferCandidates []dialCandidate
+	seenFronts := make(map[string]bool)
+	addFront := func(kind, h string) {
+		if seenFronts[h] {
+			return
+		}
+		seenFronts[h] = true
+		candidates = append(candidates, dialCandidate{
+			name: fmt.Sprintf("cf-%s (%s)", kind, h),
+			dial: func(c context.Context) (*wsConn, error) { return dialCFHostForScope(c, resolver, h, isMedia) },
+		})
+	}
 
 	// 1. Cloudflare Worker candidate
 	if worker != "" && !isWorkerInCooldown(workerHostOnly(worker), dc) {
@@ -504,13 +504,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 		if dc == 1 && !cfBalance {
 			const preferredDC1Host = "kws1.pclead.co.uk"
 			if !routeCoolingDown(preferredDC1Host) {
-				candDC1 := dialCandidate{
-					name: fmt.Sprintf("cf-preferred (%s)", preferredDC1Host),
-					dial: func(c context.Context) (*wsConn, error) {
-						return dialCFHostForScope(c, resolver, preferredDC1Host, isMedia)
-					},
-				}
-				candidates = append(candidates, candDC1)
+				addFront("preferred", preferredDC1Host)
 			}
 		}
 
@@ -526,14 +520,7 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 					deleteStaleRouteCache(key, host)
 					logf("DC%d media=%t cached route %s is stale; cleared and re-evaluating all routes", dc, isMedia, host)
 				} else if !cfBalance && !routeCoolingDown(host) {
-					h := host
-					candCached := dialCandidate{
-						name: fmt.Sprintf("cf-cached (%s)", h),
-						dial: func(c context.Context) (*wsConn, error) {
-							return dialCFHostForScope(c, resolver, h, isMedia)
-						},
-					}
-					candidates = append(candidates, candCached)
+					addFront("cached", host)
 				}
 			}
 		}
@@ -590,6 +577,17 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 	}
 
 	earlyDirectAdded := 0
+	if allowDirectTrial(ctx, dc, isMedia, isTest) {
+		trial := dialCandidate{name: "direct-dns-media", dial: func(c context.Context) (*wsConn, error) {
+			return dialMediaTrial(c, resolver, dc, epoch, directEndpoints)
+		}}
+		if cfPriority {
+			deferCandidates = append(deferCandidates, trial)
+		} else {
+			candidates = append(candidates, trial)
+			earlyDirectAdded++
+		}
+	}
 	for _, ep := range directEndpoints {
 		ipStr := ep.ip
 		targetHost := ep.host
@@ -607,8 +605,15 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 					raw, err := hedgedTrackedDial(attemptCtx, "tcp4", net.JoinHostPort(ipStr, "443"), directDialTimeout, directStagger, directAttempts)
 					if err != nil {
 						cancel()
-						directDialMarkFail(ipStr)
+						if currentNetworkEpoch() == epoch && shouldPenalizeRoute(c, err) && !errors.Is(err, context.Canceled) {
+							directDialMarkFail(ipStr)
+						}
 						return nil, err
+					}
+					if c.Err() != nil || epoch != currentNetworkEpoch() {
+						cancel()
+						_ = raw.Close()
+						return nil, errNetworkEpochChanged
 					}
 					directDialMarkReachable(ipStr)
 					setConnSockOpts(raw)
@@ -642,13 +647,13 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 		if len(domains) > 0 {
 			start := int(atomic.AddUint64(&cfFrontSeq, 1) % uint64(len(domains)))
 			for _, host := range frontCandidatesForRaceForScope(dc, isMedia, domains, start, maxFrontsPerRace) {
-				candDomain := dialCandidate{
-					name: fmt.Sprintf("cf-domain (%s)", host),
-					dial: func(c context.Context) (*wsConn, error) {
-						return dialCFHostForScope(c, resolver, host, isMedia)
-					},
+				if routeCoolingDown(host) {
+					if recoveryHost == "" {
+						recoveryHost = host
+					}
+					continue
 				}
-				candidates = append(candidates, candDomain)
+				addFront("domain", host)
 			}
 		}
 
@@ -683,12 +688,16 @@ func dialTelegramWS(ctx context.Context, dc int, isMedia bool, isTest bool) (*ws
 	// candidates blindly would push degraded Tier-C fronts ahead of healthy ones.
 	candidates = append(candidates, deferCandidates...)
 
-	if len(candidates) == 0 {
+	if len(candidates) == 0 && recoveryHost == "" {
 		return nil, fmt.Errorf("no available routes for DC%d media=%t", dc, isMedia)
 	}
 
 	// Parallel Happy Eyeballs v2 connection racing with 250ms stagger
 	ws, winningRoute, err := raceCandidates(ctx, candidates, 250*time.Millisecond, 3)
+	if err != nil && recoveryHost != "" && currentNetworkEpoch() == epoch && waitForFrontRecovery(ctx, recoveryHost) {
+		ws, err = dialCFHostForScope(ctx, resolver, recoveryHost, isMedia)
+		winningRoute = fmt.Sprintf("cf-domain (%s)", recoveryHost)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1080,7 +1089,7 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 			if cfg.onAttemptDone != nil {
 				cfg.onAttemptDone(ipStr, true, e)
 			}
-			if cfg.trackEdgeIP && (isTimeout(e) || isTimeoutText(e.Error())) {
+			if cfg.trackEdgeIP && shouldPenalizeRoute(ctx, e) && (isTimeout(e) || isTimeoutText(e.Error())) {
 				cfEdgeIPMarkFail(ipStr)
 				if cfg.onFailure != nil && cfg.onFailure(e, false) {
 					return nil, ipStr, e
@@ -1135,7 +1144,7 @@ func dialEdgeWSAttempts(ctx context.Context, cfg edgeDialConfig) (*wsConn, strin
 		if escalated {
 			escalatedDuringPass = true
 		}
-		if cfg.trackEdgeIP && !escalated && (isTLSFail || isTimeout(e) || isTimeoutText(e.Error())) {
+		if cfg.trackEdgeIP && shouldPenalizeRoute(ctx, e) && !escalated && (isTLSFail || isTimeout(e) || isTimeoutText(e.Error())) {
 			cfEdgeIPMarkFail(ipStr)
 		}
 		if escalated && i == limit-1 && escalations < maxTLSEvasionEscalations && remainingDialBudget(ctx) >= 700*time.Millisecond {
@@ -1164,10 +1173,16 @@ func dialCFHost(ctx context.Context, resolver *net.Resolver, host string) (*wsCo
 	return dialCFHostForScope(ctx, resolver, host, false)
 }
 
+var errFrontCooling = errors.New("front temporarily unavailable")
 var errNetworkEpochChanged = errors.New("network epoch changed during dial")
 
 func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string, isMedia bool) (*wsConn, error) {
 	epoch := currentNetworkEpoch()
+	unreserve, err := reserveFront(ctx, host, epoch)
+	if err != nil {
+		return nil, err
+	}
+	defer unreserve()
 	if isMedia {
 		defer trackMediaFrontDial(host)()
 	}
@@ -1225,7 +1240,12 @@ func dialCFHostForScope(ctx context.Context, resolver *net.Resolver, host string
 		_ = ws.Close()
 		return nil, errNetworkEpochChanged
 	}
-	clearRouteHealth(host)
+	// A concurrent H2 response may have installed a server restriction.
+	routeHealthMu.Lock()
+	if !time.Now().Before(routeHealth[host].providerUntil) {
+		delete(routeHealth, host)
+	}
+	routeHealthMu.Unlock()
 	touchTLSEvasionHost(tlsEvasionHostKey(host, true))
 	noteDomainDialRTTForScope(host, isMedia, time.Since(dialStart))
 	if ws.cfPoP != "" {
@@ -1637,13 +1657,14 @@ func websocketUpgradeWithOptions(conn net.Conn, r *bufio.Reader, host, path stri
 		msg := cleanHTTPErrorBody(body)
 		canReuse := allow503Reuse &&
 			resp.StatusCode == http.StatusServiceUnavailable &&
+			resp.Header.Get("Retry-After") == "" &&
 			!resp.Close &&
 			readErr == nil &&
 			len(body) <= maxDrainBody &&
 			(resp.ContentLength >= 0 || len(resp.TransferEncoding) > 0) &&
 			!containsStatusCode(strings.ToLower(msg), "1015") &&
 			!containsStatusCode(strings.ToLower(msg), "1027")
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || (resp.StatusCode == http.StatusForbidden && resp.Header.Get("Retry-After") != "") {
 			retryAfter, hasRA := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			return nil, canReuse, &RateLimitError{
 				StatusCode:    resp.StatusCode,
@@ -1814,7 +1835,6 @@ func dialCFWorkerForScope(ctx context.Context, dc int, dstIP, worker string, isT
 			_ = ws.Close()
 			return nil, errNetworkEpochChanged
 		}
-		clearWorkerCooldown(host, dc)
 		return ws, nil
 	}
 	if currentNetworkEpoch() != epoch {
@@ -1842,6 +1862,10 @@ func headerToken(value, token string) bool {
 // runCFTestProbe tests TLS connectivity and WebSocket handshake to a Cloudflare front
 // or Cloudflare Worker endpoint, measuring latency and verifying PoP/CF-Ray.
 func runCFTestProbe(rawTarget string) (map[string]any, error) {
+	return runEndpointProbe(rawTarget, false)
+}
+
+func runEndpointProbe(rawTarget string, deep bool) (map[string]any, error) {
 	trimHTTPTarget := func(s string) string {
 		s = strings.TrimSpace(s)
 		s = strings.TrimPrefix(s, "https://")
@@ -1971,23 +1995,25 @@ func runCFTestProbe(rawTarget string) (map[string]any, error) {
 			"error":      errMsg,
 		}, nil
 	}
-	cfPop := ws.cfPoP
-	cfRay := ws.cfRay
-	_ = ws.Close()
 	touchTLSEvasionHost(tlsEvasionHostKey(host, honorFrontingSNI))
-	if isWorker && host != "" {
-		clearWorkerCooldown(host, 2)
-	}
+	return endpointProbeResult(ws, deep, target, host, usedIP, latencyMs), nil
+}
 
-	return map[string]any{
-		"ok":         true,
-		"reachable":  true,
-		"target":     target,
-		"host":       host,
-		"ip":         usedIP,
-		"latency_ms": latencyMs,
-		"pop":        cfPop,
-		"cf_ray":     cfRay,
-		"error":      "",
-	}, nil
+// A dedicated diagnostic socket is never handed to a relay or the pool.
+// Keep the transport result separate from the Telegram protocol result.
+func endpointProbeResult(ws *wsConn, deep bool, target, host, ip string, latencyMs int64) map[string]any {
+	defer ws.Close()
+	result := map[string]any{"ok": true, "reachable": true, "target": target, "host": host, "ip": ip,
+		"latency_ms": latencyMs, "pop": ws.cfPoP, "cf_ray": ws.cfRay, "error": ""}
+	if deep {
+		start := time.Now()
+		err := probeWSRouteMTProto(ws, 2, 2500*time.Millisecond)
+		result["mtproto_ms"] = time.Since(start).Milliseconds()
+		result["mtproto_ok"] = err == nil
+		if err != nil {
+			result["ok"] = false
+			result["error"] = err.Error()
+		}
+	}
+	return result
 }

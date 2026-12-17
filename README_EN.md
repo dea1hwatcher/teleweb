@@ -66,6 +66,8 @@ The module stores its persistent settings and runtime state in `/data/adb/telewe
 | `dc203_direct_tcp` | CDN203 media transport mode (`1` = direct TCP pass-through, `0` = WSS) |
 | `doh_enabled` | Enable Multi-DoH resolver (`1` = enabled, `0` = system DNS) |
 | `h2_media_enabled` | HTTP/2 media multiplexing acceleration (`1` = enabled, `0` = disabled) |
+| `media_queue` | Adaptive limit of 3–5 active media sessions. Experimental, default `0` |
+| `media_direct_dns` | Extra direct WSS media trial per DC via DNS. Experimental, default `0` |
 | `dc-override` | Manual IP overrides for Telegram data centers |
 | `route-cache.json` | Persistent cache of validated, fast WSS routes |
 | `status.json` | Atomic service state snapshot and performance metrics |

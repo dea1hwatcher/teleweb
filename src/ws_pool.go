@@ -132,6 +132,10 @@ func (p *WsPool) ResetBackoff(dc int, isMedia bool, isTest bool) {
 // routing configuration or custom worker settings change.
 func (p *WsPool) ResetAllBackoffs() {
 	bumpNetworkEpoch()
+	p.resetBackoffs()
+}
+
+func (p *WsPool) resetBackoffs() {
 	if p == nil {
 		return
 	}
