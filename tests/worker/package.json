@@ -1,0 +1,6 @@
+{
+  "name": "teleweb-worker-tests",
+  "private": true,
+  "scripts": { "test": "node --test worker.test.mjs" },
+  "devDependencies": { "miniflare": "5.20261210.1" }
+}

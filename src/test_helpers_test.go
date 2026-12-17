@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"net"
 	"net/netip"
 	"time"
 
@@ -85,4 +87,14 @@ func (f *mtprotoPacketFramer) popPackets() (frames, packets [][]byte, err error)
 func resolveInitDCTarget(init []byte, dstIP netip.Addr, forceTest bool) (dc int, isMedia, isTestDC, parsed, ignoredKnown bool) {
 	_, _, dc, isMedia, isTestDC, parsed, ignoredKnown = resolveInitDCTargetInfo(init, dstIP, forceTest)
 	return dc, isMedia, isTestDC, parsed, ignoredKnown
+}
+
+func clearRouteHealth(host string) {
+	routeHealthMu.Lock()
+	delete(routeHealth, host)
+	routeHealthMu.Unlock()
+}
+
+func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bool {
+	return bridgeH2Media(context.Background(), c, init, id, dc, isTest, nil)
 }

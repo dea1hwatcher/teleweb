@@ -144,7 +144,15 @@ function render() {
       barDown.style.width = (down / denom * 100).toFixed(2) + "%";
     }
 
+    const media = state.media || {};
+    $("mediaActivity").textContent = `Активны ${media.active || 0} · Подключаются ${media.connecting || 0} · В очереди ${media.waiting || 0}`;
+    const rates = [media.bps5, media.bps15, media.bps60].map(n => formatBytes(n || 0) + "/с");
+    $("mediaRates").textContent = `За 5 / 15 / 60 с — ${rates.join(" · ")}`;
+    $("mediaProgress").textContent = `WSS · Ждут ответа ${media.pending || 0} · Первый ответ ${media.firstResponseMs || 0} мс · Макс. ожидание ${media.maxPendingMs || 0} мс · Обрывы ${media.partialTransfers || 0}`;
+
     // Routing Switches & Inputs
+    $("swMediaQueue").checked = !!state.mediaQueue;
+    $("swMediaDirectDNS").checked = !!state.mediaDirectDNS;
     if ($("swCFPriority")) $("swCFPriority").checked = !!state.cfPriority;
     if ($("swCFBalance")) $("swCFBalance").checked = !!state.cfBalance;
     if ($("swDoH")) $("swDoH").checked = !!state.dohEnabled;
