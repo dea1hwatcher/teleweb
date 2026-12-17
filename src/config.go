@@ -121,6 +121,13 @@ func forceTestDCCached() bool {
 	return cachedFileRead("force_test_dc", func() any { return readForceTestDC() }).(bool)
 }
 
+func mediaQueueEnabled() bool {
+	return cachedFileRead("media_queue", func() any { return readFlag("media_queue", false) }).(bool)
+}
+func mediaDirectDNSEnabled() bool {
+	return cachedFileRead("media_direct_dns", func() any { return readFlag("media_direct_dns", false) }).(bool)
+}
+
 func h2MediaEnabledCached() bool {
 	return cachedFileRead("h2_media_enabled", func() any { return readH2MediaEnabled() }).(bool)
 }

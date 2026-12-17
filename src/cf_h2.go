@@ -190,14 +190,16 @@ func dialH2Edge(ctx context.Context, network, addr, serverHost string, tlsCfg *t
 		conn, dialErr := trackedDial(ctx, network, target, 1200*time.Millisecond)
 		if dialErr != nil {
 			lastErr = dialErr
-			cfEdgeIPMarkFail(ipStr)
+			if shouldPenalizeRoute(ctx, dialErr) {
+				cfEdgeIPMarkFail(ipStr)
+			}
 			continue
 		}
 		resConn, hsErr := handshake(conn)
 		if hsErr != nil {
 			lastErr = hsErr
 			if tlsCfg != nil {
-				if kind := classifyTLSHandshakeErr(hsErr); kind != tlsFailNone {
+				if kind := classifyTLSHandshakeErr(hsErr); kind != tlsFailNone && shouldPenalizeRoute(ctx, hsErr) {
 					escalateTLSEvasion(hostKey, kind)
 					cfEdgeIPMarkFail(ipStr)
 				}
@@ -261,6 +263,9 @@ func tryAcquireH2PreflightSlot(now time.Time) (bool, func(error)) {
 }
 
 func resetH2IdleConnections() {
+	h2SuccessMu.Lock()
+	clear(h2Success)
+	h2SuccessMu.Unlock()
 	resetH2OutageState()
 	h2ClientsMu.Lock()
 	defer h2ClientsMu.Unlock()
@@ -515,8 +520,8 @@ func h2PostPacket(ctx context.Context, client *http.Client, apiURL, host string,
 	noteCFRay(resp.Header.Get("CF-Ray"), host)
 
 	if resp.StatusCode != http.StatusOK {
-		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden) && shouldPenalizeRoute(ctx) {
-			noteRouteHTTPFailure(host, fmt.Errorf("HTTP %s", resp.Status))
+		if shouldPenalizeRoute(ctx) {
+			noteProviderResponse(host, resp)
 		}
 		markH2HostFail(host)
 		return nil
@@ -614,7 +619,86 @@ func selectH2MediaHost(dc int, domains []string, now time.Time) string {
 	return ""
 }
 
-func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bool {
+var h2Checks singleflightGroup[bool]
+
+func h2Ready(host string) bool {
+	h2SuccessMu.RLock()
+	until := h2Success[host]
+	h2SuccessMu.RUnlock()
+	return time.Now().Before(until)
+}
+
+// Only the HEAD is shared. Each client owns a separate POST sequence and CTR state.
+func checkH2Preflight(ctx context.Context, host string, client *http.Client) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if h2Ready(host) {
+		return true
+	}
+	epoch := currentNetworkEpoch()
+	ok, err := h2Checks.Do(ctx, fmt.Sprintf("%d/%s", epoch, host), func(parent context.Context) (bool, error) {
+		setup, stop, generation := networkSetupContext(parent)
+		defer stop()
+		if generation != epoch {
+			return false, errNetworkEpochChanged
+		}
+		if h2Ready(host) {
+			return true, nil
+		}
+		h2FailsMu.RLock()
+		failed := time.Now().Before(h2Fails[host])
+		h2FailsMu.RUnlock()
+		if failed || routeCoolingDown(host) {
+			return false, nil
+		}
+		check, cancel := context.WithTimeout(setup, 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(check, http.MethodHead, "https://"+host+"/api", nil)
+		if err != nil {
+			return false, err
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0")
+		allowed, release := tryAcquireH2PreflightSlot(time.Now())
+		if !allowed {
+			return false, nil
+		}
+		resp, err := client.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if epoch != currentNetworkEpoch() {
+			release(context.Canceled)
+			return false, errNetworkEpochChanged
+		}
+		release(err)
+		if err != nil {
+			if kind := classifyTLSHandshakeErr(err); kind != tlsFailNone {
+				escalateTLSEvasion(tlsEvasionHostKey(host, false), kind)
+			}
+			markH2HostFail(host)
+			logf("H2 media bridge: %s HEAD failed: %v", host, err)
+			return false, err
+		}
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if resp.ProtoMajor < 2 || resp.StatusCode < 200 || resp.StatusCode >= 300 || strings.Contains(ct, "text/html") {
+			noteProviderResponse(host, resp)
+			markH2HostFail(host)
+			logf("H2 media bridge: %s unsupported (%s %d %q)", host, resp.Proto, resp.StatusCode, ct)
+			return false, nil
+		}
+		touchTLSEvasionHost(tlsEvasionHostKey(host, false))
+		h2SuccessMu.Lock()
+		if epoch == currentNetworkEpoch() {
+			h2Success[host] = time.Now().Add(5 * time.Minute)
+		}
+		h2SuccessMu.Unlock()
+		return true, nil
+	})
+	return ok && err == nil && ctx.Err() == nil && epoch == currentNetworkEpoch()
+}
+
+func bridgeH2Media(ctx context.Context, c net.Conn, init []byte, id int64, dc int, isTest bool, session *mediaSession) bool {
 	// Cloudflare does not front Telegram Test DCs; only production DCs 1-5
 	if isTest || !h2MediaEnabledCached() {
 		return false
@@ -630,48 +714,8 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 	client := getH2Client(selectedHost)
 	apiURL := fmt.Sprintf("https://%s/api", selectedHost)
 
-	// 2. Preflight check: verify HTTP/2 support (cached for 5m to avoid adding 1 RTT to every media stream)
-	h2SuccessMu.RLock()
-	validUntil, preflightCached := h2Success[selectedHost]
-	h2SuccessMu.RUnlock()
-
-	if !preflightCached || now.After(validUntil) {
-		allowed, releaseOutageSlot := tryAcquireH2PreflightSlot(now)
-		if !allowed {
-			return false
-		}
-		headReq, err := http.NewRequest(http.MethodHead, apiURL, nil)
-		if err != nil {
-			releaseOutageSlot(context.Canceled)
-			return false
-		}
-		preflightCtx, preCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		headReq = headReq.WithContext(preflightCtx)
-		headReq.Header.Set("User-Agent", "Mozilla/5.0")
-		headResp, err := client.Do(headReq)
-		preCancel() // release context timer immediately after request completes
-		releaseOutageSlot(err)
-		if err != nil {
-			if kind := classifyTLSHandshakeErr(err); kind != tlsFailNone {
-				escalateTLSEvasion(tlsEvasionHostKey(selectedHost, false), kind)
-			}
-			markH2HostFail(selectedHost)
-			logf("H2 media bridge: %s preflight HEAD failed: %v; falling back to WSS", selectedHost, err)
-			return false
-		}
-		_ = headResp.Body.Close()
-
-		// Must negotiate HTTP/2, return 2xx (status 200..299), and not be a fronted HTML landing page.
-		headCT := strings.ToLower(headResp.Header.Get("Content-Type"))
-		if headResp.ProtoMajor < 2 || headResp.StatusCode < 200 || headResp.StatusCode >= 300 || strings.Contains(headCT, "text/html") {
-			markH2HostFail(selectedHost)
-			logf("H2 media bridge: %s does not support HTTP/2 POST /api (proto=%s, status=%d, ct=%q); falling back to WSS", selectedHost, headResp.Proto, headResp.StatusCode, headCT)
-			return false
-		}
-		touchTLSEvasionHost(tlsEvasionHostKey(selectedHost, false))
-		h2SuccessMu.Lock()
-		h2Success[selectedHost] = time.Now().Add(5 * time.Minute)
-		h2SuccessMu.Unlock()
+	if !checkH2Preflight(ctx, selectedHost, client) {
+		return false
 	}
 
 	// 3. Initialize MTProto framer (without allocating unused raw buffers) and client encryptor
@@ -684,6 +728,7 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 		return false
 	}
 
+	session.start()
 	startedAt := time.Now()
 	var h2UpBytes, h2DownBytes atomic.Int64
 	var closeReasonPtr atomic.Pointer[string]
@@ -738,6 +783,7 @@ func tryBridgeH2Media(c net.Conn, init []byte, id int64, dc int, isTest bool) bo
 			// H2 path's download statistics match the WSS path, which
 			// accounts whole frames.
 			h2DownBytes.Add(int64(nWritten))
+			session.delivered(now, nWritten)
 			atomic.AddInt64(&trafficDownBytes, int64(nWritten))
 			lastActivity.Store(time.Now().UnixNano())
 			return nil

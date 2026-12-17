@@ -87,6 +87,15 @@ func TestRouteHTTPRejectionClassification(t *testing.T) {
 	}
 }
 
+// Model a new, independently admitted attempt without sleeping through a cooldown.
+func expireFrontLimit(host string) {
+	routeHealthMu.Lock()
+	st := routeHealth[host]
+	st.until, st.providerUntil = time.Time{}, time.Time{}
+	routeHealth[host] = st
+	routeHealthMu.Unlock()
+}
+
 func TestNoteRouteHTTPFailureDecayAfterQuietPeriod(t *testing.T) {
 	host := "backoff-decay.example"
 	clearRouteHealth(host)
@@ -95,6 +104,7 @@ func TestNoteRouteHTTPFailureDecayAfterQuietPeriod(t *testing.T) {
 	// Build up an old failure series, then age it out past the decay window
 	// by backdating the last-failure timestamp.
 	for i := 0; i < 6; i++ {
+		expireFrontLimit(host)
 		noteRouteHTTPFailure(host, errors.New("HTTP 429: too many requests"))
 	}
 	routeHealthMu.Lock()
@@ -125,11 +135,12 @@ func TestNoteRouteHTTPFailureEscalatesWithinSeries(t *testing.T) {
 	clearRouteHealth(host)
 	defer clearRouteHealth(host)
 
-	// Failures in quick succession keep escalating within the series.
+	// Distinct attempts after a cooldown keep escalating within the series.
 	noteRouteHTTPFailure(host, errors.New("HTTP 429: too many requests"))
 	routeHealthMu.Lock()
 	first := routeHealth[host].until
 	routeHealthMu.Unlock()
+	expireFrontLimit(host)
 	noteRouteHTTPFailure(host, errors.New("HTTP 429: too many requests"))
 	routeHealthMu.Lock()
 	second := routeHealth[host].until
@@ -326,7 +337,9 @@ func TestWorkerCooldownAndRateLimit(t *testing.T) {
 		t.Fatalf("expected cooldown ~30s, got %v", rem)
 	}
 
-	// Strike 2 -> 60s
+	// Strike 2 after the first window expires -> 60s
+	state.until = time.Now().Add(-time.Second)
+	workerCooldowns.Store(host, state)
 	markWorkerCooldownDC(host, 0, 0)
 	v, ok = workerCooldowns.Load(host)
 	if !ok {
@@ -507,6 +520,7 @@ func TestRouteHealthResetOnSuccess(t *testing.T) {
 	// 429 is a host-specific rejection, so it still escalates across a series.
 	// 5xx deliberately does not (see TestServerBusyDoesNotQuarantineFronts).
 	for i := 0; i < 10; i++ {
+		expireFrontLimit(host)
 		noteRouteHTTPFailure(host, errors.New("HTTP 429: too many requests"))
 	}
 	routeHealthMu.Lock()
