@@ -906,7 +906,7 @@
 }
 
 /* ==========================================================================
-   Routing tab & responsive bar (aligned to reference + container dividers)
+   Routing tab & responsive bar (M3 Expressive: tonal containers, no outlines)
    ========================================================================== */
 @media (max-width: 400px) {
   .app-bar {
@@ -931,15 +931,11 @@
 #page-routing .stack {
   gap: 14px;
 }
-#page-routing .card,
-#page-routing .group {
-  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
-}
 #page-routing .card.compact-pad {
   padding: 16px;
 }
 
-/* Quick profiles: outlined tiles with icon over left-aligned title + sub */
+/* Quick profiles: tonal tiles, separated by gaps and tone, never by outlines */
 #page-routing .preset-grid {
   gap: 8px;
 }
@@ -950,9 +946,9 @@
   padding: 12px;
   min-height: 82px;
   gap: 0;
-  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 72%, transparent);
+  border: 0;
   border-radius: var(--shape-large);
-  background: color-mix(in srgb, var(--md-sys-color-surface-container) 55%, transparent);
+  background: var(--md-sys-color-surface-container);
   color: var(--md-sys-color-on-surface);
 }
 #page-routing .preset-icon {
@@ -997,37 +993,21 @@
   line-height: var(--lh-label-large);
   white-space: nowrap;
 }
-#page-routing .rtt-actions .btn.outlined {
-  border-color: var(--md-sys-color-outline-variant);
-  color: var(--md-sys-color-on-surface);
-}
 #page-routing .rtt-card .latency-empty {
   text-align: left;
   padding: 0;
   line-height: 1.45;
 }
 
-/* Switch list: single rounded container card with hairline dividers between rows */
+/* Switch list: M3 Expressive list items. Each row is its own tonal container;
+   base.css gives outer 16dp / inner 4dp corners and a small gap separates rows. */
 #page-routing .list {
-  gap: 0;
-  padding: 4px 0;
-  background: var(--md-sys-color-surface-container-low);
-  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
-  border-radius: var(--shape-card);
-  overflow: hidden;
+  gap: 2px;
 }
 #page-routing .list > .list-item {
-  min-height: 56px;
-  padding: 8px 16px;
-  gap: 14px;
-  background: transparent;
-  border-radius: 0;
-}
-#page-routing .list > .list-item:not(:last-child) {
-  border-bottom: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 48%, transparent);
-}
-#page-routing .list > .list-item:where(:first-child, :last-child, :only-child, :active) {
-  border-radius: 0;
+  min-height: 52px;
+  padding: 6px 8px;
+  gap: 12px;
 }
 #page-routing .li-icon {
   width: 36px;
@@ -1041,53 +1021,32 @@
   letter-spacing: var(--tracking-body-medium);
 }
 
-/* Address fields: true M3 Outlined fields with notched top label */
+/* Address fields: filled tonal boxes, compact labels, no outlines */
 #page-routing .group {
-  gap: 12px;
+  gap: 10px;
 }
 #page-routing .field {
-  position: relative;
-  padding-top: 8px;
-  gap: 0;
+  gap: 4px;
 }
 #page-routing .field-label {
-  position: absolute;
-  top: 0;
-  left: 12px;
-  z-index: 2;
-  max-width: calc(100% - 24px);
-  padding: 0 4px;
-  background: var(--md-sys-color-surface-container-low);
   font-size: var(--ts-label-small);
-  line-height: 16px;
-  letter-spacing: 0.015em;
+  line-height: var(--lh-label-small);
+  letter-spacing: var(--tracking-label-small);
   font-weight: var(--w-medium);
-  color: var(--md-sys-color-on-surface-variant);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  padding: 0 2px;
 }
 #page-routing .field-box {
-  min-height: 54px;
-  padding: 6px 6px 4px 14px;
+  min-height: 52px;
   border-radius: var(--shape-large);
-  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 85%, transparent);
-  background: transparent;
-}
-#page-routing .field-box input,
-#page-routing .field-box select {
-  font-size: 0.9375rem;
+  border-color: transparent;
+  background: var(--md-sys-color-surface-container);
 }
 #page-routing .field-box:has(input:focus-visible),
 #page-routing .field-box:has(select:focus-visible),
 #page-routing .field-box:focus-within {
   border-color: var(--md-sys-color-primary);
-  background: transparent;
+  background: var(--md-sys-color-surface-container);
   box-shadow: 0 0 0 1px var(--md-sys-color-primary);
-}
-#page-routing .field:has(:focus-visible) .field-label,
-#page-routing .field:focus-within .field-label {
-  color: var(--md-sys-color-primary);
 }
 #page-routing .select-chevron {
   color: var(--md-sys-color-on-surface-variant);
@@ -1099,7 +1058,7 @@
   margin-top: 4px;
 }
 
-/* Traffic summary: total, split bar, two outlined icon tiles */
+/* Traffic summary: total, split bar, two tonal icon tiles */
 #page-routing .traffic-summary {
   display: flex;
   flex-direction: column;
@@ -1145,8 +1104,7 @@
   min-width: 0;
   padding: 12px;
   border-radius: var(--shape-large);
-  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 65%, transparent);
-  background: color-mix(in srgb, var(--md-sys-color-surface-container) 55%, transparent);
+  background: var(--md-sys-color-surface-container);
 }
 #page-routing .traffic-tile-icon {
   width: 34px;
