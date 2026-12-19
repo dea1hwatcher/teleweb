@@ -1,6 +1,6 @@
 {
-  "version": "v0.4.0",
-  "versionCode": 302,
-  "zipUrl": "https://github.com/d2-Project/teleweb/releases/download/v0.4.0/teleweb-v0.4.0-multiarch.zip",
+  "version": "v0.4.1",
+  "versionCode": 303,
+  "zipUrl": "https://github.com/d2-Project/teleweb/releases/download/v0.4.1/teleweb-v0.4.1-multiarch.zip",
   "changelog": "https://raw.githubusercontent.com/d2-Project/teleweb/master/changelog.md"
 }
