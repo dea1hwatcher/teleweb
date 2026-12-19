@@ -219,18 +219,13 @@
 .helper-sheet { padding: 0 4px; }
 
 /* ==========================================================================
-   DC Matrix Grid (DC1-DC5 + CDN203, responsive 3x2 mobile / 6x1 wide)
+   DC Matrix Grid (DC1-DC5 + CDN203: always a 3x2 tile grid, never one row)
    ========================================================================== */
 .dc-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   padding: 4px 0;
-}
-@media (min-width: 440px) {
-  .dc-grid {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-  }
 }
 .dc-card {
   background: var(--md-sys-color-surface-container);
